@@ -1,8 +1,19 @@
 #include "fundamental/async/async.h"
 #include "fundamental/error/error.h"
 
-/* Arch-layer declaration (implemented per platform in arch/async/) */
+/* Arch-layer declarations (implemented per platform in arch/async/) */
 extern unsigned long long arch_async_now_ms(void);
+extern void arch_async_sleep_ms(unsigned int ms);
+
+/*
+ * Poll backoff for a still-pending operation. A short spin lets multi-step
+ * poll implementations (e.g. file reads that yield for a few polls) finish
+ * without a timer delay; after that the loop sleeps so a long wait does not
+ * spin at 100% CPU. Note that Windows Sleep() can round a 1 ms request up to
+ * the ~15.6 ms timer tick.
+ */
+#define ASYNC_POLL_SPIN_BUDGET 8
+#define ASYNC_POLL_SLEEP_MS 1
 
 static void set_timeout_error(AsyncResult *result)
 {
@@ -45,14 +56,20 @@ voidResult fun_async_await(AsyncResult *result, int timeout_ms)
 		deadline = arch_async_now_ms() + (unsigned long long)timeout_ms;
 	}
 
+	unsigned int spins = 0;
 	while (result->status == ASYNC_PENDING) {
 		result->status = result->poll(result);
 
-		if (result->status == ASYNC_PENDING && timeout_ms > 0) {
-			if (arch_async_now_ms() >= deadline) {
+		if (result->status == ASYNC_PENDING) {
+			if (timeout_ms > 0 && arch_async_now_ms() >= deadline) {
 				cancel_pending(result);
 				out.error = ERROR_RESULT_ASYNC_TIMEOUT;
 				return out;
+			}
+			if (spins < ASYNC_POLL_SPIN_BUDGET) {
+				spins++;
+			} else {
+				arch_async_sleep_ms(ASYNC_POLL_SLEEP_MS);
 			}
 		}
 	}
@@ -74,6 +91,7 @@ voidResult fun_async_await_all(AsyncResult **results, size_t count,
 		deadline = arch_async_now_ms() + (unsigned long long)timeout_ms;
 	}
 
+	unsigned int spins = 0;
 	while (1) {
 		int still_pending = 0;
 
@@ -113,6 +131,12 @@ voidResult fun_async_await_all(AsyncResult **results, size_t count,
 				}
 			}
 			return out;
+		}
+
+		if (spins < ASYNC_POLL_SPIN_BUDGET) {
+			spins++;
+		} else {
+			arch_async_sleep_ms(ASYNC_POLL_SLEEP_MS);
 		}
 	}
 

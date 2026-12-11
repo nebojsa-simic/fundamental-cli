@@ -242,6 +242,14 @@ int fun_network_arch_tcp_send(intptr_t fd, const void *data, size_t len,
 	return 0;
 }
 
+/* ------------------------------------------------------------------
+ * fun_network_arch_tcp_recv
+ *
+ * Non-blocking recv.
+ * Returns 0 = ok (*received set), 1 = would-block, -1 = hard error,
+ * -2 = graceful close by the peer (end of stream, no data).
+ * ------------------------------------------------------------------ */
+
 int fun_network_arch_tcp_recv(intptr_t fd, void *data, size_t len,
 							  size_t *received)
 {

@@ -163,9 +163,11 @@ AsyncResult fun_network_tls_connect(NetworkAddress address,
 /*
  * Upgrade an existing plaintext TCP connection to TLS.
  * On ASYNC_COMPLETED the connection is TLS-enabled.
- * After a cancelled (timed-out) upgrade the connection remains usable for
- * plaintext I/O and must be closed by the caller; retrying the upgrade on
- * the same connection is not supported.
+ * If the upgrade is cancelled (timed out) or fails, the connection remains
+ * owned by the caller and must be closed with fun_network_tcp_close. The
+ * socket stays open, but plaintext I/O is not meaningful after a partial
+ * ClientHello has been sent, and retrying the upgrade on the same connection
+ * is not supported.
  */
 AsyncResult fun_network_tls_upgrade(TcpNetworkConnection conn,
 									const char *hostname);

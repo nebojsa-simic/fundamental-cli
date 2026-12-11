@@ -21,6 +21,14 @@ struct AsyncResult {
  *                     still pending, it is cancelled (see below)
  *   timeout_ms >  0 : wait up to timeout_ms milliseconds
  *
+ * While the result is pending the await polls it. A short bounded spin lets
+ * multi-step operations finish immediately; if the operation is still
+ * pending, the await then sleeps briefly between polls so a blocked wait
+ * does not burn CPU. The first poll is immediate. The deadline clock and the
+ * sleep are both tick-quantized (Windows rounds 1 ms up to the ~15.6 ms timer
+ * tick), so a pending wait can return up to one tick before or after its
+ * deadline.
+ *
  * On timeout: result->status is set to ASYNC_ERROR,
  * result->error is set to ERROR_RESULT_ASYNC_TIMEOUT,
  * and that error is returned. The operation is then cancelled: the poll
@@ -40,9 +48,10 @@ CanReturnError(void) fun_async_await(AsyncResult *result, int timeout_ms);
 /*
  * Wait until all results complete or timeout_ms elapses.
  * Timeout applies as wall-clock across all results.
- * Any result still pending at deadline is cancelled (see fun_async_await)
- * and set to ASYNC_ERROR / ERROR_RESULT_ASYNC_TIMEOUT. Returns the first
- * timeout error encountered.
+ * Each pending result gets the same bounded spin, then sleep between polls, as
+ * fun_async_await. Any result still pending at deadline is cancelled (see
+ * fun_async_await) and set to ASYNC_ERROR / ERROR_RESULT_ASYNC_TIMEOUT.
+ * Returns the first timeout error encountered.
  */
 CanReturnError(void)
 	fun_async_await_all(AsyncResult **results, size_t count, int timeout_ms);

@@ -22,3 +22,33 @@ unsigned long long arch_async_now_ms(void)
 	return (unsigned long long)ts.tv_sec * 1000ULL +
 		   (unsigned long long)ts.tv_nsec / 1000000ULL;
 }
+
+/* SYS_nanosleep on x86_64; returns -EINTR when interrupted. */
+#define SYS_NANOSLEEP 35
+#define SYS_EINTR 4
+
+void arch_async_sleep_ms(unsigned int ms)
+{
+	struct timespec ts;
+	struct timespec rem;
+	long ret;
+
+	if (ms == 0) {
+		return;
+	}
+
+	ts.tv_sec = (long)(ms / 1000U);
+	ts.tv_nsec = (long)(ms % 1000U) * 1000000L;
+
+	do {
+		__asm__ __volatile__("syscall"
+							 : "=a"(ret)
+							 : "0"((long)SYS_NANOSLEEP), "D"(&ts),
+							   "S"(&rem)
+							 : "rcx", "r11", "memory");
+		if (ret == -(long)SYS_EINTR) {
+			/* Sleep only for the time that was left. */
+			ts = rem;
+		}
+	} while (ret == -(long)SYS_EINTR);
+}

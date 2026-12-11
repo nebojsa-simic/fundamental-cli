@@ -44,7 +44,7 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 	ptr = build_append(
 		ptr,
 		"gcc --std=c17 -Os -nostdlib -fno-builtin -fno-exceptions"
-		" -fno-unwind-tables -mno-stack-arg-probe -e mainCRTStartup -mconsole"
+		" -fno-unwind-tables -e mainCRTStartup -mconsole"
 		" -I . -I include -I src -I vendor/fundamental/include"
 		" ",
 		buf_end);

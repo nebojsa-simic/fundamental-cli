@@ -633,6 +633,7 @@ static AsyncStatus poll_connect(AsyncResult *result)
 		conn->rx_head = 0;
 		conn->rx_len = 0;
 		conn->op_type = CONN_OP_NONE;
+		conn->owns_conn = 0; /* the caller now owns the connection */
 		*(conn->op.connect.out_conn) = conn;
 		result->status = ASYNC_COMPLETED;
 		result->error = ERROR_RESULT_NO_ERROR;
@@ -878,8 +879,12 @@ static AsyncStatus poll_tls_handshake(AsyncResult *result)
 		/* Cancellation: release the slot only when the entry point that
 		 * started this handshake owns it (connect); an upgrade handshake
 		 * runs on a caller-owned connection. */
-		if (conn->owns_conn)
+		if (conn->owns_conn) {
 			pool_release(conn);
+		} else if (conn->tls_hs) {
+			fun_tls_handshake_destroy(conn->tls_hs);
+			conn->tls_hs = (TlsHandshake *)0;
+		}
 		result->state = (void *)0;
 		result->status = ASYNC_ERROR;
 		result->error = ERROR_RESULT_ASYNC_TIMEOUT;
@@ -908,7 +913,15 @@ static AsyncStatus poll_tls_handshake(AsyncResult *result)
 	}
 	if (st == TLS_HS_FAILED) {
 		ErrorResult e = fun_tls_handshake_error(conn->tls_hs);
-		pool_release(conn);
+		if (conn->owns_conn) {
+			pool_release(conn);
+		} else {
+			/* Upgrade failed on a caller-owned connection: drop the
+			 * handshake state but leave the socket to the caller. */
+			fun_tls_handshake_destroy(conn->tls_hs);
+			conn->tls_hs = (TlsHandshake *)0;
+		}
+		result->state = (void *)0;
 		result->status = ASYNC_ERROR;
 		result->error = e;
 		return ASYNC_ERROR;
@@ -916,6 +929,7 @@ static AsyncStatus poll_tls_handshake(AsyncResult *result)
 
 	conn->tls_keys = *fun_tls_handshake_keys(conn->tls_hs);
 	conn->tls_active = 1;
+	conn->owns_conn = 0; /* the caller now owns the connection */
 	fun_tls_handshake_destroy(conn->tls_hs);
 	conn->tls_hs = (TlsHandshake *)0;
 	conn->rx_head = 0;

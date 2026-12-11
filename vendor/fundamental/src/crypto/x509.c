@@ -1117,12 +1117,17 @@ int fun_crypto_x509_validate_chain_at(const fun_crypto_x509_cert *certs,
 
 	/* Trust-anchor identity: a served certificate that is the same
 	   identity (subject + public key) as a bundled root is trusted
-	   without signature-verifying it. Otherwise fall back to
-	   signature verification against the bundle. */
-	for (i = 0; i < num_roots; i++) {
-		if (cert_identity_equal(&certs[num_certs - 1], &trusted_roots[i])) {
-			found_root = 1;
-			break;
+	   without signature-verifying it. Only apply this when the chain
+	   has a separate leaf, so a lone self-signed certificate still has
+	   to verify against the bundle instead of being trusted on
+	   identity alone. Otherwise fall back to signature verification. */
+	if (num_certs >= 2) {
+		for (i = 0; i < num_roots; i++) {
+			if (cert_identity_equal(&certs[num_certs - 1],
+									&trusted_roots[i])) {
+				found_root = 1;
+				break;
+			}
 		}
 	}
 	if (!found_root) {
