@@ -5,7 +5,18 @@
 - **Windows**: `build-windows-amd64.bat` — compiles `fun.exe`
 - **Linux**: `./build-linux-amd64.sh` — compiles `fun`
 - **Code Formatting**: `code-format.bat` (Windows) / `./code-format.sh` (Linux)
-- **Vendor Update**: `vendor-fundamental.bat` — copies latest fundamental library into `vendor/fundamental/`
+- **Vendor Update**: `fun update` — downloads the latest fundamental GitHub release and extracts `arch/`, `include/`, `src/` into `vendor/fundamental/`
+
+## Vendoring
+
+The fundamental library is vendored from GitHub Releases (repo `nebojsa-simic/fundamental`).
+
+- `fun init` scaffolds a project and then auto-vendors fundamental into `vendor/fundamental/`.
+- `fun update` re-vendors fundamental into `vendor/fundamental/` (run from a project root, or from this repo to update its own vendored copy).
+- Only `arch/`, `include/`, and `src/` are extracted. The released tag is recorded in `vendor/fundamental/VERSION`.
+- The vendoring logic lives in `src/fun/vendor.c` and uses the fundamental HTTP (TLS), DNS, compression, and archive modules.
+
+The CLI builds with `-nostdlib`; the build links `-lgcc` for stack-probing (`__chkstk_ms`), which is required because TLS handshake code has stack frames larger than one page.
 
 ## Smoke Tests
 

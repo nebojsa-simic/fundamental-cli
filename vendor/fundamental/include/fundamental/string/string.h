@@ -13,6 +13,10 @@ typedef const char *String;
 typedef char *OutputString;
 typedef int64_t StringPosition;
 typedef int8_t StringDifference;
+typedef struct {
+	StringLength length;
+	String data;
+} StringWithLength;
 // Define a union to hold different types of data
 typedef union {
 	int64_t intValue;

@@ -1,5 +1,5 @@
 /*
- * Network module — platform-independent core.
+ * Network module ? platform-independent core.
  *
  * Implements:
  *   - NetworkAddress parse / format
@@ -14,9 +14,31 @@
 #include "fundamental/memory/memory.h"
 #include "fundamental/string/string.h"
 #include "fundamental/config/config.h"
+#include "fundamental/tls/tls.h"
+#include "fundamental/timing/timing.h"
 
 /* Global config reference for network init */
 extern Config fun_config_get_global(void);
+
+#define NETWORK_TLS_MAX_ROOTS 32
+#define NETWORK_TLS_RECORD_MAX (TLS_RECORD_HEADER_LEN + TLS_MAX_PLAINTEXT + 64)
+#define NETWORK_TLS_PLAIN_CAP (2 * TLS_MAX_PLAINTEXT)
+
+/*
+ * TLS is an optional dependency of the network module: builds that do not need
+ * TLS need not link the TLS/crypto stack.  The symbols below are weak; when
+ * absent they resolve to NULL and fun_network_tls_connect/upgrade fail cleanly.
+ */
+#pragma weak fun_tls_handshake_create
+#pragma weak fun_tls_handshake_destroy
+#pragma weak fun_tls_handshake_step
+#pragma weak fun_tls_handshake_error
+#pragma weak fun_tls_handshake_keys
+#pragma weak fun_tls_default_roots
+#pragma weak fun_tls_record_encrypt
+#pragma weak fun_tls_record_decrypt
+#pragma weak fun_tls_record_parse_header
+#pragma weak fun_timing_now_unix
 
 /* ------------------------------------------------------------------
  * Arch-layer declarations (implemented per platform in arch/network/)
@@ -108,7 +130,7 @@ static size_t write_hex_byte(uint8_t byte, char *buf)
 }
 
 /* ------------------------------------------------------------------
- * NetworkAddress — parse
+ * NetworkAddress ? parse
  * ------------------------------------------------------------------ */
 
 NetworkAddressResult fun_network_address_parse(const char *str)
@@ -330,7 +352,7 @@ NetworkAddressResult fun_network_address_parse(const char *str)
 }
 
 /* ------------------------------------------------------------------
- * NetworkAddress — format
+ * NetworkAddress ? format
  * ------------------------------------------------------------------ */
 
 voidResult fun_network_address_to_string(NetworkAddress address, char *out_buf,
@@ -395,10 +417,13 @@ voidResult fun_network_address_to_string(NetworkAddress address, char *out_buf,
 #define CONN_OP_CONNECT 1
 #define CONN_OP_SEND 2
 #define CONN_OP_RECV_EXACT 3
+#define CONN_OP_RECV_EXACT_TLS 4
 
 struct TcpNetworkConnection_s {
 	intptr_t fd; /* socket fd; -1 = not connected */
 	int in_use;
+	int owns_conn; /* running connect op owns this slot (connect entry
+	                * points set it; upgrade entry point clears it) */
 	Memory rx_buf; /* overflow / staging buffer */
 	size_t rx_head; /* offset of first valid byte in rx_buf */
 	size_t rx_len; /* bytes of valid data in rx_buf */
@@ -419,6 +444,21 @@ struct TcpNetworkConnection_s {
 			size_t received;
 		} recv_exact;
 	} op;
+
+	/* --- TLS state --- */
+	int tcp_connected;
+	int tls_active;
+	TlsHandshake *tls_hs;
+	TlsSessionKeys tls_keys;
+	OutputTcpNetworkConnection tls_out_conn;
+	fun_crypto_x509_cert tls_roots[NETWORK_TLS_MAX_ROOTS];
+	size_t tls_num_roots;
+	Memory tls_plain; /* decrypted plaintext awaiting consumption */
+	size_t tls_plain_cap;
+	size_t tls_plain_head;
+	size_t tls_plain_len;
+	Memory tls_tx; /* ciphertext scratch for send */
+	size_t tls_tx_cap;
 };
 
 static struct TcpNetworkConnection_s conn_pool[NETWORK_POOL_SIZE];
@@ -455,11 +495,23 @@ static void pool_init(void)
 	for (int i = 0; i < NETWORK_POOL_SIZE; i++) {
 		conn_pool[i].fd = -1;
 		conn_pool[i].in_use = 0;
+		conn_pool[i].owns_conn = 0;
 		conn_pool[i].rx_buf = (Memory)0;
 		conn_pool[i].rx_head = 0;
 		conn_pool[i].rx_len = 0;
 		conn_pool[i].rx_cap = 0;
 		conn_pool[i].op_type = CONN_OP_NONE;
+		conn_pool[i].tcp_connected = 0;
+		conn_pool[i].tls_active = 0;
+		conn_pool[i].tls_hs = (TlsHandshake *)0;
+		conn_pool[i].tls_out_conn = (OutputTcpNetworkConnection)0;
+		conn_pool[i].tls_num_roots = 0;
+		conn_pool[i].tls_plain = (Memory)0;
+		conn_pool[i].tls_plain_cap = 0;
+		conn_pool[i].tls_plain_head = 0;
+		conn_pool[i].tls_plain_len = 0;
+		conn_pool[i].tls_tx = (Memory)0;
+		conn_pool[i].tls_tx_cap = 0;
 	}
 	pool_ready = 1;
 }
@@ -469,12 +521,33 @@ static struct TcpNetworkConnection_s *pool_acquire(void)
 	pool_init();
 	for (int i = 0; i < NETWORK_POOL_SIZE; i++) {
 		if (!conn_pool[i].in_use) {
-			conn_pool[i].in_use = 1;
-			conn_pool[i].fd = -1;
-			conn_pool[i].rx_head = 0;
-			conn_pool[i].rx_len = 0;
-			conn_pool[i].op_type = CONN_OP_NONE;
-			return &conn_pool[i];
+			struct TcpNetworkConnection_s *conn = &conn_pool[i];
+			uint8_t *p;
+			size_t j;
+
+			conn->in_use = 1;
+			conn->owns_conn = 0;
+			conn->fd = -1;
+			conn->rx_head = 0;
+			conn->rx_len = 0;
+			conn->rx_cap = 0;
+			conn->op_type = CONN_OP_NONE;
+			p = (uint8_t *)&conn->op;
+			for (j = 0; j < sizeof(conn->op); j++)
+				p[j] = 0;
+			conn->tcp_connected = 0;
+			conn->tls_active = 0;
+			conn->tls_hs = (TlsHandshake *)0;
+			conn->tls_out_conn = (OutputTcpNetworkConnection)0;
+			conn->tls_num_roots = 0;
+			p = (uint8_t *)&conn->tls_keys;
+			for (j = 0; j < sizeof(TlsSessionKeys); j++)
+				p[j] = 0;
+			conn->tls_plain_head = 0;
+			conn->tls_plain_len = 0;
+			conn->tls_plain_cap = 0;
+			conn->tls_tx_cap = 0;
+			return conn;
 		}
 	}
 	return (struct TcpNetworkConnection_s *)0;
@@ -492,9 +565,27 @@ static void pool_release(struct TcpNetworkConnection_s *conn)
 		fun_memory_free(&conn->rx_buf);
 		conn->rx_buf = (Memory)0;
 	}
+	if (conn->tls_hs) {
+		fun_tls_handshake_destroy(conn->tls_hs);
+		conn->tls_hs = (TlsHandshake *)0;
+	}
+	if (conn->tls_plain) {
+		fun_memory_free(&conn->tls_plain);
+		conn->tls_plain = (Memory)0;
+	}
+	if (conn->tls_tx) {
+		fun_memory_free(&conn->tls_tx);
+		conn->tls_tx = (Memory)0;
+	}
 	conn->rx_head = 0;
 	conn->rx_len = 0;
 	conn->rx_cap = 0;
+	conn->tls_plain_cap = 0;
+	conn->tls_plain_head = 0;
+	conn->tls_plain_len = 0;
+	conn->tls_tx_cap = 0;
+	conn->tcp_connected = 0;
+	conn->tls_active = 0;
 	conn->op_type = CONN_OP_NONE;
 	conn->in_use = 0;
 }
@@ -508,6 +599,20 @@ static AsyncStatus poll_connect(AsyncResult *result)
 	struct TcpNetworkConnection_s *conn =
 		(struct TcpNetworkConnection_s *)result->state;
 
+	if (!conn) {
+		result->status = ASYNC_ERROR;
+		result->error = ERROR_RESULT_NETWORK_INVALID_STATE;
+		return ASYNC_ERROR;
+	}
+	if (result->error.code == ERROR_CODE_ASYNC_TIMEOUT) {
+		/* Cancellation: this op owns the slot — release it. */
+		pool_release(conn);
+		result->state = (void *)0;
+		result->status = ASYNC_ERROR;
+		result->error = ERROR_RESULT_ASYNC_TIMEOUT;
+		return ASYNC_ERROR;
+	}
+
 	int rc = fun_network_arch_tcp_poll_connect(conn->fd);
 	if (rc == 0) {
 		/* Still pending */
@@ -515,7 +620,7 @@ static AsyncStatus poll_connect(AsyncResult *result)
 		return ASYNC_PENDING;
 	}
 	if (rc == 1) {
-		/* Connected — allocate rx staging buffer */
+		/* Connected ? allocate rx staging buffer */
 		MemoryResult mr = fun_memory_allocate(g_rx_buf_size);
 		if (fun_error_is_error(mr.error)) {
 			pool_release(conn);
@@ -609,7 +714,7 @@ static AsyncStatus poll_recv_exact(AsyncResult *result)
 		return ASYNC_COMPLETED;
 	}
 
-	/* Step 2: need more bytes from socket — recv into rx_buf */
+	/* Step 2: need more bytes from socket ? recv into rx_buf */
 	/* Compact rx_buf if needed to make space at the tail */
 	size_t space = conn->rx_cap - conn->rx_head - conn->rx_len;
 	if (space == 0) {
@@ -624,7 +729,7 @@ static AsyncStatus poll_recv_exact(AsyncResult *result)
 	}
 
 	if (space == 0) {
-		/* Buffer full, can't recv more — should not happen normally */
+		/* Buffer full, can't recv more ? should not happen normally */
 		result->status = ASYNC_PENDING;
 		return ASYNC_PENDING;
 	}
@@ -639,17 +744,17 @@ static AsyncStatus poll_recv_exact(AsyncResult *result)
 		result->status = ASYNC_PENDING;
 		return ASYNC_PENDING;
 	}
+	if (rc == -2) {
+		/* Peer closed the connection gracefully */
+		conn->op_type = CONN_OP_NONE;
+		result->status = ASYNC_ERROR;
+		result->error = ERROR_RESULT_NETWORK_CLOSED;
+		return ASYNC_ERROR;
+	}
 	if (rc == -1) {
 		conn->op_type = CONN_OP_NONE;
 		result->status = ASYNC_ERROR;
 		result->error = ERROR_RESULT_NETWORK_RECEIVE_FAILED;
-		return ASYNC_ERROR;
-	}
-	if (got == 0) {
-		/* EOF / connection closed */
-		conn->op_type = CONN_OP_NONE;
-		result->status = ASYNC_ERROR;
-		result->error = ERROR_RESULT_NETWORK_CLOSED;
 		return ASYNC_ERROR;
 	}
 	conn->rx_len += got;
@@ -679,6 +784,363 @@ static AsyncStatus poll_recv_exact(AsyncResult *result)
 
 	result->status = ASYNC_PENDING;
 	return ASYNC_PENDING;
+}
+
+/* ------------------------------------------------------------------
+ * TLS integration
+ * ------------------------------------------------------------------ */
+
+static int64_t net_now_unix(void)
+{
+	return fun_timing_now_unix ? fun_timing_now_unix() : (int64_t)0;
+}
+
+static int tls_alloc_buffers(struct TcpNetworkConnection_s *conn)
+{
+	if (conn->rx_cap < NETWORK_TLS_RECORD_MAX) {
+		MemoryResult mr = fun_memory_allocate(NETWORK_TLS_RECORD_MAX);
+		if (fun_error_is_error(mr.error))
+			return -1;
+		if (conn->rx_buf) {
+			Memory old = conn->rx_buf;
+			fun_memory_free(&old);
+		}
+		conn->rx_buf = mr.value;
+		conn->rx_cap = NETWORK_TLS_RECORD_MAX;
+	}
+	conn->rx_head = 0;
+	conn->rx_len = 0;
+
+	if (!conn->tls_plain || conn->tls_plain_cap < NETWORK_TLS_PLAIN_CAP) {
+		if (conn->tls_plain) {
+			Memory old = conn->tls_plain;
+			fun_memory_free(&old);
+		}
+		{
+			MemoryResult mr = fun_memory_allocate(NETWORK_TLS_PLAIN_CAP);
+			if (fun_error_is_error(mr.error))
+				return -1;
+			conn->tls_plain = mr.value;
+			conn->tls_plain_cap = NETWORK_TLS_PLAIN_CAP;
+		}
+	}
+	conn->tls_plain_head = 0;
+	conn->tls_plain_len = 0;
+	return 0;
+}
+
+static int tls_hs_send(void *ctx, const uint8_t *data, size_t len)
+{
+	struct TcpNetworkConnection_s *conn = (struct TcpNetworkConnection_s *)ctx;
+	size_t sent = 0;
+	int rc = fun_network_arch_tcp_send(conn->fd, data, len, &sent);
+	if (rc == 1)
+		return 1;
+	if (rc < 0)
+		return -1;
+	return (int)sent;
+}
+
+static int tls_hs_recv(void *ctx, uint8_t *data, size_t len, size_t *got)
+{
+	struct TcpNetworkConnection_s *conn = (struct TcpNetworkConnection_s *)ctx;
+	size_t n = 0;
+	int rc = fun_network_arch_tcp_recv(conn->fd, data, len, &n);
+	if (rc == 1) {
+		*got = 0;
+		return 1;
+	}
+	if (rc == -2) {
+		/* Graceful close: read_record treats a zero-byte read as EOF. */
+		*got = 0;
+		return 0;
+	}
+	if (rc < 0) {
+		*got = 0;
+		return -1;
+	}
+	*got = n;
+	return (int)n;
+}
+
+static AsyncStatus poll_tls_handshake(AsyncResult *result)
+{
+	struct TcpNetworkConnection_s *conn =
+		(struct TcpNetworkConnection_s *)result->state;
+	int st;
+
+	if (!conn) {
+		result->status = ASYNC_ERROR;
+		result->error = ERROR_RESULT_NETWORK_INVALID_STATE;
+		return ASYNC_ERROR;
+	}
+	if (result->error.code == ERROR_CODE_ASYNC_TIMEOUT) {
+		/* Cancellation: release the slot only when the entry point that
+		 * started this handshake owns it (connect); an upgrade handshake
+		 * runs on a caller-owned connection. */
+		if (conn->owns_conn)
+			pool_release(conn);
+		result->state = (void *)0;
+		result->status = ASYNC_ERROR;
+		result->error = ERROR_RESULT_ASYNC_TIMEOUT;
+		return ASYNC_ERROR;
+	}
+
+	if (!conn->tcp_connected) {
+		int rc = fun_network_arch_tcp_poll_connect(conn->fd);
+		if (rc == 0) {
+			result->status = ASYNC_PENDING;
+			return ASYNC_PENDING;
+		}
+		if (rc < 0 || tls_alloc_buffers(conn) != 0) {
+			pool_release(conn);
+			result->status = ASYNC_ERROR;
+			result->error = ERROR_RESULT_NETWORK_CONNECT_FAILED;
+			return ASYNC_ERROR;
+		}
+		conn->tcp_connected = 1;
+	}
+
+	st = fun_tls_handshake_step(conn->tls_hs, tls_hs_send, tls_hs_recv, conn);
+	if (st == TLS_HS_PENDING) {
+		result->status = ASYNC_PENDING;
+		return ASYNC_PENDING;
+	}
+	if (st == TLS_HS_FAILED) {
+		ErrorResult e = fun_tls_handshake_error(conn->tls_hs);
+		pool_release(conn);
+		result->status = ASYNC_ERROR;
+		result->error = e;
+		return ASYNC_ERROR;
+	}
+
+	conn->tls_keys = *fun_tls_handshake_keys(conn->tls_hs);
+	conn->tls_active = 1;
+	fun_tls_handshake_destroy(conn->tls_hs);
+	conn->tls_hs = (TlsHandshake *)0;
+	conn->rx_head = 0;
+	conn->rx_len = 0;
+	conn->tls_plain_head = 0;
+	conn->tls_plain_len = 0;
+	if (conn->tls_out_conn)
+		*(conn->tls_out_conn) = (TcpNetworkConnection)conn;
+
+	result->status = ASYNC_COMPLETED;
+	result->error = ERROR_RESULT_NO_ERROR;
+	return ASYNC_COMPLETED;
+}
+
+static AsyncResult tls_send_encrypted(struct TcpNetworkConnection_s *conn,
+									  const void *data, size_t length)
+{
+	AsyncResult result;
+	size_t total_needed = 0;
+	size_t pos = 0;
+	size_t off = 0;
+
+	result.poll = poll_send;
+	result.state = (void *)conn;
+	result.error = ERROR_RESULT_NO_ERROR;
+	result.status = ASYNC_PENDING;
+
+	do {
+		size_t c = length - pos;
+		if (c > TLS_MAX_PLAINTEXT)
+			c = TLS_MAX_PLAINTEXT;
+		total_needed += TLS_RECORD_HEADER_LEN + TLS_GCM_EXPLICIT_NONCE_LEN + c +
+						TLS_GCM_TAG_LEN;
+		pos += c;
+		if (pos >= length)
+			break;
+	} while (1);
+
+	if (conn->tls_tx_cap < total_needed) {
+		MemoryResult mr = fun_memory_allocate(total_needed);
+		if (fun_error_is_error(mr.error)) {
+			result.status = ASYNC_ERROR;
+			result.error = ERROR_RESULT_NETWORK_SEND_FAILED;
+			return result;
+		}
+		if (conn->tls_tx) {
+			Memory old = conn->tls_tx;
+			fun_memory_free(&old);
+		}
+		conn->tls_tx = mr.value;
+		conn->tls_tx_cap = total_needed;
+	}
+
+	pos = 0;
+	do {
+		size_t c = length - pos;
+		size_t rlen = 0;
+		int rc;
+		if (c > TLS_MAX_PLAINTEXT)
+			c = TLS_MAX_PLAINTEXT;
+		rc = fun_tls_record_encrypt(
+			TLS_CONTENT_APPLICATION_DATA, conn->tls_keys.client_write_key,
+			conn->tls_keys.client_write_iv, conn->tls_keys.client_seq,
+			(const uint8_t *)data + pos, c, (uint8_t *)conn->tls_tx + off,
+			conn->tls_tx_cap - off, &rlen);
+		if (rc != TLS_RECORD_OK) {
+			result.status = ASYNC_ERROR;
+			result.error = ERROR_RESULT_NETWORK_SEND_FAILED;
+			return result;
+		}
+		conn->tls_keys.client_seq++;
+		off += rlen;
+		pos += c;
+		if (pos >= length)
+			break;
+	} while (1);
+
+	conn->op_type = CONN_OP_SEND;
+	conn->op.send.data = conn->tls_tx;
+	conn->op.send.total = off;
+	conn->op.send.sent = 0;
+	return result;
+}
+
+static AsyncStatus poll_recv_exact_tls(AsyncResult *result)
+{
+	struct TcpNetworkConnection_s *conn =
+		(struct TcpNetworkConnection_s *)result->state;
+	uint8_t *dest = (uint8_t *)conn->op.recv_exact.response->data;
+	size_t bytes = conn->op.recv_exact.bytes;
+	size_t received = conn->op.recv_exact.received;
+
+	for (;;) {
+		if (conn->tls_plain_len > 0 && received < bytes) {
+			size_t take = bytes - received;
+			uint8_t *src;
+			if (take > conn->tls_plain_len)
+				take = conn->tls_plain_len;
+			src = (uint8_t *)conn->tls_plain + conn->tls_plain_head;
+			for (size_t i = 0; i < take; i++)
+				dest[received + i] = src[i];
+			conn->tls_plain_head += take;
+			conn->tls_plain_len -= take;
+			if (conn->tls_plain_len == 0)
+				conn->tls_plain_head = 0;
+			received += take;
+		}
+		if (received >= bytes) {
+			conn->op.recv_exact.received = received;
+			conn->op.recv_exact.response->length = bytes;
+			conn->op_type = CONN_OP_NONE;
+			result->status = ASYNC_COMPLETED;
+			result->error = ERROR_RESULT_NO_ERROR;
+			return ASYNC_COMPLETED;
+		}
+
+		{
+			uint8_t ctype = 0;
+			size_t plen = 0, need;
+
+			while (conn->rx_len < TLS_RECORD_HEADER_LEN) {
+				size_t got = 0;
+				int rc = fun_network_arch_tcp_recv(
+					conn->fd, (uint8_t *)conn->rx_buf + conn->rx_len,
+					conn->rx_cap - conn->rx_len, &got);
+				if (rc == 1) {
+					conn->op.recv_exact.received = received;
+					result->status = ASYNC_PENDING;
+					return ASYNC_PENDING;
+				}
+				if (rc == -2) {
+					conn->op_type = CONN_OP_NONE;
+					result->status = ASYNC_ERROR;
+					result->error = ERROR_RESULT_NETWORK_CLOSED;
+					return ASYNC_ERROR;
+				}
+				if (rc < 0) {
+					conn->op_type = CONN_OP_NONE;
+					result->status = ASYNC_ERROR;
+					result->error = ERROR_RESULT_NETWORK_RECEIVE_FAILED;
+					return ASYNC_ERROR;
+				}
+				conn->rx_len += got;
+			}
+			if (fun_tls_record_parse_header((uint8_t *)conn->rx_buf, &ctype,
+											&plen) != TLS_RECORD_OK) {
+				conn->op_type = CONN_OP_NONE;
+				result->status = ASYNC_ERROR;
+				result->error = ERROR_RESULT_TLS_PROTOCOL_ERROR;
+				return ASYNC_ERROR;
+			}
+			need = TLS_RECORD_HEADER_LEN + plen;
+			while (conn->rx_len < need) {
+				size_t got = 0;
+				int rc = fun_network_arch_tcp_recv(
+					conn->fd, (uint8_t *)conn->rx_buf + conn->rx_len,
+					conn->rx_cap - conn->rx_len, &got);
+				if (rc == 1) {
+					conn->op.recv_exact.received = received;
+					result->status = ASYNC_PENDING;
+					return ASYNC_PENDING;
+				}
+				if (rc == -2) {
+					conn->op_type = CONN_OP_NONE;
+					result->status = ASYNC_ERROR;
+					result->error = ERROR_RESULT_NETWORK_CLOSED;
+					return ASYNC_ERROR;
+				}
+				if (rc < 0) {
+					conn->op_type = CONN_OP_NONE;
+					result->status = ASYNC_ERROR;
+					result->error = ERROR_RESULT_NETWORK_RECEIVE_FAILED;
+					return ASYNC_ERROR;
+				}
+				conn->rx_len += got;
+			}
+
+			if (conn->tls_plain_head > 0) {
+				uint8_t *b = (uint8_t *)conn->tls_plain;
+				for (size_t i = 0; i < conn->tls_plain_len; i++)
+					b[i] = b[conn->tls_plain_head + i];
+				conn->tls_plain_head = 0;
+			}
+
+			if (ctype == TLS_CONTENT_APPLICATION_DATA) {
+				size_t dlen = 0;
+				uint8_t dct = 0;
+				int rc = fun_tls_record_decrypt(
+					conn->tls_keys.server_write_key,
+					conn->tls_keys.server_write_iv, conn->tls_keys.server_seq,
+					(uint8_t *)conn->rx_buf, need,
+					(uint8_t *)conn->tls_plain + conn->tls_plain_len,
+					conn->tls_plain_cap - conn->tls_plain_len, &dct, &dlen);
+				conn->tls_keys.server_seq++;
+				if (rc == TLS_RECORD_ERR_BAD_MAC) {
+					conn->op_type = CONN_OP_NONE;
+					result->status = ASYNC_ERROR;
+					result->error = ERROR_RESULT_TLS_BAD_RECORD_MAC;
+					return ASYNC_ERROR;
+				}
+				if (rc != TLS_RECORD_OK ||
+					dct != TLS_CONTENT_APPLICATION_DATA) {
+					conn->op_type = CONN_OP_NONE;
+					result->status = ASYNC_ERROR;
+					result->error = ERROR_RESULT_TLS_PROTOCOL_ERROR;
+					return ASYNC_ERROR;
+				}
+				conn->tls_plain_len += dlen;
+			} else if (ctype == TLS_CONTENT_ALERT) {
+				conn->op_type = CONN_OP_NONE;
+				result->status = ASYNC_ERROR;
+				result->error = ERROR_RESULT_NETWORK_CLOSED;
+				return ASYNC_ERROR;
+			}
+			/* Ignore post-handshake handshake records (e.g. tickets). */
+
+			{
+				size_t rem = conn->rx_len - need;
+				uint8_t *b = (uint8_t *)conn->rx_buf;
+				for (size_t i = 0; i < rem; i++)
+					b[i] = b[need + i];
+				conn->rx_len = rem;
+			}
+		}
+	}
 }
 
 /* ------------------------------------------------------------------
@@ -716,6 +1178,7 @@ AsyncResult fun_network_tcp_connect(NetworkAddress address,
 	}
 
 	conn->fd = fd;
+	conn->owns_conn = 1;
 	conn->op_type = CONN_OP_CONNECT;
 	conn->op.connect.out_conn = out_conn;
 	*out_conn = (TcpNetworkConnection)0;
@@ -739,6 +1202,9 @@ AsyncResult fun_network_tcp_send(TcpNetworkConnection conn, const void *data,
 		return result;
 	}
 
+	if (conn->tls_active)
+		return tls_send_encrypted(conn, data, length);
+
 	conn->op_type = CONN_OP_SEND;
 	conn->op.send.data = data;
 	conn->op.send.total = length;
@@ -761,6 +1227,17 @@ AsyncResult fun_network_tcp_receive_exact(TcpNetworkConnection conn,
 	if (!conn || !response) {
 		result.status = ASYNC_ERROR;
 		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	if (conn->tls_active) {
+		conn->op_type = CONN_OP_RECV_EXACT_TLS;
+		conn->op.recv_exact.response = response;
+		conn->op.recv_exact.bytes = bytes;
+		conn->op.recv_exact.received = 0;
+		result.poll = poll_recv_exact_tls;
+		result.state = (void *)conn;
+		result.status = ASYNC_PENDING;
 		return result;
 	}
 
@@ -832,3 +1309,110 @@ AsyncResult fun_network_udp_send(NetworkAddress addr, const void *data,
 	}
 	return result;
 }
+
+/* ------------------------------------------------------------------
+ * TLS public entry points
+ * ------------------------------------------------------------------ */
+
+AsyncResult fun_network_tls_connect(NetworkAddress address,
+                                    const char *hostname,
+                                    OutputTcpNetworkConnection out_conn)
+{
+	AsyncResult result;
+	struct TcpNetworkConnection_s *conn;
+	intptr_t fd = -1;
+	int rc;
+
+	result.poll = poll_tls_handshake;
+	result.state = (void *)0;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	if (!out_conn || !hostname || !fun_tls_handshake_create || !fun_tls_default_roots) {
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	conn = pool_acquire();
+	if (!conn) {
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_NETWORK_CONNECT_FAILED;
+		return result;
+	}
+
+	rc = fun_network_arch_tcp_connect(address, &fd);
+	if (rc == -1) {
+		pool_release(conn);
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_NETWORK_CONNECT_FAILED;
+		return result;
+	}
+
+	conn->fd = fd;
+	conn->owns_conn = 1;
+	conn->tcp_connected = 0;
+	conn->tls_out_conn = out_conn;
+	*out_conn = (TcpNetworkConnection)0;
+
+	conn->tls_num_roots =
+		fun_tls_default_roots(conn->tls_roots, NETWORK_TLS_MAX_ROOTS);
+	conn->tls_hs =
+		fun_tls_handshake_create(hostname, conn->tls_roots,
+								 conn->tls_num_roots, net_now_unix());
+	if (!conn->tls_hs) {
+		pool_release(conn);
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_TLS_HANDSHAKE_FAILED;
+		return result;
+	}
+
+	result.state = (void *)conn;
+	result.status = ASYNC_PENDING;
+	return result;
+}
+
+AsyncResult fun_network_tls_upgrade(TcpNetworkConnection conn,
+                                    const char *hostname)
+{
+	AsyncResult result;
+
+	result.poll = poll_tls_handshake;
+	result.state = (void *)0;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	if (!conn || !hostname || !fun_tls_handshake_create || !fun_tls_default_roots) {
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	if (tls_alloc_buffers(conn) != 0) {
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_TLS_HANDSHAKE_FAILED;
+		return result;
+	}
+
+	conn->tcp_connected = 1;
+	conn->owns_conn = 0; /* the connection is caller-owned */
+	conn->tls_out_conn = (OutputTcpNetworkConnection)0;
+	conn->tls_num_roots =
+		fun_tls_default_roots(conn->tls_roots, NETWORK_TLS_MAX_ROOTS);
+	conn->tls_hs =
+		fun_tls_handshake_create(hostname, conn->tls_roots,
+								 conn->tls_num_roots, net_now_unix());
+	if (!conn->tls_hs) {
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_TLS_HANDSHAKE_FAILED;
+		return result;
+	}
+
+	result.state = (void *)conn;
+	result.status = ASYNC_PENDING;
+	return result;
+}
+
+
+
+
+
+

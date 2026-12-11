@@ -62,19 +62,153 @@ static int file_has_foreign_os_suffix(const char *name, String platform_str)
 	return 0;
 }
 
-/* Files that the scanner should skip. These are optional modules whose
- * dependencies live in CPU-feature-variant directories (arch/math/{scalar,
- * avx2,avx512}) that the platform filter cannot resolve. */
-static int file_is_excluded(const char *name)
+/* ISA-specific compiler and link flags for the math kernel tiers. */
+static const char *ISA_FLAG_AVX2 = "-mavx2 -mfma";
+static const char *ISA_FLAG_AVX512 =
+	"-mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma";
+
+BuildCpuTarget build_cpu_target_parse(String value)
 {
-	if (fun_string_compare((String)name, (String) "math_kernels.c") == 0)
-		return 1;
-	return 0;
+	if (fun_string_compare(value, (String) "scalar") == 0)
+		return BUILD_CPU_SCALAR;
+	if (fun_string_compare(value, (String) "avx2") == 0)
+		return BUILD_CPU_AVX2;
+	if (fun_string_compare(value, (String) "avx512") == 0)
+		return BUILD_CPU_AVX512;
+	return BUILD_CPU_INVALID;
+}
+
+static String cpu_link_flags(BuildCpuTarget cpu)
+{
+	if (cpu == BUILD_CPU_AVX2)
+		return (String) ISA_FLAG_AVX2;
+	if (cpu == BUILD_CPU_AVX512)
+		return (String) ISA_FLAG_AVX512;
+	return (String) "";
+}
+
+/* Classification of a file inside an ISA-variant directory. */
+typedef enum {
+	ISA_SKIP,
+	ISA_REGULAR,
+	ISA_FLAGGED
+} IsaClass;
+
+static IsaClass isa_classify(const char *isa_dir, const char *file,
+							 BuildCpuTarget cpu, const char **flags)
+{
+	*flags = NULL;
+	if (fun_string_compare((String)isa_dir, (String) "scalar") == 0) {
+		if (cpu == BUILD_CPU_SCALAR)
+			return ISA_REGULAR;
+		return ISA_SKIP;
+	}
+	if (fun_string_compare((String)isa_dir, (String) "avx2") == 0) {
+		if (cpu == BUILD_CPU_AVX2) {
+			*flags = ISA_FLAG_AVX2;
+			return ISA_FLAGGED;
+		}
+		if (cpu == BUILD_CPU_AVX512 &&
+			fun_string_compare((String)file, (String) "vector_mxfp4.c") != 0) {
+			*flags = ISA_FLAG_AVX2;
+			return ISA_FLAGGED;
+		}
+		return ISA_SKIP;
+	}
+	if (fun_string_compare((String)isa_dir, (String) "avx512") == 0) {
+		if (cpu == BUILD_CPU_AVX512) {
+			*flags = ISA_FLAG_AVX512;
+			return ISA_FLAGGED;
+		}
+		return ISA_SKIP;
+	}
+	return ISA_SKIP;
+}
+
+/* Build a readable object name like "build/math_avx2_vector.o". */
+static void isa_obj_name(const char *isa_dir, const char *file, char *out,
+						 size_t out_size)
+{
+	const char *prefix = "build/math_";
+	size_t pos = 0;
+	while (prefix[pos] && pos + 1 < out_size) {
+		out[pos] = prefix[pos];
+		pos++;
+	}
+	size_t i = 0;
+	while (isa_dir[i] && pos + 1 < out_size) {
+		out[pos++] = isa_dir[i++];
+	}
+	if (pos + 1 < out_size)
+		out[pos++] = '_';
+	StringLength flen = fun_string_length((String)file);
+	size_t base = (flen > 2) ? (size_t)(flen - 2) : (size_t)flen;
+	for (i = 0; i < base && pos + 1 < out_size; i++)
+		out[pos++] = file[i];
+	const char *suffix = ".o";
+	i = 0;
+	while (suffix[i] && pos + 1 < out_size) {
+		out[pos++] = suffix[i++];
+	}
+	out[pos] = '\0';
+}
+
+/* Copy a string into path_storage; returns its stored pointer or "" on
+ * overflow. */
+static String scan_store(const char *s)
+{
+	StringLength len = fun_string_length((String)s);
+	if (path_storage_pos + len + 1 > MAX_PATH_STORAGE)
+		return (String) "";
+	fun_string_copy((String)s, path_storage + path_storage_pos,
+					MAX_PATH_STORAGE - path_storage_pos);
+	String out = (String)(path_storage + path_storage_pos);
+	path_storage_pos += len + 1;
+	return out;
+}
+
+static void scan_add_isa_file(SourceScanResult *result, const char *isa_dir,
+							  const char *file, const char *path,
+							  BuildCpuTarget cpu)
+{
+	const char *flags = NULL;
+	IsaClass cls = isa_classify(isa_dir, file, cpu, &flags);
+	if (cls == ISA_SKIP)
+		return;
+
+	if (cls == ISA_REGULAR) {
+		if (result->count >= MAX_SOURCE_FILES)
+			return;
+		String stored = scan_store(path);
+		if (fun_string_length(stored) == 0)
+			return;
+		result->sources[result->count] = stored;
+		result->count++;
+		return;
+	}
+
+	if (result->isa_count >= MAX_ISA_SOURCES)
+		return;
+
+	char obj_buf[256];
+	isa_obj_name(isa_dir, file, obj_buf, sizeof(obj_buf));
+
+	String stored_path = scan_store(path);
+	String stored_obj = scan_store(obj_buf);
+	if (fun_string_length(stored_path) == 0 ||
+		fun_string_length(stored_obj) == 0)
+		return;
+
+	result->isa_sources[result->isa_count].path = stored_path;
+	result->isa_sources[result->isa_count].flags = (String)flags;
+	result->isa_sources[result->isa_count].obj = stored_obj;
+	result->isa_count++;
 }
 
 static void scan_directory_recursive(Path dir_path, SourceScanResult *result,
 									 int depth, String platform_str,
-									 int filter_platform)
+									 int filter_platform, String isa_dir,
+									 BuildCpuTarget cpu)
 {
 	if (depth > 8)
 		return;
@@ -130,38 +264,52 @@ static void scan_directory_recursive(Path dir_path, SourceScanResult *result,
 				ErrorResult ts_err =
 					fun_path_to_string(child_path, full_str, sizeof(full_str));
 				if (fun_error_is_ok(ts_err)) {
-					StringLength full_len = fun_string_length((String)full_str);
-					if (path_storage_pos + full_len + 1 <= MAX_PATH_STORAGE) {
-						int include = 1;
-						if (file_is_excluded(entry))
-							include = 0;
-						if (include && filter_platform) {
-							StringPosition pos = fun_string_index_of(
-								(String)full_str, platform_str, 0);
-							if (pos < 0)
+					if (isa_dir) {
+						scan_add_isa_file(result, isa_dir, entry, full_str,
+										  cpu);
+					} else {
+						StringLength full_len =
+							fun_string_length((String)full_str);
+						if (path_storage_pos + full_len + 1 <=
+							MAX_PATH_STORAGE) {
+							int include = 1;
+							if (filter_platform) {
+								StringPosition pos = fun_string_index_of(
+									(String)full_str, platform_str, 0);
+								if (pos < 0)
+									include = 0;
+							}
+							if (include &&
+								file_has_foreign_os_suffix(entry,
+														   platform_str)) {
 								include = 0;
-						}
-						if (include &&
-							file_has_foreign_os_suffix(entry, platform_str)) {
-							include = 0;
-						}
-						if (include) {
-							fun_string_copy((String)full_str,
-											path_storage + path_storage_pos,
-											MAX_PATH_STORAGE -
-												path_storage_pos);
-							result->sources[result->count] =
-								(String)(path_storage + path_storage_pos);
-							result->count++;
-							path_storage_pos += full_len + 1;
+							}
+							if (include) {
+								fun_string_copy((String)full_str,
+												path_storage + path_storage_pos,
+												MAX_PATH_STORAGE -
+													path_storage_pos);
+								result->sources[result->count] =
+									(String)(path_storage + path_storage_pos);
+								result->count++;
+								path_storage_pos += full_len + 1;
+							}
 						}
 					}
 				}
 			}
 		} else if (type[0] == 'D') {
+			String child_isa_dir = NULL;
+			if (filter_platform &&
+				(fun_string_compare((String)entry, (String) "scalar") == 0 ||
+				 fun_string_compare((String)entry, (String) "avx2") == 0 ||
+				 fun_string_compare((String)entry, (String) "avx512") == 0)) {
+				child_isa_dir = (String)entry;
+			}
 			/* Recurse into subdirectory */
 			scan_directory_recursive(child_path, result, depth + 1,
-									 platform_str, filter_platform);
+									 platform_str, filter_platform,
+									 child_isa_dir, cpu);
 		}
 	}
 
@@ -176,32 +324,43 @@ SourceScanResult build_scan_sources(void)
 {
 	SourceScanResult result;
 	result.count = 0;
+	result.isa_count = 0;
+	result.link_flags = (String) "";
 	result.error_message = (String) "";
 
 	/* Reset path storage for this scan */
 	path_storage_pos = 0;
+
+	BuildConfig config = build_config_load();
+	BuildCpuTarget cpu = build_cpu_target_parse(config.cpu);
+	if (cpu == BUILD_CPU_INVALID) {
+		result.error_message =
+			(String) "Invalid cpu config value (expected scalar, avx2, or avx512)";
+		return result;
+	}
+	result.link_flags = cpu_link_flags(cpu);
 
 	String platform_str = build_platform_to_string(build_platform_get());
 
 	/* Project src/ directory (no platform filtering) */
 	const char *src_comp[] = { "src" };
 	Path src_path = { src_comp, 1, false };
-	scan_directory_recursive(src_path, &result, 0, platform_str, 0);
+	scan_directory_recursive(src_path, &result, 0, platform_str, 0, NULL, cpu);
 
 	/* Project arch/ directory (filter by platform string) */
 	const char *arch_comp[] = { "arch" };
 	Path arch_path = { arch_comp, 1, false };
-	scan_directory_recursive(arch_path, &result, 0, platform_str, 1);
+	scan_directory_recursive(arch_path, &result, 0, platform_str, 1, NULL, cpu);
 
 	/* Vendor src/ directory (no platform filtering) */
 	const char *vs_comp[] = { "vendor", "fundamental", "src" };
 	Path vs_path = { vs_comp, 3, false };
-	scan_directory_recursive(vs_path, &result, 0, platform_str, 0);
+	scan_directory_recursive(vs_path, &result, 0, platform_str, 0, NULL, cpu);
 
 	/* Vendor arch/ directory (filter by platform string) */
 	const char *va_comp[] = { "vendor", "fundamental", "arch" };
 	Path va_path = { va_comp, 3, false };
-	scan_directory_recursive(va_path, &result, 0, platform_str, 1);
+	scan_directory_recursive(va_path, &result, 0, platform_str, 1, NULL, cpu);
 
 	return result;
 }
@@ -312,8 +471,17 @@ BuildGenerationResult build_generate_current(void)
 {
 	SourceScanResult scan_result = build_scan_sources();
 
+	if (fun_string_length(scan_result.error_message) > 0) {
+		BuildGenerationResult error_result;
+		fun_memory_fill(&error_result, sizeof(error_result), 0);
+		error_result.status = BUILD_GENERATED_ERROR;
+		error_result.error_message = scan_result.error_message;
+		return error_result;
+	}
+
 	if (scan_result.count == 0) {
 		BuildGenerationResult error_result;
+		fun_memory_fill(&error_result, sizeof(error_result), 0);
 		error_result.status = BUILD_GENERATED_ERROR;
 		error_result.error_message = (String) "No source files found";
 		return error_result;

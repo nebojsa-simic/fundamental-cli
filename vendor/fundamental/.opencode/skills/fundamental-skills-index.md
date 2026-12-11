@@ -44,6 +44,19 @@ This is the central index for all Fundamental Library skills for AI coding agent
 | **Platform** | [fundamental-platform.md](fundamental-platform.md) | Detect OS and architecture, convert to string |
 | **Shutdown** | [fundamental-shutdown.md](fundamental-shutdown.md) | Graceful shutdown, cleanup handlers, Ctrl+C handling |
 
+### Networking & Security
+
+| Skill | File | Description |
+|-------|------|-------------|
+| **HTTP** | [fundamental-http.md](fundamental-http.md) | Async HTTP/1.1 GET over HTTP/HTTPS, redirects, chunked, truncation |
+| **DNS** | [fundamental-dns.md](fundamental-dns.md) | Resolve hostnames to IPv4 (A-record) over UDP |
+| **TLS** | [fundamental-tls.md](fundamental-tls.md) | TLS 1.2 client, `fun_network_tls_connect`/`upgrade`, root CA bundle |
+| **Crypto** | [fundamental-crypto.md](fundamental-crypto.md) | SHA-256/384, HMAC, AES-GCM, ECDH/ECDSA P-256/P-384, RSA verify, X.509 |
+
+> **Need HTTPS?** Use `fundamental-http.md` (`fun_http_get`) — it combines DNS
+> (`fun_dns_resolve`) + TLS + HTTP for you. See `fundamental-tls.md` for raw
+> TLS sockets and `fundamental-crypto.md` for the primitives underneath.
+
 ---
 
 ## How to Use Skills

@@ -25,15 +25,37 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 		"\n"
 		"mkdir -p build\n"
 		"\n"
-		"# Compile with GCC\n"
-		"gcc --std=c17 -Os -nostdlib -fno-builtin -fno-exceptions"
-		" -fno-unwind-tables"
-		" -I . -I include -I src -I vendor/fundamental/include ",
+		"# Compile with GCC\n",
 		buf_end);
 
+	for (size_t i = 0; i < scan_result.isa_count; i++) {
+		ptr = build_append(ptr,
+						   "gcc -c --std=c17 -Os -fno-math-errno -I ."
+						   " -I include -I src -I vendor/fundamental/include ",
+						   buf_end);
+		ptr = build_append(ptr, scan_result.isa_sources[i].flags, buf_end);
+		ptr = build_append(ptr, " ", buf_end);
+		ptr = build_append(ptr, scan_result.isa_sources[i].path, buf_end);
+		ptr = build_append(ptr, " -o ", buf_end);
+		ptr = build_append(ptr, scan_result.isa_sources[i].obj, buf_end);
+		ptr = build_append(ptr, "\n", buf_end);
+	}
+
+	ptr = build_append(
+		ptr,
+		"gcc --std=c17 -Os -nostdlib -fno-builtin -fno-exceptions"
+		" -fno-unwind-tables"
+		" -I . -I include -I src -I vendor/fundamental/include"
+		" ",
+		buf_end);
 	ptr = build_append(ptr, sources_buffer, buf_end);
 
-	ptr = build_append(ptr, " -o build/", buf_end);
+	for (size_t i = 0; i < scan_result.isa_count; i++) {
+		ptr = build_append(ptr, scan_result.isa_sources[i].obj, buf_end);
+		ptr = build_append(ptr, " ", buf_end);
+	}
+
+	ptr = build_append(ptr, "-o build/", buf_end);
 
 	ptr = build_append(ptr, name, buf_end);
 	ptr = build_append(ptr, "-linux-amd64\n\n", buf_end);

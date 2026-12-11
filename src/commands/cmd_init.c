@@ -1,6 +1,9 @@
 #include "cmd_init.h"
 #include "cli/cli.h"
+#include "build/generator.h"
+#include "fun/vendor.h"
 #include "fundamental/async/async.h"
+#include "fundamental/config/config.h"
 #include "fundamental/console/console.h"
 #include "fundamental/file/file.h"
 #include "fundamental/filesystem/filesystem.h"
@@ -107,7 +110,7 @@ static const char *T_INI =
 	"name = my-project\nversion = 0.1.0\ndescription = My fundamental CLI "
 	"app\nentry = src/main.c\noutput = app.exe\n\n[dependencies]\nfundamental "
 	"= local\n\n[build]\nstandard = -nostdlib\nflags = -fno-builtin "
-	"-fno-exceptions\n";
+	"-fno-exceptions\ncpu = ${cpu}\n";
 static const char *T_README =
 	"# my-project\n\nA CLI built with the "
 	"[fundamental](https://github.com/nebojsa-simic/fundamental) "
@@ -154,8 +157,31 @@ static ErrorResult write_file(const char *path, const char *content)
 
 int cmd_init_execute(int argc, const char **argv)
 {
-	(void)argc;
-	(void)argv;
+	ConfigResult cfg = fun_config_load((String) "fun", argc, argv);
+	String cpu = (String) "avx512";
+	if (fun_error_is_ok(cfg.error)) {
+		StringResult sr = fun_config_get_string_or_default(
+			&cfg.value, (String) "cpu", (String) "avx512");
+		cpu = sr.value;
+	}
+
+	if (build_cpu_target_parse(cpu) == BUILD_CPU_INVALID) {
+		fun_console_error_line(
+			"Error: invalid --config:cpu value (expected scalar, avx2, or avx512)");
+		if (fun_error_is_ok(cfg.error))
+			fun_config_destroy(&cfg.value);
+		return 1;
+	}
+
+	char ini_buf[512];
+	StringTemplateParam params[] = {
+		{ .key = (String) "cpu", .value = { .stringValue = cpu } }
+	};
+	fun_string_template((String) T_INI, params, 1, ini_buf, sizeof(ini_buf));
+
+	if (fun_error_is_ok(cfg.error))
+		fun_config_destroy(&cfg.value);
+
 	fun_console_write_line("Initializing fundamental project...\n");
 
 	fun_console_write_line("Creating directories...\n");
@@ -183,7 +209,7 @@ int cmd_init_execute(int argc, const char **argv)
 	fun_console_write_line("✓ Created build scripts\n");
 
 	fun_console_write_line("Writing configuration...\n");
-	write_file("fun.ini", T_INI);
+	write_file("fun.ini", ini_buf);
 	write_file("README.md", T_README);
 	fun_console_write_line("✓ Created configuration\n");
 
@@ -194,15 +220,19 @@ int cmd_init_execute(int argc, const char **argv)
 	fun_console_write_line("\n================================\n");
 	fun_console_write_line("✓ Project initialized successfully!\n");
 	fun_console_write_line("================================\n\n");
+
+	fun_console_write_line("Vendoring fundamental library...\n");
+	if (fun_vendor_fundamental() != 0) {
+		fun_console_error_line(
+			"Warning: vendoring failed. Run 'fun update' to retry.\n");
+	}
+
 	fun_console_write_line("Next steps:\n\n");
-	fun_console_write_line("  1. Copy fundamental library:\n");
 	fun_console_write_line(
-		"     Windows: xcopy /E /I ..\\fundamental vendor\\fundamental\n");
+		"  1. Build: .\\build-windows-amd64.bat or ./build-linux-amd64.sh\n\n");
 	fun_console_write_line(
-		"     Linux:   cp -r ../fundamental vendor/fundamental\n\n");
-	fun_console_write_line(
-		"  2. Build: .\\build-windows-amd64.bat or ./build-linux-amd64.sh\n\n");
-	fun_console_write_line("  3. Run: .\\app.exe or ./app\n\n");
+		"  2. Run: .\\build\\app-windows-amd64.exe or ./build/app-linux-amd64\n\n");
+	fun_console_write_line("  Re-vendor fundamental later with: fun update\n\n");
 
 	return 0;
 }

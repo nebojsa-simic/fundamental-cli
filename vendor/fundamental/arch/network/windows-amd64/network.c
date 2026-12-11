@@ -197,7 +197,8 @@ int fun_network_arch_tcp_send(intptr_t fd, const void *data, size_t len,
  * fun_network_arch_tcp_recv
  *
  * Non-blocking recv.
- * Returns 0 = ok (*received set), 1 = would-block, -1 = error/eof.
+ * Returns 0 = ok (*received set), 1 = would-block, -1 = hard error,
+ * -2 = graceful close by the peer (end of stream, no data).
  * ------------------------------------------------------------------ */
 
 int fun_network_arch_tcp_recv(intptr_t fd, void *data, size_t len,
@@ -210,12 +211,7 @@ int fun_network_arch_tcp_recv(intptr_t fd, void *data, size_t len,
 		return -1;
 	}
 	if (n == 0)
-		return -1; /* remote close — returns -1 same as a socket error.
-		            * TODO: distinguish clean EOF (NETWORK_CLOSED) from
-		            * hard errors (NETWORK_RECEIVE_FAILED) by returning a
-		            * separate rc (e.g. -2) so the core can set the correct
-		            * error code. Callers that need to detect graceful close
-		            * vs. receive failure are affected. */
+		return -2; /* remote closed the connection gracefully */
 	*received = (size_t)n;
 	return 0;
 }
@@ -256,5 +252,56 @@ int fun_network_arch_udp_send(NetworkAddress addr, const void *data, size_t len)
 	sendto(fd, (const char *)data, (int)len, 0, (struct sockaddr *)&sa, sa_len);
 
 	closesocket(fd);
+	return 0;
+}
+
+/*
+ * Send a UDP datagram to addr and receive one response with a timeout.
+ * Returns 0 on success (*resp_len set), -1 on error, -2 on timeout.
+ */
+int fun_network_arch_udp_send_recv(NetworkAddress addr, const void *data,
+								   size_t len, void *resp, size_t resp_cap,
+								   size_t *resp_len, int timeout_ms)
+{
+	SOCKET fd;
+	struct sockaddr_storage sa;
+	int sa_len = 0;
+	fd_set rset;
+	struct timeval tv;
+	int n;
+
+	if (ensure_wsa() != 0)
+		return -1;
+
+	fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (fd == INVALID_SOCKET)
+		return -1;
+
+	if (addr_to_sockaddr(addr, &sa, &sa_len) != 0) {
+		closesocket(fd);
+		return -1;
+	}
+
+	if (sendto(fd, (const char *)data, (int)len, 0, (struct sockaddr *)&sa,
+			   sa_len) == SOCKET_ERROR) {
+		closesocket(fd);
+		return -1;
+	}
+
+	FD_ZERO(&rset);
+	FD_SET(fd, &rset);
+	tv.tv_sec = timeout_ms / 1000;
+	tv.tv_usec = (timeout_ms % 1000) * 1000;
+	n = select(0, &rset, NULL, NULL, &tv);
+	if (n <= 0) {
+		closesocket(fd);
+		return -2;
+	}
+
+	n = recvfrom(fd, (char *)resp, (int)resp_cap, 0, NULL, NULL);
+	closesocket(fd);
+	if (n <= 0)
+		return -1;
+	*resp_len = (size_t)n;
 	return 0;
 }

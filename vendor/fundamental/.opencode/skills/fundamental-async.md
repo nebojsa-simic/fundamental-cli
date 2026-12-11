@@ -22,7 +22,7 @@ I provide copy-paste examples for async operations using the Fundamental Library
 |------|----------|-------|
 | Await result (indefinite) | `fun_async_await(&r, -1)` | Blocks until complete or error |
 | Await with timeout | `fun_async_await(&r, 500)` | Returns error on expiry |
-| Single poll | `fun_async_await(&r, 0)` | Non-blocking check |
+| One-shot await | `fun_async_await(&r, 0)` | Polls once; a still-pending op is **cancelled** with `ASYNC_TIMEOUT` |
 | Await all | `fun_async_await_all(arr, n, -1)` | Wait for multiple operations |
 | Check status | `r.status` | `ASYNC_PENDING / COMPLETED / ERROR` |
 | Check error | `r.error.code` | `ERROR_CODE_ASYNC_TIMEOUT` on expiry |
@@ -127,7 +127,10 @@ void check_status_example(AsyncResult *result)
 
 ## Task: Poll Async Operation
 
-Non-blocking wait with periodic polling.
+Drive the operation's poll function yourself when you want to interleave
+other work. `fun_async_await(&result, 0)` is **not** a non-blocking poll: on
+a still-pending operation it cancels it and reports
+`ERROR_CODE_ASYNC_TIMEOUT`.
 
 ```c
 #include "async/async.h"
@@ -140,8 +143,8 @@ void async_poll_example(void)
     while (result.status == ASYNC_PENDING) {
         /* Do other work while waiting... */
 
-        /* Single poll — timeout=0 returns immediately */
-        fun_async_await(&result, 0);
+        /* One non-blocking step of the operation. */
+        result.poll(&result);
     }
 
     if (result.status == ASYNC_COMPLETED) {

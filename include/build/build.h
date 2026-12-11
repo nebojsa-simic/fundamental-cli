@@ -48,6 +48,7 @@ typedef struct {
 	String flags;
 	String standard;
 	String output;
+	String cpu;
 	int use_nostdlib;
 } BuildConfig;
 
@@ -143,12 +144,26 @@ BuildExecutionResult build_execute_current(int verbose);
 #define MAX_SOURCE_FILES 256
 #define MAX_SOURCES_LENGTH 16384
 
+#define MAX_ISA_SOURCES 8
+
+/**
+ * An ISA-specific source compiled with per-file flags into its own object.
+ */
+typedef struct {
+	String path;
+	String flags;
+	String obj;
+} IsaSource;
+
 /**
  * Source scan result
  */
 typedef struct {
 	String sources[MAX_SOURCE_FILES];
 	size_t count;
+	IsaSource isa_sources[MAX_ISA_SOURCES];
+	size_t isa_count;
+	String link_flags;
 	String error_message;
 } SourceScanResult;
 

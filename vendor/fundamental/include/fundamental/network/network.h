@@ -143,4 +143,31 @@ TcpNetworkConnection fun_network_tcp_register_connection(intptr_t accepted_fd);
 AsyncResult fun_network_udp_send(NetworkAddress addr, const void *data,
 								 size_t length);
 
+/* ------------------------------------------------------------------
+ * TLS client
+ * ------------------------------------------------------------------ */
+
+/*
+ * Begin an async TLS connection: performs a TCP connect to `address`, then a
+ * TLS 1.2 handshake using `hostname` for SNI and certificate validation.
+ * On ASYNC_COMPLETED, *out_conn is a TLS-enabled connection; subsequent
+ * fun_network_tcp_send / fun_network_tcp_receive_exact are encrypted.
+ *
+ * Root CAs come from the `tls.ca_bundle` config key (PEM) or the embedded
+ * defaults.
+ */
+AsyncResult fun_network_tls_connect(NetworkAddress address,
+									const char *hostname,
+									OutputTcpNetworkConnection out_conn);
+
+/*
+ * Upgrade an existing plaintext TCP connection to TLS.
+ * On ASYNC_COMPLETED the connection is TLS-enabled.
+ * After a cancelled (timed-out) upgrade the connection remains usable for
+ * plaintext I/O and must be closed by the caller; retrying the upgrade on
+ * the same connection is not supported.
+ */
+AsyncResult fun_network_tls_upgrade(TcpNetworkConnection conn,
+									const char *hostname);
+
 #endif /* LIBRARY_NETWORK_H */

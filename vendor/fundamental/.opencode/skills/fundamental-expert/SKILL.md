@@ -89,15 +89,23 @@ fundamental/
 | **Filesystem** | `fun_filesystem_create_directory()`, path utils | Complete |
 | **Collections** | Arrays, HashMaps, RB-Trees, Sets | Complete |
 | **Config** | `fun_config_load()`, cascading config | In Development |
+| **Network** | `fun_network_tcp_connect/send/receive_exact`, `fun_network_tls_connect/upgrade` | Complete |
+| **HTTP** | `fun_http_get()` — GET over HTTP/HTTPS, redirects, chunked | Complete |
+| **DNS** | `fun_dns_resolve()`, `fun_dns_resolve_a()` — A-record (IPv4) | Complete |
+| **TLS** | TLS 1.2 client, embedded root CA bundle (`tls.ca_bundle`) | Complete |
+| **Crypto** | SHA-256/384, HMAC, AES-GCM, ECDH/ECDSA P-256/P-384, RSA verify, X.509 | Complete |
+| **Random** | `fun_random_bytes()` — timing/SHA-256 PRNG (no libs) | Complete |
+
+> For full HTTPS requests use `fun_http_get` (HTTP skill); it combines DNS +
+> TLS + HTTP. See `fundamental-http.md`, `fundamental-tls.md`,
+> `fundamental-dns.md`, `fundamental-crypto.md`.
 
 **📋 Planned Modules:**
 
 | Module | Planned Functions | Use Case |
 |--------|------------------|----------|
 | **Time** | `fun_time_now()`, `fun_time_sleep()` | Timestamps, delays |
-| **Random** | `fun_random_u64()`, seeding | PRNG, IDs |
 | **Sort** | `fun_array_sort()`, binary search | Data organization |
-| **Network** | Socket API, HTTP client | Network I/O |
 | **Thread** | Thread creation, mutexes | Concurrency |
 
 ---
@@ -241,6 +249,11 @@ export MYAPP_DATABASE_HOST=production.db
 | Allocate memory | `memory` | `fun_memory_allocate()` |
 | Spawn processes | `async` | `fun_async_process_spawn()` |
 | Create directories | `filesystem` | `fun_filesystem_create_directory()` |
+| Fetch an HTTP/HTTPS URL | `http` | `fun_http_get(&req, body, cap, &resp)` |
+| Resolve a hostname | `dns` | `fun_dns_resolve("example.com", 443)` |
+| Raw TLS socket | `network` | `fun_network_tls_connect(addr, host, &conn)` |
+| Hash / verify / parse certs | `crypto` | `fun_crypto_sha256()`, `fun_crypto_x509_validate_chain_at()` |
+| Random bytes | `random` | `fun_random_bytes(buf, len)` |
 
 ---
 

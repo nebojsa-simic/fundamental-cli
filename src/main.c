@@ -1,10 +1,11 @@
-#include "commands/cmd_help.h"
-#include "commands/cmd_init.h"
-#include "commands/cmd_version.h"
 #include "commands/cmd_build.h"
 #include "commands/cmd_clean.h"
+#include "commands/cmd_help.h"
+#include "commands/cmd_init.h"
 #include "commands/cmd_test.h"
 #include "commands/cmd_test_add.h"
+#include "commands/cmd_update.h"
+#include "commands/cmd_version.h"
 #include "cli/cli.h"
 
 int cli_main(int argc, const char **argv)
@@ -32,6 +33,10 @@ int cli_main(int argc, const char **argv)
 	cli_register((Command){ .name = "clean",
 							.description = "Remove build artifacts",
 							.execute = cmd_clean_execute });
+
+	cli_register((Command){ .name = "update",
+							.description = "Update vendored fundamental library",
+							.execute = cmd_update_execute });
 
 	cli_register((Command){ .name = "test",
 							.description = "Discover and run tests",

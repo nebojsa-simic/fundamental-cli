@@ -24,6 +24,7 @@
 #define SOL_SOCKET 1
 #define SO_ERROR 4
 #define MSG_NOSIGNAL 0x4000
+#define POLLIN 1
 #define POLLOUT 4
 #define POLLERR 8
 #define POLLHUP 16
@@ -251,7 +252,7 @@ int fun_network_arch_tcp_recv(intptr_t fd, void *data, size_t len,
 		return -1;
 	}
 	if (n == 0)
-		return -1;
+		return -2; /* remote closed the connection gracefully */
 	*received = (size_t)n;
 	return 0;
 }
@@ -279,5 +280,51 @@ int fun_network_arch_udp_send(NetworkAddress addr, const void *data, size_t len)
 			 sa_len);
 
 	syscall1(SYS_close, fd);
+	return 0;
+}
+
+/*
+ * Send a UDP datagram to addr and receive one response with a timeout.
+ * Returns 0 on success (*resp_len set), -1 on error, -2 on timeout.
+ */
+int fun_network_arch_udp_send_recv(NetworkAddress addr, const void *data,
+								   size_t len, void *resp, size_t resp_cap,
+								   size_t *resp_len, int timeout_ms)
+{
+	long fd = syscall3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_storage sa;
+	socklen_t sa_len = 0;
+	struct pollfd pfd;
+	long rc;
+	long n;
+
+	if (fd < 0)
+		return -1;
+	if (addr_to_sockaddr(addr, &sa, &sa_len) != 0) {
+		syscall1(SYS_close, fd);
+		return -1;
+	}
+
+	rc = syscall6(SYS_sendto, fd, (long)data, (long)len, MSG_NOSIGNAL,
+				  (long)&sa, sa_len);
+	if (rc < 0) {
+		syscall1(SYS_close, fd);
+		return -1;
+	}
+
+	pfd.fd = (int)fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	rc = syscall3(SYS_poll, (long)&pfd, 1, (long)timeout_ms);
+	if (rc <= 0) {
+		syscall1(SYS_close, fd);
+		return -2;
+	}
+
+	n = syscall6(SYS_recvfrom, fd, (long)resp, (long)resp_cap, 0, 0, 0);
+	syscall1(SYS_close, fd);
+	if (n < 0)
+		return -1;
+	*resp_len = (size_t)n;
 	return 0;
 }

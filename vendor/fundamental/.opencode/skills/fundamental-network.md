@@ -23,10 +23,12 @@ I provide copy-paste examples for async TCP/UDP networking using the Fundamental
 | Parse address | `fun_network_address_parse(str)` | `NetworkAddressResult` |
 | Format address | `fun_network_address_to_string(addr, buf, size)` | `voidResult` |
 | TCP connect | `fun_network_tcp_connect(addr, &conn)` | `AsyncResult` |
-| TCP send | `fun_network_tcp_send(conn, request)` | `AsyncResult` |
+| TCP send | `fun_network_tcp_send(conn, data, length)` | `AsyncResult` |
 | TCP receive N bytes | `fun_network_tcp_receive_exact(conn, &response, n)` | `AsyncResult` |
 | TCP close | `fun_network_tcp_close(conn)` | `voidResult` |
-| UDP fire-and-forget | `fun_network_udp_send(addr, datagram)` | `AsyncResult` |
+| UDP fire-and-forget | `fun_network_udp_send(addr, data, length)` | `AsyncResult` |
+| TLS connect (TCP + handshake) | `fun_network_tls_connect(addr, hostname, &conn)` | `AsyncResult` |
+| Upgrade TCP → TLS | `fun_network_tls_upgrade(conn, hostname)` | `AsyncResult` |
 
 ---
 
@@ -50,22 +52,16 @@ int example_tcp_request(void)
     if (fun_error_is_error(fun_async_await(&r, 5000).error))
         return 1;
 
-    /* --- send --- */
-    const char   req_str[] = "PING\r\n";
-    MemoryResult req_mem   = fun_memory_allocate(sizeof(req_str) - 1);
-    if (fun_error_is_error(req_mem.error))
-        goto close;
-    fun_memory_copy((Memory)req_str, req_mem.value, sizeof(req_str) - 1);
-
-    NetworkBuffer req = { req_mem.value, sizeof(req_str) - 1 };
-    r = fun_network_tcp_send(conn, req);
+    /* --- send (data + length; the bytes must stay valid until completion) --- */
+    const char req_str[] = "PING\r\n";
+    r = fun_network_tcp_send(conn, req_str, sizeof(req_str) - 1);
     if (fun_error_is_error(fun_async_await(&r, 5000).error))
-        goto free_req;
+        goto close;
 
     /* --- receive 4-byte header (e.g. length prefix) --- */
     MemoryResult hdr_mem = fun_memory_allocate(4);
     if (fun_error_is_error(hdr_mem.error))
-        goto free_req;
+        goto close;
     NetworkBuffer hdr = { hdr_mem.value, 0 };
 
     r = fun_network_tcp_receive_exact(conn, &hdr, 4);
@@ -78,7 +74,6 @@ int example_tcp_request(void)
     /* r = fun_network_tcp_receive_exact(conn, &body, body_len); */
 
 free_hdr:  fun_memory_free(&hdr_mem.value);
-free_req:  fun_memory_free(&req_mem.value);
 close:     fun_network_tcp_close(conn);
     return 0;
 }
@@ -158,16 +153,10 @@ int example_udp_send(void)
     NetworkAddressResult addr_r = fun_network_address_parse("127.0.0.1:5140");
     if (fun_error_is_error(addr_r.error)) return 1;
 
-    const char   msg[]   = "hello";
-    MemoryResult msg_mem = fun_memory_allocate(sizeof(msg) - 1);
-    if (fun_error_is_error(msg_mem.error)) return 1;
-    fun_memory_copy((Memory)msg, msg_mem.value, sizeof(msg) - 1);
-
-    NetworkBuffer dgram = { msg_mem.value, sizeof(msg) - 1 };
-    AsyncResult r = fun_network_udp_send(addr_r.value, dgram);
+    const char msg[] = "hello";
+    AsyncResult r = fun_network_udp_send(addr_r.value, msg, sizeof(msg) - 1);
     fun_async_await(&r, 1000); /* completes immediately; no recv */
 
-    fun_memory_free(&msg_mem.value);
     return 0;
 }
 ```
@@ -226,4 +215,7 @@ NetworkAddress addr;   /* family, bytes[16], port — copy by value */
 
 - `fundamental-async.md` — `fun_async_await`, `fun_async_await_all`
 - `fundamental-memory.md` — `fun_memory_allocate`, `fun_memory_free`, `fun_memory_copy`
+- `fundamental-dns.md` — resolve a hostname to a `NetworkAddress`
+- `fundamental-tls.md` — `fun_network_tls_connect` / `fun_network_tls_upgrade`
+- `fundamental-http.md` — high-level HTTP/HTTPS GET (uses the network module)
 - `include/network/network.h` — complete API reference

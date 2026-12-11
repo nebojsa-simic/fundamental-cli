@@ -4,6 +4,22 @@
 #include "build/build.h"
 
 /**
+ * CPU/ISA target selected by the `cpu` config value.
+ */
+typedef enum {
+	BUILD_CPU_SCALAR,
+	BUILD_CPU_AVX2,
+	BUILD_CPU_AVX512,
+	BUILD_CPU_INVALID
+} BuildCpuTarget;
+
+/**
+ * Parse a cpu config value ("scalar"/"avx2"/"avx512").
+ * Returns BUILD_CPU_INVALID for any unrecognized value.
+ */
+BuildCpuTarget build_cpu_target_parse(String value);
+
+/**
  * Read project name from fun.ini into output buffer.
  * Returns 1 on success, 0 if absent or field not found.
  */

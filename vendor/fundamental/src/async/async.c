@@ -10,6 +10,20 @@ static void set_timeout_error(AsyncResult *result)
 	result->error = ERROR_RESULT_ASYNC_TIMEOUT;
 }
 
+/*
+ * Cancel a still-pending operation at its await deadline: pre-mark the
+ * result with the timeout error and give the poll function one final call
+ * so it can release the resources it owns, then re-assert the timeout
+ * status/error so the deadline remains authoritative regardless of what
+ * the final poll did.
+ */
+static void cancel_pending(AsyncResult *result)
+{
+	set_timeout_error(result);
+	result->poll(result);
+	set_timeout_error(result);
+}
+
 voidResult fun_async_await(AsyncResult *result, int timeout_ms)
 {
 	voidResult out;
@@ -18,7 +32,7 @@ voidResult fun_async_await(AsyncResult *result, int timeout_ms)
 	if (timeout_ms == 0) {
 		result->status = result->poll(result);
 		if (result->status == ASYNC_PENDING) {
-			set_timeout_error(result);
+			cancel_pending(result);
 			out.error = ERROR_RESULT_ASYNC_TIMEOUT;
 		} else if (result->status == ASYNC_ERROR) {
 			out.error = result->error;
@@ -36,7 +50,7 @@ voidResult fun_async_await(AsyncResult *result, int timeout_ms)
 
 		if (result->status == ASYNC_PENDING && timeout_ms > 0) {
 			if (arch_async_now_ms() >= deadline) {
-				set_timeout_error(result);
+				cancel_pending(result);
 				out.error = ERROR_RESULT_ASYNC_TIMEOUT;
 				return out;
 			}
@@ -77,10 +91,10 @@ voidResult fun_async_await_all(AsyncResult **results, size_t count,
 		}
 
 		if (timeout_ms == 0) {
-			/* single pass — mark all still-pending as timed out */
+			/* single pass — cancel all still-pending operations */
 			for (size_t i = 0; i < count; i++) {
 				if (results[i]->status == ASYNC_PENDING) {
-					set_timeout_error(results[i]);
+					cancel_pending(results[i]);
 					if (out.error.code == ERROR_CODE_NO_ERROR) {
 						out.error = ERROR_RESULT_ASYNC_TIMEOUT;
 					}
@@ -92,7 +106,7 @@ voidResult fun_async_await_all(AsyncResult **results, size_t count,
 		if (timeout_ms > 0 && arch_async_now_ms() >= deadline) {
 			for (size_t i = 0; i < count; i++) {
 				if (results[i]->status == ASYNC_PENDING) {
-					set_timeout_error(results[i]);
+					cancel_pending(results[i]);
 					if (out.error.code == ERROR_CODE_NO_ERROR) {
 						out.error = ERROR_RESULT_ASYNC_TIMEOUT;
 					}

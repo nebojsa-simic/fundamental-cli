@@ -243,6 +243,15 @@ char fun_path_separator(void);
  */
 CanReturnError(void) fun_file_size(Path path, uint64_t *size);
 
+/**
+ * Create or truncate a zero-length file at the given path.
+ *
+ * @param path REQUIRED - Path of the file to create
+ *
+ * @return ErrorResult with operation status
+ */
+ErrorResult fun_filesystem_create_file(Path path);
+
 // ------------------------------------------------------------------
 // Path Existence Checks
 // ------------------------------------------------------------------

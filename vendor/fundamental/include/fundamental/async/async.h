@@ -17,20 +17,32 @@ struct AsyncResult {
 /*
  * Wait until result completes or timeout_ms elapses.
  *   timeout_ms = -1 : block indefinitely
- *   timeout_ms =  0 : poll once and return immediately
+ *   timeout_ms =  0 : poll once and return immediately; if the operation is
+ *                     still pending, it is cancelled (see below)
  *   timeout_ms >  0 : wait up to timeout_ms milliseconds
  *
  * On timeout: result->status is set to ASYNC_ERROR,
  * result->error is set to ERROR_RESULT_ASYNC_TIMEOUT,
- * and that error is returned.
+ * and that error is returned. The operation is then cancelled: the poll
+ * function is invoked exactly one more time with the timeout error
+ * pre-marked in result->error so it can release the resources it owns;
+ * implementations detect this by checking
+ * result->error.code == ERROR_CODE_ASYNC_TIMEOUT at entry. The timeout
+ * status/error are re-asserted afterwards. Poll functions that own no
+ * resources (or ignore the marker) need no changes, though an
+ * implementation that ignores the marker still receives the extra final
+ * poll, which may advance a non-network operation (e.g. a process poll)
+ * one step before the timeout is returned. A result that timed
+ * out is terminal and must not be polled again by the caller.
  */
 CanReturnError(void) fun_async_await(AsyncResult *result, int timeout_ms);
 
 /*
  * Wait until all results complete or timeout_ms elapses.
  * Timeout applies as wall-clock across all results.
- * Any result still pending at deadline is set to ASYNC_ERROR /
- * ERROR_RESULT_ASYNC_TIMEOUT. Returns the first timeout error encountered.
+ * Any result still pending at deadline is cancelled (see fun_async_await)
+ * and set to ASYNC_ERROR / ERROR_RESULT_ASYNC_TIMEOUT. Returns the first
+ * timeout error encountered.
  */
 CanReturnError(void)
 	fun_async_await_all(AsyncResult **results, size_t count, int timeout_ms);
