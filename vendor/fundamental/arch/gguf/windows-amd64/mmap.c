@@ -35,8 +35,9 @@ void *_gguf_platform_open(const char *path, uint64_t *out_size,
 	return view;
 }
 
-void _gguf_platform_close(void *data, void *handles[2])
+void _gguf_platform_close(void *data, uint64_t mapped_size, void *handles[2])
 {
+	(void)mapped_size; /* UnmapViewOfFile does not take a length. */
 	if (data)
 		UnmapViewOfFile(data);
 	if (handles[1])

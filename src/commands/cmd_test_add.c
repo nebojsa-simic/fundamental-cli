@@ -30,9 +30,12 @@ int cmd_test_add_execute(int argc, const char **argv)
 	fun_string_copy(module_name, test_dir + 6, sizeof(test_dir) - 6);
 	test_dir[6 + module_len] = '\0';
 
-	Path _td_path = { (const char *[8]){ 0 }, 0, false };
-	fun_path_from_string(test_dir, &_td_path);
-	ErrorResult mkdir_result = fun_filesystem_create_directory(_td_path);
+	const char *_td_comps[FUN_PATH_MAX_COMPONENTS];
+	Path _td_path = { _td_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	ErrorResult _td_conv = fun_path_from_string(test_dir, &_td_path);
+	ErrorResult mkdir_result = fun_error_is_error(_td_conv) ?
+								   _td_conv :
+								   fun_filesystem_create_directory(_td_path);
 	if (fun_error_is_error(mkdir_result)) {
 		fun_console_write("Error: Failed to create directory ");
 		fun_console_write_line(test_dir);

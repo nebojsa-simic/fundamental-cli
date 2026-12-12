@@ -252,9 +252,13 @@ static void scan_directory_recursive(Path dir_path, SourceScanResult *result,
 
 		/* Build path to child */
 		const char *entry_comps[2] = { entry, NULL };
-		Path entry_path = { entry_comps, 1, false };
-		Path child_path = { (const char *[8]){ 0 }, 0, false };
-		fun_path_join(dir_path, entry_path, &child_path);
+		Path entry_path = { entry_comps, 1, false, 2 };
+		const char *child_comps[FUN_PATH_MAX_COMPONENTS + 1];
+		Path child_path = { child_comps, 0, false,
+							FUN_PATH_MAX_COMPONENTS + 1 };
+		ErrorResult join_err = fun_path_join(dir_path, entry_path, &child_path);
+		if (fun_error_is_error(join_err))
+			continue;
 
 		if (type[0] == 'F') {
 			/* .c file? */
@@ -344,22 +348,22 @@ SourceScanResult build_scan_sources(void)
 
 	/* Project src/ directory (no platform filtering) */
 	const char *src_comp[] = { "src" };
-	Path src_path = { src_comp, 1, false };
+	Path src_path = { src_comp, 1, false, 1 };
 	scan_directory_recursive(src_path, &result, 0, platform_str, 0, NULL, cpu);
 
 	/* Project arch/ directory (filter by platform string) */
 	const char *arch_comp[] = { "arch" };
-	Path arch_path = { arch_comp, 1, false };
+	Path arch_path = { arch_comp, 1, false, 1 };
 	scan_directory_recursive(arch_path, &result, 0, platform_str, 1, NULL, cpu);
 
 	/* Vendor src/ directory (no platform filtering) */
 	const char *vs_comp[] = { "vendor", "fundamental", "src" };
-	Path vs_path = { vs_comp, 3, false };
+	Path vs_path = { vs_comp, 3, false, 3 };
 	scan_directory_recursive(vs_path, &result, 0, platform_str, 0, NULL, cpu);
 
 	/* Vendor arch/ directory (filter by platform string) */
 	const char *va_comp[] = { "vendor", "fundamental", "arch" };
-	Path va_path = { va_comp, 3, false };
+	Path va_path = { va_comp, 3, false, 3 };
 	scan_directory_recursive(va_path, &result, 0, platform_str, 1, NULL, cpu);
 
 	return result;
@@ -401,7 +405,7 @@ char *build_append(char *ptr, const char *s, char *buf_end)
  * -------------------------------------------------------------------------- */
 static void build_delete_file_if_exists(const char *path)
 {
-	Path _del_path = { (const char *[]){ path }, 1, false };
+	Path _del_path = { (const char *[]){ path }, 1, false, 1 };
 	boolResult exists = fun_file_exists(_del_path);
 	if (fun_error_is_error(exists.error) || !exists.value)
 		return;

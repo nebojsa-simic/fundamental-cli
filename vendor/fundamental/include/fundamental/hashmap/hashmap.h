@@ -42,6 +42,12 @@ typedef struct {
 	ErrorResult error;
 } HashMapResult;
 
+// Visitor called once per stored entry by fun_hashmap_for_each().
+// key and value point to the map's stored key/value slots (not copies); return
+// true to continue the walk or false to stop early.
+typedef bool (*HashMapEachFunction)(const void *key, const void *value,
+									void *context);
+
 // Error codes specific to HashMap
 #define ERROR_CODE_KEY_NOT_FOUND 201
 #define ERROR_CODE_HASHMAP_FULL 202
@@ -59,6 +65,14 @@ ErrorResult fun_hashmap_remove(HashMap *map, const void *key);
 ErrorResult fun_hashmap_contains(const HashMap *map, const void *key,
 								 bool *out_contains);
 size_t fun_hashmap_size(const HashMap *map);
+// Visit every stored entry in unspecified order. Stopping early by returning
+// false from fn is not an error; the function then reports success.
+// The map must not be mutated or destroyed during the walk: the walk reads the
+// next entry after fn returns, so removing any entry (or destroying the map)
+// from the callback is a use-after-free. An entry inserted during the walk may
+// or may not be visited. NULL map or fn returns ERROR_CODE_NULL_POINTER.
+ErrorResult fun_hashmap_for_each(const HashMap *map, HashMapEachFunction fn,
+								 void *context);
 ErrorResult fun_hashmap_destroy(HashMap *map);
 
 // Macro to define type-safe HashMap with custom hash/equals functions

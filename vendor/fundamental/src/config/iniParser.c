@@ -151,3 +151,235 @@ ErrorResult fun_ini_parse(char *content, size_t content_len, HashMap *out_pairs)
 
 	return ERROR_RESULT_NO_ERROR;
 }
+
+/* ------------------------------------------------------------------
+ * Single-key persistence (write path)
+ *
+ * Scans pristine file text with the same line rules as fun_ini_parse(),
+ * replaces the value token of the last matching line in place, or appends a
+ * new line. No libc: overlapping copies go through fun_memory_copy().
+ * ------------------------------------------------------------------ */
+
+static bool set_is_blank(char c)
+{
+	/* Keep in sync with ini_trim() above and cfg_is_blank() in config.c */
+	return c == ' ' || c == '\t';
+}
+
+/* Does the raw value token read back as the requested value? Mirrors
+ * ini_trim() + ini_strip_quotes(): surrounding spaces/tabs are already
+ * excluded from the token, one surrounding quote pair is stripped. */
+static bool set_value_reads_as(const char *raw, size_t raw_len,
+							   const char *value, size_t value_len)
+{
+	if (raw_len >= 2 && raw[0] == '"' && raw[raw_len - 1] == '"') {
+		raw++;
+		raw_len -= 2;
+	}
+	if (raw_len != value_len)
+		return false;
+	for (size_t i = 0; i < raw_len; i++) {
+		if (raw[i] != value[i])
+			return false;
+	}
+	return true;
+}
+
+/* A value that is fully wrapped in quotes needs one extra pair to survive
+ * the parser's quote stripping. */
+static bool set_needs_quote_wrap(const char *value, size_t value_len)
+{
+	return value_len >= 2 && value[0] == '"' && value[value_len - 1] == '"';
+}
+
+static size_t set_encoded_len(const char *value, size_t value_len)
+{
+	return set_needs_quote_wrap(value, value_len) ? value_len + 2 : value_len;
+}
+
+static void set_write_encoded(char *dst, const char *value, size_t value_len)
+{
+	if (set_needs_quote_wrap(value, value_len))
+		*dst++ = '"';
+	for (size_t i = 0; i < value_len; i++)
+		dst[i] = value[i];
+	if (set_needs_quote_wrap(value, value_len))
+		dst[value_len] = '"';
+}
+
+ErrorResult fun_ini_set_line(char *content, size_t content_len, size_t capacity,
+							 const char *key, const char *value,
+							 size_t *out_len, bool *out_changed,
+							 bool *out_updated)
+{
+	if (!content || !key || !value || !out_len || !out_changed || !out_updated)
+		return ERROR_RESULT_NULL_POINTER;
+
+	/* Internal contract: content_len must fit the caller's capacity */
+	if (content_len > capacity)
+		return ERROR_RESULT_BUFFER_TOO_SMALL;
+
+	/* The reader ignores empty keys, so a write must never target them */
+	if (*key == '\0')
+		return ERROR_RESULT_CONFIG_PARSE_ERROR;
+
+	size_t key_len = fun_string_length(key);
+	size_t value_len = fun_string_length(value);
+	size_t encoded_len = set_encoded_len(value, value_len);
+
+	/* The reader stops at the first NUL byte (fun_ini_parse), so everything
+	 * after it is dead text. Work on the visible prefix and carry the dead
+	 * bytes along untouched, so no byte outside the value token is lost. */
+	size_t eff_len = content_len;
+	for (size_t i = 0; i < content_len; i++) {
+		if (content[i] == '\0') {
+			eff_len = i;
+			break;
+		}
+	}
+	size_t dead_len = content_len - eff_len;
+
+	/* Locate the last matching line's value span (reader semantics) */
+	bool matched = false;
+	size_t match_start = 0;
+	size_t match_len = 0;
+
+	size_t pos = 0;
+	while (pos < eff_len) {
+		size_t line_start = pos;
+		size_t line_end = pos;
+		while (line_end < eff_len && content[line_end] != '\n')
+			line_end++;
+
+		size_t content_end = line_end;
+		/* ini_trim() strips trailing '\r' as well, so match that */
+		while (content_end > line_start && content[content_end - 1] == '\r')
+			content_end--;
+
+		size_t p = line_start;
+		while (p < content_end && set_is_blank(content[p]))
+			p++;
+
+		/* Blank lines, comment lines and lines without '=' are ignored */
+		if (p < content_end && content[p] != ';' && content[p] != '#') {
+			size_t eq = p;
+			while (eq < content_end && content[eq] != '=')
+				eq++;
+
+			if (eq < content_end) {
+				size_t key_end = eq;
+				while (key_end > p && (set_is_blank(content[key_end - 1]) ||
+									   content[key_end - 1] == '\r'))
+					key_end--;
+				size_t line_key_len = key_end - p;
+
+				if (line_key_len == key_len) {
+					bool same = true;
+					for (size_t i = 0; i < key_len; i++) {
+						if (content[p + i] != key[i]) {
+							same = false;
+							break;
+						}
+					}
+					if (same) {
+						size_t v_start = eq + 1;
+						while (v_start < content_end &&
+							   set_is_blank(content[v_start]))
+							v_start++;
+						size_t v_end = content_end;
+						while (v_end > v_start &&
+							   (set_is_blank(content[v_end - 1]) ||
+								content[v_end - 1] == '\r'))
+							v_end--;
+						matched = true;
+						match_start = v_start;
+						match_len = v_end - v_start;
+					}
+				}
+			}
+		}
+
+		pos = (line_end < eff_len) ? line_end + 1 : line_end;
+	}
+
+	if (matched) {
+		*out_updated = true;
+
+		if (set_value_reads_as(content + match_start, match_len, value,
+							   value_len)) {
+			*out_changed = false;
+			*out_len = content_len;
+			return ERROR_RESULT_NO_ERROR;
+		}
+
+		size_t new_len = eff_len - match_len + encoded_len + dead_len;
+		if (new_len > capacity)
+			return ERROR_RESULT_BUFFER_TOO_SMALL;
+
+		size_t tail = eff_len - (match_start + match_len);
+		fun_memory_copy(content + match_start + match_len,
+						content + match_start + encoded_len, tail + dead_len);
+		set_write_encoded(content + match_start, value, value_len);
+		content[new_len] = '\0';
+
+		*out_changed = true;
+		*out_len = new_len;
+		return ERROR_RESULT_NO_ERROR;
+	}
+
+	/* Append a new line using the file's dominant line ending */
+	const char *eol = "\n";
+	size_t eol_len = 1;
+	{
+		size_t crlf = 0;
+		size_t lf = 0;
+		for (size_t i = 0; i < eff_len; i++) {
+			if (content[i] != '\n')
+				continue;
+			if (i > 0 && content[i - 1] == '\r')
+				crlf++;
+			else
+				lf++;
+		}
+		if (crlf > 0 && crlf >= lf) {
+			eol = "\r\n";
+			eol_len = 2;
+		}
+	}
+
+	size_t prefix_len = 0;
+	if (eff_len > 0 && content[eff_len - 1] != '\n')
+		prefix_len = eol_len;
+
+	/* key + " = " + encoded value + eol (+ optional terminating eol) */
+	size_t add_len = prefix_len + key_len + 3 + encoded_len + eol_len;
+	size_t new_len = eff_len + add_len + dead_len;
+	if (new_len > capacity)
+		return ERROR_RESULT_BUFFER_TOO_SMALL;
+
+	/* Shift the dead suffix right before writing the new line */
+	if (dead_len > 0)
+		fun_memory_copy(content + eff_len, content + eff_len + add_len,
+						dead_len);
+
+	char *dst = content + eff_len;
+	if (prefix_len > 0) {
+		for (size_t i = 0; i < eol_len; i++)
+			*dst++ = eol[i];
+	}
+	for (size_t i = 0; i < key_len; i++)
+		*dst++ = key[i];
+	*dst++ = ' ';
+	*dst++ = '=';
+	*dst++ = ' ';
+	set_write_encoded(dst, value, value_len);
+	dst += encoded_len;
+	for (size_t i = 0; i < eol_len; i++)
+		*dst++ = eol[i];
+	content[new_len] = '\0';
+
+	*out_changed = true;
+	*out_updated = false;
+	*out_len = new_len;
+	return ERROR_RESULT_NO_ERROR;
+}

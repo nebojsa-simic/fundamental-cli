@@ -645,9 +645,15 @@ static int test_serialize_deserialize(void)
 static int test_real_source_files(void)
 {
 	const char *src_path = "../../src/commands/cmd_version.c";
-	Path path = { 0 };
+	const char *path_comps[FUN_PATH_MAX_COMPONENTS];
+	Path path = { path_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
 	char path_buf[256];
-	fun_path_from_cstr(src_path, path_buf, sizeof(path_buf), &path);
+	if (fun_error_is_error(
+			fun_path_from_cstr(src_path, path_buf, sizeof(path_buf), &path))) {
+		fun_console_write_line(
+			"  (skipping 1a.19: invalid cmd_version.c path)");
+		return 0;
+	}
 
 	boolResult exists = fun_file_exists(path);
 	if (!exists.value) {

@@ -101,7 +101,10 @@ static int ensure_vendor_dir(void)
 {
 	char buffer[256];
 	const char *components[32];
-	Path path = { .components = components, .count = 0, .is_absolute = false };
+	Path path = { .components = components,
+				  .count = 0,
+				  .is_absolute = false,
+				  .capacity = 32 };
 
 	ErrorResult parsed =
 		fun_path_from_cstr(VENDOR_DIR, buffer, sizeof(buffer), &path);

@@ -215,6 +215,24 @@ size_t fun_hashmap_size(const HashMap *map)
 	return map->entry_count;
 }
 
+ErrorResult fun_hashmap_for_each(const HashMap *map, HashMapEachFunction fn,
+								 void *context)
+{
+	if (!map || !fn)
+		return ERROR_RESULT_NULL_POINTER;
+
+	for (size_t i = 0; i < map->bucket_count; i++) {
+		HashMapEntry *current = map->buckets[i];
+		while (current) {
+			if (!fn(current->key, current->value, context))
+				return ERROR_RESULT_NO_ERROR;
+			current = current->next;
+		}
+	}
+
+	return ERROR_RESULT_NO_ERROR;
+}
+
 ErrorResult fun_hashmap_destroy(HashMap *map)
 {
 	if (!map) {

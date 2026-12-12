@@ -6,10 +6,13 @@
  *   fun_platform_env_lookup     - Read env var using GetEnvironmentVariableA()
  *   fun_platform_get_executable_dir - Get directory of running executable
  *   fun_platform_read_text_file - Read a text file of unknown size
+ *   fun_platform_get_file_size  - Size of an existing file
+ *   fun_platform_write_text_file - Replace an existing file's contents
  */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -73,9 +76,19 @@ int fun_platform_env_lookup(const char *env_var_name, char *out_buf,
 	}
 
 	/* No mock environment - use real Windows environment */
+	SetLastError(ERROR_SUCCESS);
 	DWORD result =
 		GetEnvironmentVariableA(env_var_name, out_buf, (DWORD)buf_size);
-	if (result == 0 || result >= (DWORD)buf_size)
+	if (result == 0) {
+		/* 0 is "not found" or "present with an empty value"; only the
+		 * former carries ERROR_ENVVAR_NOT_FOUND. An empty value must win
+		 * over lower-priority sources like it does on Linux. */
+		if (GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+			return -1;
+		out_buf[0] = '\0';
+		return 0;
+	}
+	if (result >= (DWORD)buf_size)
 		return -1;
 
 	return 0;
@@ -118,8 +131,15 @@ int fun_platform_get_executable_dir(char *out_dir, size_t buf_size)
 	return 0;
 }
 
+/* Forward declaration: the read helper below refuses reparse points too. */
+static bool fun_platform_is_reparse_point(HANDLE handle);
+
 /*
  * Read an entire text file into a buffer.
+ *
+ * Only regular files are read: symbolic links and other reparse points are
+ * opened as the link itself (FILE_FLAG_OPEN_REPARSE_POINT) and refused, so an
+ * INI path cannot disclose another file.
  *
  * @param path           Path to the file
  * @param buffer         Output buffer
@@ -133,13 +153,19 @@ int fun_platform_read_text_file(const char *path, char *buffer, size_t max_size,
 	if (!path || !buffer || !out_bytes_read || max_size == 0)
 		return -2;
 
-	HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
-							   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	HANDLE hFile =
+		CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
 	if (hFile == INVALID_HANDLE_VALUE) {
 		DWORD err = GetLastError();
 		return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ?
 				   -1 :
 				   -2;
+	}
+
+	if (fun_platform_is_reparse_point(hFile)) {
+		CloseHandle(hFile);
+		return -1;
 	}
 
 	DWORD bytes_read = 0;
@@ -152,4 +178,107 @@ int fun_platform_read_text_file(const char *path, char *buffer, size_t max_size,
 	buffer[bytes_read] = '\0';
 	*out_bytes_read = (size_t)bytes_read;
 	return 0;
+}
+
+/*
+ * Symlinks/junctions must never become INI write targets: a file swapped for a
+ * link between load and write would otherwise redirect the write.
+ */
+static bool fun_platform_is_reparse_point(HANDLE handle)
+{
+	BY_HANDLE_FILE_INFORMATION info;
+	if (!GetFileInformationByHandle(handle, &info))
+		return true; /* unknown: treat as unsafe */
+	return (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+/*
+ * Get the size in bytes of an existing file.
+ *
+ * @param path      Path to the file
+ * @param out_size  Receives the size on success
+ * @return 0 on success, -1 if the file does not exist, -2 on other error
+ */
+int fun_platform_get_file_size(const char *path, size_t *out_size)
+{
+	if (!path || !out_size)
+		return -2;
+
+	HANDLE hFile =
+		CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	if (hFile == INVALID_HANDLE_VALUE) {
+		DWORD err = GetLastError();
+		return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ?
+				   -1 :
+				   -2;
+	}
+
+	if (fun_platform_is_reparse_point(hFile)) {
+		CloseHandle(hFile);
+		return -1;
+	}
+
+	LARGE_INTEGER size;
+	BOOL ok = GetFileSizeEx(hFile, &size);
+	CloseHandle(hFile);
+
+	if (!ok || size.QuadPart < 0)
+		return -2;
+
+	*out_size = (size_t)size.QuadPart;
+	return 0;
+}
+
+/*
+ * Replace an existing file's contents with len bytes.
+ *
+ * The file is opened with OPEN_EXISTING, so a missing file is never created.
+ * The handle is truncated to the written length afterwards, so shorter content
+ * leaves no stale tail.
+ *
+ * @param path  Path to the file
+ * @param data  Bytes to write
+ * @param len   Number of bytes
+ * @return 0 on success, -1 if the file does not exist, -2 on other error
+ */
+int fun_platform_write_text_file(const char *path, const char *data, size_t len)
+{
+	if (!path || !data)
+		return -2;
+
+	HANDLE hFile =
+		CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	if (hFile == INVALID_HANDLE_VALUE) {
+		DWORD err = GetLastError();
+		return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ?
+				   -1 :
+				   -2;
+	}
+
+	if (fun_platform_is_reparse_point(hFile)) {
+		CloseHandle(hFile);
+		return -1;
+	}
+
+	BOOL ok = TRUE;
+	size_t total = 0;
+	while (total < len) {
+		size_t remaining = len - total;
+		DWORD chunk = (DWORD)(remaining > 0x7FFFFFFF ? 0x7FFFFFFF : remaining);
+		DWORD written = 0;
+		if (!WriteFile(hFile, data + total, chunk, &written, NULL) ||
+			written == 0) {
+			ok = FALSE;
+			break;
+		}
+		total += (size_t)written;
+	}
+
+	if (ok && !SetEndOfFile(hFile))
+		ok = FALSE;
+
+	CloseHandle(hFile);
+	return ok ? 0 : -2;
 }

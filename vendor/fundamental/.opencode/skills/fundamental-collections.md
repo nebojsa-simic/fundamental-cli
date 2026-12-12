@@ -21,7 +21,7 @@ I provide copy-paste examples for using collections in the Fundamental Library.
 | Collection | Type Definition | Operations |
 |------------|----------------|------------|
 | Dynamic Array | `DEFINE_ARRAY_TYPE(T)` | create, push, get, pop, destroy |
-| HashMap | `StringIntHashMap`, `StringStringHashMap` | put, get, delete, iterate |
+| HashMap | `HashMap` + hash/equals | put, get, contains, remove, for_each |
 | Set | `IntSet`, `StringSet` | add, contains, remove |
 | RB-Tree | `IntRBTree`, `StringRBTree` | insert, search, delete |
 
@@ -108,45 +108,52 @@ void array_example(void)
 
 ## Task: Use HashMap (String Keys, Int Values)
 
-Store and retrieve key-value pairs.
+Store and retrieve key-value pairs with the generic `HashMap` API. The map
+stores the key/value bytes you pass in; for `char *` keys, the hash and equals
+functions must dereference the stored pointer.
 
 ```c
-#include "hashmap/hashmap.h"
-#include "console/console.h"
+#include "fundamental/hashmap/hashmap.h"
 
-void hashmap_int_example(void)
+static uint64_t string_key_hash(const void *key)
 {
-    // Create hashmap
-    StringIntHashMapResult hm_result = fun_hashmap_string_int_create(16);
-    if (fun_error_is_error(hm_result.error)) {
+    return fun_hash_string(*(const char *const *)key);
+}
+
+static bool string_key_equals(const void *k1, const void *k2)
+{
+    return fun_equals_string(*(const char *const *)k1,
+                             *(const char *const *)k2);
+}
+
+void hashmap_string_int_example(void)
+{
+    HashMapResult map_result = fun_hashmap_create(
+        sizeof(char *), sizeof(int), 16, string_key_hash, string_key_equals);
+    if (fun_error_is_error(map_result.error)) {
         return;
     }
-    StringIntHashMap *hm = &hm_result.value;
-    
-    // Put values
-    fun_hashmap_string_int_put(hm, "port", 5432);
-    fun_hashmap_string_int_put(hm, "timeout", 30);
-    fun_hashmap_string_int_put(hm, "retries", 3);
-    
+    HashMap *map = &map_result.value;
+
+    // Put a value (the key pointer must outlive the map)
+    const char *port_key = "port";
+    int port_value = 5432;
+    fun_hashmap_put(map, &port_key, &port_value);
+
     // Get value
-    IntResult value_result = fun_hashmap_string_int_get(hm, "port");
-    if (fun_error_is_error(value_result.error)) {
-        // Key not found
-    } else {
-        int port = value_result.value;  // 5432
+    int port = 0;
+    ErrorResult value_result = fun_hashmap_get(map, &port_key, &port);
+    if (fun_error_is_ok(value_result.error)) {
+        // port == 5432
     }
-    
+
     // Check if key exists
-    BoolResult exists = fun_hashmap_string_int_contains(hm, "timeout");
-    if (exists.value) {
-        // Key exists
-    }
-    
-    // Delete key
-    fun_hashmap_string_int_delete(hm, "retries");
-    
-    // Destroy (REQUIRED)
-    fun_hashmap_string_int_destroy(hm);
+    bool exists = false;
+    fun_hashmap_contains(map, &port_key, &exists);
+
+    // Remove and destroy
+    fun_hashmap_remove(map, &port_key);
+    fun_hashmap_destroy(map);
 }
 ```
 
@@ -154,70 +161,97 @@ void hashmap_int_example(void)
 
 ## Task: Use HashMap (String Keys, String Values)
 
-Store string key-value pairs.
+Store string key-value pairs with the same generic API; only the value size
+changes. Reuse `string_key_hash`/`string_key_equals` from the previous example
+(or restate them in this block).
 
 ```c
-#include "hashmap/hashmap.h"
+#include "fundamental/hashmap/hashmap.h"
 
-void hashmap_string_example(void)
+void hashmap_string_string_example(void)
 {
-    StringStringHashMapResult hm_result = fun_hashmap_string_string_create(16);
-    StringStringHashMap *hm = &hm_result.value;
-    
-    // Put string values
-    fun_hashmap_string_string_put(hm, "host", "localhost");
-    fun_hashmap_string_string_put(hm, "database", "myapp");
-    
-    // Get value
-    StringResult value = fun_hashmap_string_string_get(hm, "host");
-    if (fun_error_is_ok(value.error)) {
-        const char *host = value.value;  // "localhost"
+    HashMapResult map_result = fun_hashmap_create(
+        sizeof(char *), sizeof(char *), 16, string_key_hash, string_key_equals);
+    if (fun_error_is_error(map_result.error)) {
+        return;
     }
-    
-    // Destroy
-    fun_hashmap_string_string_destroy(hm);
+    HashMap *map = &map_result.value;
+
+    // Put string values (pointers must outlive the map)
+    const char *host_key = "host";
+    const char *host_value = "localhost";
+    fun_hashmap_put(map, &host_key, &host_value);
+
+    // Get value
+    const char *host = NULL;
+    ErrorResult value = fun_hashmap_get(map, &host_key, &host);
+    if (fun_error_is_ok(value.error)) {
+        // host == "localhost"
+    }
+
+    fun_hashmap_destroy(map);
 }
 ```
 
 **Key Points:**
-- HashMap does NOT copy string keys/values
-- Ensure strings outlive the hashmap (or use owned strings)
+- HashMap copies the pointer slot but NOT the pointed-to string contents
+- Ensure the strings outlive the hashmap (or use owned strings)
+- String-key hash/equals helpers must dereference the stored `char *` slot
 
 ---
 
 ## Task: Iterate HashMap
 
-Loop over all key-value pairs.
+Visit all key-value pairs with `fun_hashmap_for_each()`. Iteration order is
+unspecified, and the callback receives the map's stored key/value pointers.
 
 ```c
-#include "hashmap/hashmap.h"
-#include "console/console.h"
+#include "fundamental/hashmap/hashmap.h"
+#include "fundamental/console/console.h"
+#include "fundamental/string/string.h"
+
+// Return true to continue, false to stop early (still a successful walk)
+static bool print_int_pair(const void *key, const void *value, void *context)
+{
+    (void)context;
+    char buf[32];
+
+    fun_console_write("Key: ");
+    fun_string_from_int(*(const int *)key, 10, buf, sizeof(buf));
+    fun_console_write_line(buf);
+
+    fun_console_write("Value: ");
+    fun_string_from_int(*(const int *)value, 10, buf, sizeof(buf));
+    fun_console_write_line(buf);
+
+    return true;
+}
 
 void hashmap_iterate_example(void)
 {
-    StringIntHashMapResult hm_result = fun_hashmap_string_int_create(16);
-    StringIntHashMap *hm = &hm_result.value;
-    
-    // Populate
-    fun_hashmap_string_int_put(hm, "a", 1);
-    fun_hashmap_string_int_put(hm, "b", 2);
-    fun_hashmap_string_int_put(hm, "c", 3);
-    
-    // Get count
-    size_t count = fun_hashmap_string_int_count(hm);
-    
-    // Iterate by index
-    for (size_t i = 0; i < count; i++) {
-        HashMapStringIntEntry entry = fun_hashmap_string_int_get_at(hm, i);
-        
-        fun_console_write("Key: ");
-        fun_console_write_line(entry.key);
-        // fun_console_write_line(entry.value);  // Print value
-    }
-    
-    fun_hashmap_string_int_destroy(hm);
+    HashMapResult map_result = fun_hashmap_create(
+        sizeof(int), sizeof(int), 16, fun_hash_int, fun_equals_int);
+    if (fun_error_is_error(map_result.error))
+        return;
+
+    HashMap *map = &map_result.value;
+    int key = 1;
+    int value = 10;
+    fun_hashmap_put(map, &key, &value);
+
+    ErrorResult walk = fun_hashmap_for_each(map, print_int_pair, NULL);
+    // walk.code == ERROR_CODE_NO_ERROR for a full or early-stopped walk
+
+    fun_hashmap_destroy(map);
 }
 ```
+
+**Key Points:**
+- `fun_hashmap_for_each()` is the generic traversal API; there is no
+  index-based `get_at()` or `count()` iteration API.
+- Do not mutate or destroy the map while the walk is running; removing an entry
+  from the callback is a use-after-free.
+- NULL map or callback reports `ERROR_CODE_NULL_POINTER`.
 
 ---
 

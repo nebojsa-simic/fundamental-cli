@@ -97,8 +97,14 @@ void await_with_timeout_example(AsyncResult *op)
 
 **Timeout semantics:**
 - `-1` — block indefinitely
-- `0` — single poll, return timeout immediately if still pending
+- `0` — one-shot: poll once; a still-pending op is cancelled with
+`ASYNC_TIMEOUT`
 - `> 0` — deadline in milliseconds from now
+
+While the operation is pending, the await polls it: a short bounded burst first
+(so multi-step operations finish without a timer delay), then about 1 ms between
+polls, so a blocked wait uses almost no CPU instead of spinning. The first poll
+is immediate. On Windows the sleep can round up to the ~15.6 ms timer tick.
 
 ---
 

@@ -181,13 +181,23 @@ int test_has_build_scripts(String test_dir)
 					sizeof(linux_path) - len - 1);
 	linux_path[len + 1 + 20] = '\0';
 
-	Path _wp_path = { (const char *[8]){ 0 }, 0, false };
-	fun_path_from_string(windows_path, &_wp_path);
-	boolResult win_exists = fun_file_exists(_wp_path);
+	const char *_wp_comps[FUN_PATH_MAX_COMPONENTS];
+	Path _wp_path = { _wp_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	ErrorResult _wp_conv = fun_path_from_string(windows_path, &_wp_path);
+	boolResult win_exists;
+	win_exists.error = _wp_conv;
+	win_exists.value = false;
+	if (fun_error_is_ok(_wp_conv))
+		win_exists = fun_file_exists(_wp_path);
 
-	Path _lp_path = { (const char *[8]){ 0 }, 0, false };
-	fun_path_from_string(linux_path, &_lp_path);
-	boolResult lin_exists = fun_file_exists(_lp_path);
+	const char *_lp_comps[FUN_PATH_MAX_COMPONENTS];
+	Path _lp_path = { _lp_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	ErrorResult _lp_conv = fun_path_from_string(linux_path, &_lp_path);
+	boolResult lin_exists;
+	lin_exists.error = _lp_conv;
+	lin_exists.value = false;
+	if (fun_error_is_ok(_lp_conv))
+		lin_exists = fun_file_exists(_lp_path);
 
 	return (fun_error_is_ok(win_exists.error) && win_exists.value) &&
 		   (fun_error_is_ok(lin_exists.error) && lin_exists.value);

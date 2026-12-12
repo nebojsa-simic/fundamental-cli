@@ -52,6 +52,43 @@ static size_t string_length(const char *s)
 	return len;
 }
 
+// Helper: Validate a Path used as input (components are read up to count).
+static ErrorResult validate_input_path(Path path)
+{
+	if (path.count > 0 && path.components == NULL) {
+		return fun_error_result(ERROR_CODE_NULL_POINTER,
+								"Path components is NULL");
+	}
+	if (path.count > path.capacity) {
+		return fun_error_result(ERROR_CODE_PATH_INVALID,
+								"Path count exceeds capacity");
+	}
+	return ERROR_RESULT_NO_ERROR;
+}
+
+// Helper: Validate a Path used as output for a measured result size.
+// A destination's count is ignored and capacity is checked before the
+// pointer: a zero-capacity destination can never receive components.
+static ErrorResult validate_output_path(const Path *output, size_t result_count)
+{
+	if (output->capacity == 0) {
+		if (result_count == 0) {
+			return ERROR_RESULT_NO_ERROR;
+		}
+		return fun_error_result(ERROR_CODE_BUFFER_TOO_SMALL,
+								"Destination capacity is 0");
+	}
+	if (output->components == NULL) {
+		return fun_error_result(ERROR_CODE_NULL_POINTER,
+								"Output Path components array is NULL");
+	}
+	if (result_count > output->capacity) {
+		return fun_error_result(ERROR_CODE_BUFFER_TOO_SMALL,
+								"Too many path components");
+	}
+	return ERROR_RESULT_NO_ERROR;
+}
+
 // ==================================================================
 // Path Type Implementation
 // ==================================================================
@@ -66,24 +103,11 @@ ErrorResult fun_path_from_string(char *path, OutputPath output)
 		return fun_error_result(ERROR_CODE_NULL_POINTER, "Output Path is NULL");
 	}
 
-	if (output->components == NULL) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Output Path components array is NULL");
-	}
-
-	output->count = 0;
-	output->is_absolute = false;
-
-	if (path[0] == '\0') {
-		return ERROR_RESULT_NO_ERROR;
-	}
-
-	output->is_absolute = is_absolute_path(path);
-
 	size_t path_len = string_length(path);
+	bool absolute = is_absolute_path(path);
 	size_t start = 0;
 
-	if (output->is_absolute) {
+	if (absolute) {
 		if (path[0] == '/') {
 			start = 1;
 		} else if (path[1] == ':') {
@@ -91,19 +115,30 @@ ErrorResult fun_path_from_string(char *path, OutputPath output)
 		}
 	}
 
+	/* Measure first so an over-capacity result writes nothing. */
+	size_t result_count = 0;
 	size_t component_start = start;
-	size_t max_components = 256;
-
 	for (size_t i = start; i <= path_len; i++) {
 		if (i == path_len || is_separator(path[i])) {
-			size_t component_len = i - component_start;
+			if (i > component_start) {
+				result_count++;
+			}
+			component_start = i + 1;
+		}
+	}
 
-			if (component_len > 0) {
-				if (output->count >= max_components) {
-					return fun_error_result(ERROR_CODE_BUFFER_TOO_SMALL,
-											"Too many path components");
-				}
+	ErrorResult validation = validate_output_path(output, result_count);
+	if (fun_error_is_error(validation)) {
+		return validation;
+	}
 
+	output->count = 0;
+	output->is_absolute = absolute;
+
+	component_start = start;
+	for (size_t i = start; i <= path_len; i++) {
+		if (i == path_len || is_separator(path[i])) {
+			if (i > component_start) {
 				// Null-terminate this component in the mutable buffer
 				if (i < path_len) {
 					path[i] = '\0';
@@ -133,18 +168,27 @@ ErrorResult fun_path_to_string(Path path, OutputString output,
 								"Buffer size is 0");
 	}
 
-	if (path.components == NULL && path.count > 0) {
+	if (path.count > 0 && path.components == NULL) {
 		return fun_error_result(ERROR_CODE_NULL_POINTER,
 								"Path components is NULL");
 	}
 
-	output[0] = '\0';
+	if (path.count > path.capacity) {
+		return fun_error_result(ERROR_CODE_PATH_INVALID,
+								"Path count exceeds capacity");
+	}
 
 	if (path.count == 0) {
+		if (buffer_size < 2) {
+			return fun_error_result(ERROR_CODE_BUFFER_TOO_SMALL,
+									"Buffer too small");
+		}
 		output[0] = '.';
 		output[1] = '\0';
 		return ERROR_RESULT_NO_ERROR;
 	}
+
+	output[0] = '\0';
 
 	// Calculate required size first
 	size_t required_size = 0;
@@ -202,24 +246,55 @@ ErrorResult fun_path_join(Path base, Path relative, OutputPath output)
 		return fun_error_result(ERROR_CODE_NULL_POINTER, "Output Path is NULL");
 	}
 
-	if (output->components == NULL) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Output Path components array is NULL");
+	ErrorResult validation = validate_input_path(base);
+	if (fun_error_is_error(validation)) {
+		return validation;
+	}
+	validation = validate_input_path(relative);
+	if (fun_error_is_error(validation)) {
+		return validation;
+	}
+
+	/* Measure the result without writing. */
+	size_t result_count = 0;
+	for (size_t i = 0; i < base.count; i++) {
+		if (base.components[i] != NULL) {
+			result_count++;
+		}
+	}
+	for (size_t i = 0; i < relative.count; i++) {
+		const char *component = relative.components[i];
+		if (component == NULL) {
+			continue;
+		}
+		if (component[0] == '.' && component[1] == '\0') {
+			continue;
+		}
+		if (component[0] == '.' && component[1] == '.' &&
+			component[2] == '\0') {
+			if (result_count > 0) {
+				result_count--;
+			}
+		} else {
+			result_count++;
+		}
+	}
+
+	validation = validate_output_path(output, result_count);
+	if (fun_error_is_error(validation)) {
+		return validation;
 	}
 
 	output->count = 0;
 	output->is_absolute = base.is_absolute;
 
-	size_t max_components = 256;
-
-	for (size_t i = 0; i < base.count && output->count < max_components; i++) {
+	for (size_t i = 0; i < base.count; i++) {
 		if (base.components[i] != NULL) {
 			output->components[output->count++] = base.components[i];
 		}
 	}
 
-	for (size_t i = 0; i < relative.count && output->count < max_components;
-		 i++) {
+	for (size_t i = 0; i < relative.count; i++) {
 		const char *component = relative.components[i];
 		if (component == NULL) {
 			continue;
@@ -248,20 +323,46 @@ ErrorResult fun_path_normalize(Path path, OutputPath output)
 		return fun_error_result(ERROR_CODE_NULL_POINTER, "Output Path is NULL");
 	}
 
-	if (output->components == NULL) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Output Path components array is NULL");
+	ErrorResult validation = validate_input_path(path);
+	if (fun_error_is_error(validation)) {
+		return validation;
 	}
 
-	output->count = 0;
-	output->is_absolute = path.is_absolute;
+	/* Copy the input fields first so output may alias path (struct or array). */
+	const char **in_components = path.components;
+	size_t in_count = path.count;
+	bool in_absolute = path.is_absolute;
 
-	size_t max_components = 256;
-	const char *temp_components[256];
-	size_t temp_count = 0;
+	/* Measure the result without writing. */
+	size_t result_count = 0;
+	for (size_t i = 0; i < in_count; i++) {
+		const char *component = in_components[i];
+		if (component == NULL) {
+			continue;
+		}
+		if (component[0] == '.' && component[1] == '\0') {
+			continue;
+		}
+		if (component[0] == '.' && component[1] == '.' &&
+			component[2] == '\0') {
+			if (result_count > 0) {
+				result_count--;
+			} else if (!in_absolute) {
+				result_count++;
+			}
+		} else {
+			result_count++;
+		}
+	}
 
-	for (size_t i = 0; i < path.count && temp_count < max_components; i++) {
-		const char *component = path.components[i];
+	validation = validate_output_path(output, result_count);
+	if (fun_error_is_error(validation)) {
+		return validation;
+	}
+
+	size_t out_count = 0;
+	for (size_t i = 0; i < in_count; i++) {
+		const char *component = in_components[i];
 		if (component == NULL) {
 			continue;
 		}
@@ -272,19 +373,18 @@ ErrorResult fun_path_normalize(Path path, OutputPath output)
 
 		if (component[0] == '.' && component[1] == '.' &&
 			component[2] == '\0') {
-			if (temp_count > 0) {
-				temp_count--;
-			} else if (!path.is_absolute) {
-				temp_components[temp_count++] = component;
+			if (out_count > 0) {
+				out_count--;
+			} else if (!in_absolute) {
+				output->components[out_count++] = component;
 			}
 		} else {
-			temp_components[temp_count++] = component;
+			output->components[out_count++] = component;
 		}
 	}
 
-	for (size_t i = 0; i < temp_count && output->count < max_components; i++) {
-		output->components[output->count++] = temp_components[i];
-	}
+	output->count = out_count;
+	output->is_absolute = in_absolute;
 
 	return ERROR_RESULT_NO_ERROR;
 }
@@ -295,25 +395,33 @@ ErrorResult fun_path_get_parent(Path path, OutputPath output)
 		return fun_error_result(ERROR_CODE_NULL_POINTER, "Output Path is NULL");
 	}
 
-	if (output->components == NULL) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Output Path components array is NULL");
+	ErrorResult validation = validate_input_path(path);
+	if (fun_error_is_error(validation)) {
+		return validation;
 	}
 
-	output->count = 0;
-	output->is_absolute = path.is_absolute;
-
-	if (path.count == 0) {
-		return ERROR_RESULT_NO_ERROR;
-	}
-
-	size_t max_components = 256;
 	size_t parent_count = (path.count > 1) ? path.count - 1 : 0;
-
-	for (size_t i = 0; i < parent_count && output->count < max_components;
-		 i++) {
-		output->components[output->count++] = path.components[i];
+	size_t result_count = 0;
+	for (size_t i = 0; i < parent_count; i++) {
+		if (path.components[i] != NULL) {
+			result_count++;
+		}
 	}
+
+	validation = validate_output_path(output, result_count);
+	if (fun_error_is_error(validation)) {
+		return validation;
+	}
+
+	size_t out_count = 0;
+	for (size_t i = 0; i < parent_count; i++) {
+		if (path.components[i] != NULL) {
+			output->components[out_count++] = path.components[i];
+		}
+	}
+
+	output->count = out_count;
+	output->is_absolute = path.is_absolute;
 
 	return ERROR_RESULT_NO_ERROR;
 }
@@ -324,26 +432,45 @@ ErrorResult fun_path_get_filename(Path path, OutputPath output)
 		return fun_error_result(ERROR_CODE_NULL_POINTER, "Output Path is NULL");
 	}
 
-	if (output->components == NULL) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Output Path components array is NULL");
+	ErrorResult validation = validate_input_path(path);
+	if (fun_error_is_error(validation)) {
+		return validation;
 	}
 
-	output->count = 0;
-	output->is_absolute = path.is_absolute;
+	size_t result_count = path.count > 0 ? 1 : 0;
+	validation = validate_output_path(output, result_count);
+	if (fun_error_is_error(validation)) {
+		return validation;
+	}
 
-	if (path.count == 0) {
+	if (result_count == 0) {
+		output->count = 0;
+		output->is_absolute = path.is_absolute;
 		return ERROR_RESULT_NO_ERROR;
+	}
+
+	if (path.components[path.count - 1] == NULL) {
+		return fun_error_result(ERROR_CODE_NULL_POINTER,
+								"Path component is NULL");
 	}
 
 	output->components[0] = path.components[path.count - 1];
 	output->count = 1;
+	output->is_absolute = path.is_absolute;
 
 	return ERROR_RESULT_NO_ERROR;
 }
 
 PathComponent fun_path_get_component(Path path, size_t index)
 {
+	if (path.components == NULL) {
+		return NULL;
+	}
+
+	if (path.count > path.capacity) {
+		return NULL;
+	}
+
 	if (index >= path.count) {
 		return NULL;
 	}
@@ -353,12 +480,19 @@ PathComponent fun_path_get_component(Path path, size_t index)
 
 size_t fun_path_component_count(Path path)
 {
+	if (path.count > path.capacity) {
+		return 0;
+	}
 	return path.count;
 }
 
 bool fun_path_is_valid(Path path)
 {
 	if (path.components == NULL) {
+		return false;
+	}
+
+	if (path.count > path.capacity) {
 		return false;
 	}
 

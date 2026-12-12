@@ -90,8 +90,14 @@ int test_build_module(TestModule *module, int verbose)
 					sizeof(build_script) - path_len - 1);
 	build_script[path_len + 1 + 23] = '\0';
 
-	Path _bs_path = { (const char *[8]){ 0 }, 0, false };
-	fun_path_from_string(build_script, &_bs_path);
+	const char *_bs_comps[FUN_PATH_MAX_COMPONENTS];
+	Path _bs_path = { _bs_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	ErrorResult _bs_conv = fun_path_from_string(build_script, &_bs_path);
+	if (fun_error_is_error(_bs_conv)) {
+		if (verbose)
+			fun_console_write_line("Build script path too long");
+		return 1;
+	}
 	boolResult exists = fun_file_exists(_bs_path);
 	if (!fun_error_is_ok(exists.error) || !exists.value) {
 		if (verbose)
@@ -153,8 +159,14 @@ int test_execute_module(TestModule *module, int verbose)
 					sizeof(test_exe) - path_len - 1);
 	test_exe[path_len + 1 + 8] = '\0';
 
-	Path _te_path = { (const char *[8]){ 0 }, 0, false };
-	fun_path_from_string(test_exe, &_te_path);
+	const char *_te_comps[FUN_PATH_MAX_COMPONENTS];
+	Path _te_path = { _te_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	ErrorResult _te_conv = fun_path_from_string(test_exe, &_te_path);
+	if (fun_error_is_error(_te_conv)) {
+		if (verbose)
+			fun_console_write_line("Test executable path too long");
+		return 1;
+	}
 	boolResult exists = fun_file_exists(_te_path);
 	if (!fun_error_is_ok(exists.error) || !exists.value) {
 		if (verbose)

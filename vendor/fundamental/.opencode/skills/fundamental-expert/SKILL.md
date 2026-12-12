@@ -87,8 +87,8 @@ fundamental/
 | **File** | `fun_read_file_in_memory()`, `fun_write_memory_to_file()` | Complete |
 | **Stream** | `fun_stream_create_file_read()`, `fun_stream_read()` | Complete |
 | **Filesystem** | `fun_filesystem_create_directory()`, path utils | Complete |
-| **Collections** | Arrays, HashMaps, RB-Trees, Sets | Complete |
-| **Config** | `fun_config_load()`, cascading config | In Development |
+| **Collections** | Arrays, HashMaps (incl. `fun_hashmap_for_each()`), RB-Trees, Sets | Complete |
+| **Config** | `fun_config_load()`, cascading config, `fun_config_for_each_ini()` | Complete |
 | **Network** | `fun_network_tcp_connect/send/receive_exact`, `fun_network_tls_connect/upgrade` | Complete |
 | **HTTP** | `fun_http_get()` — GET over HTTP/HTTPS, redirects, chunked | Complete |
 | **DNS** | `fun_dns_resolve()`, `fun_dns_resolve_a()` — A-record (IPv4) | Complete |
@@ -208,14 +208,22 @@ fun_array_int_destroy(array);
 ### 6. Config Cascade (CLI → Env → INI)
 
 ```c
-// Load config with app name
-ConfigResult config_result = fun_config_load("myapp");
+// Load config with app name (pass argc/argv to also parse --config:)
+ConfigResult config_result = fun_config_load("myapp", argc, argv);
 Config *config = &config_result.value;
 
 // Priority: --config: > MYAPP_ > myapp.ini
 StringResult host = fun_config_get_string(config, "database.host");
 int64_t port = fun_config_get_int_or_default(config, "database.port", 5432);
 bool debug = fun_config_get_bool_or_default(config, "debug.enabled", false);
+
+// Enumerate only the pairs loaded from the INI (CLI/env excluded)
+static bool visit(String key, String value, void *context) {
+    (void)context;
+    fun_console_write_line(key);
+    return true;  // false stops early; still a successful walk
+}
+size_tResult walk = fun_config_for_each_ini(config, visit, NULL);
 
 fun_config_destroy(config);
 ```
@@ -240,11 +248,13 @@ export MYAPP_DATABASE_HOST=production.db
 | Task | Module | Example |
 |------|--------|---------|
 | Print to console | `console` | `fun_console_write_line("Hello")` |
-| Parse command-line | `config` | `fun_config_load("myapp")` |
+| Parse command-line | `config` | `fun_config_load("myapp", argc, argv)` |
+| List INI keys | `config` | `fun_config_for_each_ini(config, visit, NULL)` |
 | Read/write files | `file` or `stream` | `fun_read_file_in_memory()` |
 | Buffer I/O | `stream` | `fun_stream_read()` |
 | String formatting | `string` | `fun_string_template()` |
-| Store key-value | `hashmap` | `fun_hashmap_string_int_put()` |
+| Store key-value | `hashmap` | `fun_hashmap_put()`, `fun_hashmap_get()` |
+| Iterate map entries | `hashmap` | `fun_hashmap_for_each(map, visit, ctx)` |
 | Dynamic lists | `array` | `fun_array_int_push()` |
 | Allocate memory | `memory` | `fun_memory_allocate()` |
 | Spawn processes | `async` | `fun_async_process_spawn()` |
@@ -315,14 +325,14 @@ fun_read_file_in_memory(params);  // ✅
 ### Simple CLI with Config
 
 ```c
-#include "config/config.h"
-#include "console/console.h"
-#include "error/error.h"
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
+#include "fundamental/error/error.h"
 
 int cli_main(int argc, const char **argv)
 {
     // Load config (cascades: CLI → env → INI)
-    ConfigResult config_result = fun_config_load("myapp");
+    ConfigResult config_result = fun_config_load("myapp", argc, argv);
     Config *config = &config_result.value;
     
     // Required config - explicit error
@@ -562,9 +572,10 @@ fun_console_flush();
 
 ### Config
 ```c
-ConfigResult r = fun_config_load("appname");
+ConfigResult r = fun_config_load("appname", argc, argv);
 StringResult r = fun_config_get_string(config, "key");
 int64_t val = fun_config_get_int_or_default(config, "key", 42);
+size_tResult walk = fun_config_for_each_ini(config, visit, NULL);  // INI only
 fun_config_destroy(config);
 ```
 

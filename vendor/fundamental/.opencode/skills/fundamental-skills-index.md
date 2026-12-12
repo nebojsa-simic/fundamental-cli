@@ -31,7 +31,7 @@ This is the central index for all Fundamental Library skills for AI coding agent
 | Skill | File | Description |
 |-------|------|-------------|
 | **String** | [fundamental-string.md](fundamental-string.md) | Copy, join, template, convert, substring, slice |
-| **Collections** | [fundamental-collections.md](fundamental-collections.md) | Arrays, hashmaps, sets, red-black trees |
+| **Collections** | [fundamental-collections.md](fundamental-collections.md) | Arrays, hashmaps (incl. iteration), sets, red-black trees |
 
 ### Advanced Operations
 
@@ -39,7 +39,7 @@ This is the central index for all Fundamental Library skills for AI coding agent
 |-------|------|-------------|
 | **Async** | [fundamental-async.md](fundamental-async.md) | Await results, poll status, timeout |
 | **Process** | [fundamental-process.md](fundamental-process.md) | Spawn processes, capture stdout/stderr, terminate |
-| **Config** | [fundamental-config.md](fundamental-config.md) | Load configuration, cascade sources, get values |
+| **Config** | [fundamental-config.md](fundamental-config.md) | Load configuration, cascade sources, get values, enumerate INI keys |
 | **Network** | [fundamental-network.md](fundamental-network.md) | Simple async TCP/UDP client, address parse, overflow-buffered receive |
 | **Platform** | [fundamental-platform.md](fundamental-platform.md) | Detect OS and architecture, convert to string |
 | **Shutdown** | [fundamental-shutdown.md](fundamental-shutdown.md) | Graceful shutdown, cleanup handlers, Ctrl+C handling |
@@ -180,6 +180,7 @@ fundamental-shutdown.md
 | Store data | fundamental-collections.md |
 | Parse text | fundamental-string.md |
 | Load settings | fundamental-config.md |
+| List INI keys | fundamental-config.md |
 | Run a command | fundamental-process.md |
 | Allocate memory | fundamental-memory.md |
 | List files | fundamental-directory.md |
@@ -194,6 +195,7 @@ fundamental-shutdown.md
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.4 | 2026-12-12 | Documented config INI key enumeration and hashmap iteration |
 | 1.3 | 2026-05-14 | Added shutdown skill for graceful cleanup handling |
 | 1.2 | 2026-03-21 | Added fun_file_size to directory skill |
 | 1.1 | 2026-03-17 | Added substring/slice operations to string skill |

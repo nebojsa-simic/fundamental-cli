@@ -32,7 +32,13 @@ DEFINE_RESULT_TYPE(String);
 CanReturnError(GGufFileHandle) fun_gguf_open(String path);
 void fun_gguf_close(GGufFile *file);
 
-CanReturnError(String) fun_gguf_get_metadata_string(GGufFile *f, String key);
+/*
+ * The returned string points into the mapping and is NOT NUL-terminated.
+ * out_len receives the byte length; pass NULL to skip the length. A consumer
+ * must use the length, never strlen(), to stay inside the mapping.
+ */
+CanReturnError(String)
+	fun_gguf_get_metadata_string(GGufFile *f, String key, uint64_t *out_len);
 CanReturnError(int32_t) fun_gguf_get_metadata_i32(GGufFile *f, String key);
 CanReturnError(uint32_t) fun_gguf_get_metadata_u32(GGufFile *f, String key);
 CanReturnError(float) fun_gguf_get_metadata_f32(GGufFile *f, String key);
@@ -40,6 +46,7 @@ CanReturnError(int32_t) fun_gguf_get_tensor_count(GGufFile *f);
 const uint8_t *fun_gguf_get_raw_data(const GGufFile *f);
 uint64_t fun_gguf_get_raw_size(const GGufFile *f);
 const uint8_t *fun_gguf_get_file_base(const GGufFile *f);
+uint64_t fun_gguf_get_file_size(const GGufFile *f);
 uint64_t fun_gguf_get_data_start(const GGufFile *f);
 const uint8_t *fun_gguf_get_kv_start(const GGufFile *f, uint64_t *count);
 CanReturnError(String)
@@ -48,18 +55,27 @@ CanReturnError(String)
 
 CanReturnError(uint64_t) fun_gguf_get_tensor_offset(GGufFile *f, String name);
 CanReturnError(uint64_t) fun_gguf_get_tensor_size(GGufFile *f, String name);
+CanReturnError(uint64_t) fun_gguf_get_tensor_elements(GGufFile *f, String name);
 CanReturnError(uint32_t) fun_gguf_get_tensor_type(GGufFile *f, String name);
 
-CanReturnError(void) fun_gguf_dequant_f32(GGufFile *f, String name, float *out);
+/*
+ * Dequantization writes at most out_capacity floats and writes exactly the
+ * tensor's declared element count. A capacity below that count returns
+ * ERROR_CODE_BUFFER_TOO_SMALL before any write.
+ */
+CanReturnError(void) fun_gguf_dequant_f32(GGufFile *f, String name, float *out,
+										  uint64_t out_capacity);
 CanReturnError(void)
 	fun_gguf_dequant_f32_range(GGufFile *f, String name, uint64_t elem_start,
-							   uint64_t elem_count, float *out);
-CanReturnError(void)
-	fun_gguf_dequant_q8_0(GGufFile *f, String name, float *out);
-CanReturnError(void)
-	fun_gguf_dequant_mxfp4(GGufFile *f, String name, float *out);
+							   uint64_t elem_count, float *out,
+							   uint64_t out_capacity);
+CanReturnError(void) fun_gguf_dequant_q8_0(GGufFile *f, String name, float *out,
+										   uint64_t out_capacity);
+CanReturnError(void) fun_gguf_dequant_mxfp4(GGufFile *f, String name,
+											float *out, uint64_t out_capacity);
 CanReturnError(void)
 	fun_gguf_dequant_mxfp4_range(GGufFile *f, String name, uint64_t elem_start,
-								 uint64_t elem_count, float *out);
+								 uint64_t elem_count, float *out,
+								 uint64_t out_capacity);
 
 #endif

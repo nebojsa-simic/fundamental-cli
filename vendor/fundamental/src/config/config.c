@@ -59,10 +59,22 @@ int fun_platform_env_lookup(const char *env_var_name, char *out_buf,
  * Returns 0 on success, -1 on error. */
 int fun_platform_get_executable_dir(char *out_dir, size_t buf_size);
 
-/* Read entire text file into buffer. Null-terminates result.
+/* Read entire text file into buffer.
+ * Null-terminates result, so the caller's buffer must be at least
+ * max_size + 1 bytes.
  * Returns 0 on success, -1 file not found, -2 other error. */
 int fun_platform_read_text_file(const char *path, char *buffer, size_t max_size,
 								size_t *out_bytes_read);
+
+/* Get the size of an existing file in bytes.
+ * Returns 0 on success, -1 file not found, -2 other error. */
+int fun_platform_get_file_size(const char *path, size_t *out_size);
+
+/* Replace an existing file's contents with len bytes.
+ * Never creates a missing file.
+ * Returns 0 on success, -1 file not found, -2 other error. */
+int fun_platform_write_text_file(const char *path, const char *data,
+								 size_t len);
 
 /* ------------------------------------------------------------------
  * Internal function declarations (implemented in iniParser.c / cliParser.c)
@@ -71,9 +83,18 @@ int fun_platform_read_text_file(const char *path, char *buffer, size_t max_size,
 ErrorResult fun_ini_parse(char *content, size_t content_len,
 						  HashMap *out_pairs);
 
+/* Replace or append one key in pristine INI text (write path). */
+ErrorResult fun_ini_set_line(char *content, size_t content_len, size_t capacity,
+							 const char *key, const char *value,
+							 size_t *out_len, bool *out_changed,
+							 bool *out_updated);
+
 ErrorResult fun_cli_parse_args(int argc, const char **argv, HashMap *out_pairs,
 							   Memory pool, size_t pool_size,
 							   size_t *pool_used);
+
+/* True when app_name can be joined as a single path component */
+static bool cfg_app_name_is_single_component(const char *app_name);
 
 /* ------------------------------------------------------------------
  * HashMap helpers for string keys (char**)
@@ -337,8 +358,9 @@ static const char *config_cascade_lookup(Config *config, const char *key)
  * ------------------------------------------------------------------ */
 ConfigResult fun_config_load(String app_name, int argc, const char **argv)
 {
-	ConfigResult result;
-	result.error = ERROR_RESULT_NO_ERROR;
+	/* Zero the whole result: accessors may be called on result.value even
+	 * when validation fails early, so it must not carry stack garbage. */
+	ConfigResult result = { 0 };
 
 	/* Validate app_name */
 	if (!app_name) {
@@ -358,11 +380,13 @@ ConfigResult fun_config_load(String app_name, int argc, const char **argv)
 	cfg->env_map_valid = false;
 	cfg->cli_pool_valid = false;
 	cfg->ini_buffer_valid = false;
+	cfg->ini_path_valid = false;
 	cfg->env_pool_valid = false;
 	cfg->cli_pool_used = 0;
 	cfg->env_pool_used = 0;
 	cfg->cli_pool = NULL;
 	cfg->ini_buffer = NULL;
+	cfg->ini_path_buf[0] = '\0';
 	cfg->env_pool = NULL;
 
 	/* Store app name */
@@ -423,7 +447,8 @@ ConfigResult fun_config_load(String app_name, int argc, const char **argv)
 	cfg->env_pool = env_pool.value;
 	cfg->env_pool_valid = true;
 
-	/* Parse CLI arguments */
+	/* Parse CLI arguments. CLI values live only in cli_map: INI enumeration
+	 * deliberately reads ini_map, so --config: overrides are never visited. */
 	if (argc > 0 && argv) {
 		fun_cli_parse_args(argc, argv, &cfg->cli_map, cfg->cli_pool,
 						   CONFIG_CLI_POOL_SIZE, &cfg->cli_pool_used);
@@ -447,26 +472,58 @@ ConfigResult fun_config_load(String app_name, int argc, const char **argv)
 			ini_filename[0] = '\0';
 		}
 
-		/* Build exe_dir Path */
+		/* Build exe_dir Path. Every conversion is bounded by the Path's
+		 * capacity, so the array size is the true limit and the assertion
+		 * keeps the field and the array from drifting apart. */
 		char exe_dir_buf[CONFIG_PATH_MAX];
-		const char *exe_dir_comps[16];
-		Path exe_dir_path = { exe_dir_comps, 0, false };
-		fun_path_from_cstr(exe_dir, exe_dir_buf, sizeof(exe_dir_buf),
-						   &exe_dir_path);
+		const char *exe_dir_comps[FUN_PATH_MAX_COMPONENTS];
+		_Static_assert(sizeof(exe_dir_comps) / sizeof(exe_dir_comps[0]) ==
+						   FUN_PATH_MAX_COMPONENTS,
+					   "exe_dir_comps must match FUN_PATH_MAX_COMPONENTS");
+		Path exe_dir_path = { exe_dir_comps, 0, false,
+							  FUN_PATH_MAX_COMPONENTS };
+		ErrorResult exe_dir_err = fun_path_from_cstr(
+			exe_dir, exe_dir_buf, sizeof(exe_dir_buf), &exe_dir_path);
 
 		/* Join exe_dir + ini_filename → full ini Path */
 		const char *ini_comp[] = { ini_filename };
-		Path ini_file_path = { ini_comp, 1, false };
-		const char *joined_comps[20];
-		Path joined_path = { joined_comps, 0, false };
-		fun_path_join(exe_dir_path, ini_file_path, &joined_path);
+		Path ini_file_path = { ini_comp, 1, false, 1 };
+		const char *joined_comps[FUN_PATH_MAX_COMPONENTS + 1];
+		_Static_assert(sizeof(joined_comps) / sizeof(joined_comps[0]) ==
+						   FUN_PATH_MAX_COMPONENTS + 1,
+					   "joined_comps must match FUN_PATH_MAX_COMPONENTS + 1");
+		Path joined_path = { joined_comps, 0, false,
+							 FUN_PATH_MAX_COMPONENTS + 1 };
+		ErrorResult join_err =
+			fun_path_join(exe_dir_path, ini_file_path, &joined_path);
 
-		/* Convert to string for platform read call */
+		/* Convert to string for platform read call. A path that could not be
+		 * built is treated as "no INI source" rather than truncated. */
 		char ini_path[CONFIG_PATH_MAX];
-		fun_path_to_string(joined_path, ini_path, sizeof(ini_path));
+		ini_path[0] = '\0';
+		ErrorResult path_err = ERROR_RESULT_NO_ERROR;
+		if (fun_error_is_ok(exe_dir_err) && fun_error_is_ok(join_err))
+			path_err =
+				fun_path_to_string(joined_path, ini_path, sizeof(ini_path));
 
-		/* Check if INI file exists */
-		boolResult exists = fun_file_exists(joined_path);
+		/* Remember the path so fun_config_set_ini() can persist to it, even
+		 * when the file does not exist yet. Only a fully built path
+		 * qualifies: the empty-filename branch above leaves it invalid so a
+		 * write can never open the executable directory. */
+		if (ini_filename[0] != '\0' && fun_error_is_ok(path_err) &&
+			ini_path[0] != '\0' && cfg_app_name_is_single_component(app_name)) {
+			cfg_strncpy(cfg->ini_path_buf, ini_path, CONFIG_PATH_MAX);
+			cfg->ini_path_valid = true;
+		}
+
+		/* Check if INI file exists. If the path could not be built, do
+		 * not probe "." or any partial path. */
+		boolResult exists;
+		exists.error = ERROR_RESULT_NO_ERROR;
+		exists.value = false;
+		if (fun_error_is_ok(exe_dir_err) && fun_error_is_ok(join_err) &&
+			fun_error_is_ok(path_err))
+			exists = fun_file_exists(joined_path);
 		if (fun_error_is_ok(exists.error) && exists.value) {
 			/* Allocate INI buffer */
 			MemoryResult ini_buf =
@@ -620,6 +677,209 @@ boolResult fun_config_has(Config *config, String key)
 }
 
 /* ------------------------------------------------------------------
+ * fun_config_set_ini
+ * ------------------------------------------------------------------ */
+
+static bool cfg_is_blank(char c)
+{
+	/* Keep in sync with set_is_blank() in iniParser.c */
+	return c == ' ' || c == '\t';
+}
+
+/* Can the dialect represent this key on a line it would parse back? */
+static bool cfg_key_is_writable(const char *key)
+{
+	size_t len = cfg_strlen(key);
+	if (len == 0 || cfg_is_blank(key[0]) || cfg_is_blank(key[len - 1]))
+		return false;
+
+	/* A key starting with a comment marker would be read as a comment */
+	if (key[0] == ';' || key[0] == '#')
+		return false;
+
+	for (size_t i = 0; i < len; i++) {
+		char c = key[i];
+		if (c == '=' || c == '\r' || c == '\n')
+			return false;
+	}
+	return true;
+}
+
+/* The reader trims surrounding blanks, so they cannot round-trip */
+static bool cfg_value_is_writable(const char *value)
+{
+	size_t len = cfg_strlen(value);
+	if (len > 0 && (cfg_is_blank(value[0]) || cfg_is_blank(value[len - 1])))
+		return false;
+
+	for (size_t i = 0; i < len; i++) {
+		if (value[i] == '\r' || value[i] == '\n')
+			return false;
+	}
+	return true;
+}
+
+/* The INI file is one path component next to the executable. A name carrying
+ * a separator or a drive/stream marker must never become a write target. */
+static bool cfg_app_name_is_single_component(const char *app_name)
+{
+	if (!app_name || app_name[0] == '\0')
+		return false;
+
+	for (size_t i = 0; app_name[i]; i++) {
+		char c = app_name[i];
+		if (c == '/' || c == '\\' || c == ':')
+			return false;
+	}
+	return true;
+}
+
+boolResult fun_config_set_ini(Config *config, String key, String value)
+{
+	boolResult result;
+	result.value = false;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	if (!config || !key || !value) {
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	if (!cfg_key_is_writable(key) || !cfg_value_is_writable(value)) {
+		result.error = ERROR_RESULT_CONFIG_PARSE_ERROR;
+		return result;
+	}
+
+	/* Never guess a path: a Config loaded without one has no file to write */
+	if (!config->ini_path_valid) {
+		result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
+		return result;
+	}
+
+	size_t file_size = 0;
+	int size_rc = fun_platform_get_file_size(config->ini_path_buf, &file_size);
+	if (size_rc == -1) {
+		result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
+		return result;
+	}
+	if (size_rc != 0) {
+		result.error = ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
+		return result;
+	}
+	if (file_size > CONFIG_INI_BUFFER_SIZE) {
+		result.error = ERROR_RESULT_BUFFER_TOO_SMALL;
+		return result;
+	}
+
+	MemoryResult buffer = fun_memory_allocate(CONFIG_INI_BUFFER_SIZE + 1);
+	if (fun_error_is_error(buffer.error)) {
+		result.error = buffer.error;
+		return result;
+	}
+
+	size_t bytes_read = 0;
+	int read_rc =
+		fun_platform_read_text_file(config->ini_path_buf, (char *)buffer.value,
+									CONFIG_INI_BUFFER_SIZE, &bytes_read);
+
+	/* A zero-byte read is an empty file, not a failure; a size mismatch means
+	 * the file changed under us, so refuse rather than truncate it. */
+	if (read_rc == -1) {
+		result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
+	} else if (read_rc != 0 || bytes_read != file_size) {
+		result.error = ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
+	} else {
+		size_t out_len = 0;
+		bool changed = false;
+		bool updated = false;
+
+		ErrorResult set_err = fun_ini_set_line((char *)buffer.value, bytes_read,
+											   CONFIG_INI_BUFFER_SIZE, key,
+											   value, &out_len, &changed,
+											   &updated);
+		if (fun_error_is_error(set_err)) {
+			result.error = set_err;
+		} else if (!changed) {
+			result.value = updated;
+		} else {
+			int write_rc = fun_platform_write_text_file(
+				config->ini_path_buf, (const char *)buffer.value, out_len);
+			if (write_rc == -1) {
+				result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
+			} else if (write_rc != 0) {
+				result.error = ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
+			} else {
+				result.value = updated;
+			}
+		}
+	}
+
+	fun_memory_free(&buffer.value);
+	return result;
+}
+
+/* ------------------------------------------------------------------
+ * fun_config_for_each_ini
+ * ------------------------------------------------------------------ */
+
+typedef struct {
+	FunConfigIniEachFn each;
+	void *context;
+	size_t visited;
+} ConfigIniWalk;
+
+/* Bridge hashmap entries (char* key/value slots) to the public callback */
+static bool config_ini_walk_bridge(const void *key, const void *value,
+								   void *context)
+{
+	ConfigIniWalk *walk = (ConfigIniWalk *)context;
+	const char *key_str = *(const char *const *)key;
+	const char *value_str = *(const char *const *)value;
+
+	/* Defensive: the INI parser never stores NULL slots, but skip rather
+	 * than dereference if a future source does. */
+	if (!key_str || !value_str)
+		return true;
+
+	walk->visited++;
+	return walk->each(key_str, value_str, walk->context);
+}
+
+size_tResult fun_config_for_each_ini(Config *config, FunConfigIniEachFn each,
+									 void *context)
+{
+	size_tResult result;
+	result.value = 0;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	if (!config || !each) {
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	if (!config->ini_map_valid)
+		return result;
+
+	/* Defense in depth: the public Config can be forged, and the bridge
+	 * reinterprets slots as char *. Refuse anything that is not the
+	 * string→string map built by config_create_map(). */
+	if (config->ini_map.key_size != sizeof(char *) ||
+		config->ini_map.value_size != sizeof(char *)) {
+		result.error = fun_error_result(ERROR_CODE_CONFIG_PARSE_ERROR,
+										"INI map has an unexpected layout");
+		return result;
+	}
+
+	ConfigIniWalk walk = { each, context, 0 };
+	ErrorResult walk_error =
+		fun_hashmap_for_each(&config->ini_map, config_ini_walk_bridge, &walk);
+
+	result.value = walk.visited;
+	result.error = walk_error;
+	return result;
+}
+
+/* ------------------------------------------------------------------
  * fun_config_destroy (tasks 26, 2.13, 81-86)
  * ------------------------------------------------------------------ */
 voidResult fun_config_destroy(Config *config)
@@ -657,6 +917,10 @@ voidResult fun_config_destroy(Config *config)
 		fun_memory_free(&config->env_pool);
 		config->env_pool_valid = false;
 	}
+
+	/* A destroyed Config must not retain a writable file path */
+	config->ini_path_valid = false;
+	config->ini_path_buf[0] = '\0';
 
 	return result;
 }

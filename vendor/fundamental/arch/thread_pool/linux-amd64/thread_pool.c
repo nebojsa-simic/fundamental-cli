@@ -1,3 +1,4 @@
+#include "fundamental/arch/tls.h"
 #include "fundamental/memory/memory.h"
 
 #define SYS_clone 56
@@ -14,10 +15,23 @@
 #define CLONE_SIGHAND 0x00000800
 #define CLONE_THREAD 0x00010000
 #define CLONE_SYSVSEM 0x00040000
+#define CLONE_SETTLS 0x00080000
 #define CLONE_CHILD_CLEARTID 0x00200000
 #define CLONE_CHILD_SETTID 0x01000000
 
 #define THREAD_STACK_SIZE (128 * 1024)
+
+/*
+ * Freestanding builds have no C runtime to install a thread control block, so
+ * the arch layer gives each worker its own block. Hosted builds keep %fs under
+ * the C runtime's control: repointing it would break errno and every other
+ * %fs-relative access in the worker.
+ */
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#define FUN_TP_OWNS_TLS 0
+#else
+#define FUN_TP_OWNS_TLS 1
+#endif
 
 static inline long syscall6(long n, long a1, long a2, long a3, long a4, long a5,
 							long a6)
@@ -30,16 +44,6 @@ static inline long syscall6(long n, long a1, long a2, long a3, long a4, long a5,
 						 : "=a"(ret)
 						 : "a"(n), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8),
 						   "r"(r9)
-						 : "rcx", "r11", "memory");
-	return ret;
-}
-
-static inline long syscall1(long n, long a1)
-{
-	long ret;
-	__asm__ __volatile__("syscall"
-						 : "=a"(ret)
-						 : "a"(n), "D"(a1)
 						 : "rcx", "r11", "memory");
 	return ret;
 }
@@ -59,6 +63,7 @@ struct linux_thread_handle {
 	int tid;
 	int clear_tid;
 	void *stack;
+	void *tls;
 };
 
 int arch_thread_create(void (*fn)(void *), void *arg, void **out_handle)
@@ -82,7 +87,26 @@ int arch_thread_create(void (*fn)(void *), void *arg, void **out_handle)
 	struct linux_thread_handle *h =
 		(struct linux_thread_handle *)handle_mem.value;
 	h->stack = stack_mem.value;
+	h->tls = NULL;
 	h->clear_tid = 0;
+
+	long tls_arg = 0;
+	unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+						  CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID |
+						  CLONE_CHILD_SETTID;
+
+#if FUN_TP_OWNS_TLS
+	MemoryResult tls_mem = fun_memory_allocate(FUN_TLS_BLOCK_SIZE);
+	if (fun_error_is_error(tls_mem.error)) {
+		fun_memory_free((Memory *)&handle_mem.value);
+		fun_memory_free((Memory *)&stack_mem.value);
+		return -1;
+	}
+	/* Anonymous mmap is zero-filled, so the worker starts with 0. */
+	h->tls = tls_mem.value;
+	tls_arg = (long)h->tls;
+	flags |= CLONE_SETTLS;
+#endif
 
 	void *stack_top = (void *)((char *)stack_mem.value + THREAD_STACK_SIZE);
 
@@ -92,10 +116,6 @@ int arch_thread_create(void (*fn)(void *), void *arg, void **out_handle)
 	void **child_data = (void **)stack_top - 2;
 	child_data[0] = (void *)fn;
 	child_data[1] = arg;
-
-	unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
-						  CLONE_THREAD | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID |
-						  CLONE_CHILD_SETTID;
 
 	long tid;
 	/* Inline clone + child execution.
@@ -125,11 +145,13 @@ int arch_thread_create(void (*fn)(void *), void *arg, void **out_handle)
 		"mov %%rax, %[ret]\n\t"
 		: [ret] "=r"(tid)
 		: [nr] "i"(SYS_clone), [flags] "r"(flags), [stack] "r"((long)child_data),
-		  [ptid] "r"(0UL), [ctid] "r"((long)&h->clear_tid), [tls] "r"(0UL),
+		  [ptid] "r"(0UL), [ctid] "r"((long)&h->clear_tid), [tls] "r"(tls_arg),
 		  [exit_nr] "i"(SYS_exit)
 		: "rax", "rdi", "rsi", "rdx", "r10", "r8", "rcx", "r11", "memory");
 
 	if (tid < 0) {
+		if (h->tls)
+			fun_memory_free((Memory *)&h->tls);
 		fun_memory_free((Memory *)&stack_mem.value);
 		fun_memory_free((Memory *)&handle_mem.value);
 		return -1;
@@ -156,6 +178,8 @@ void arch_thread_join(void *handle)
 		}
 	}
 
+	if (h->tls)
+		fun_memory_free((Memory *)&h->tls);
 	fun_memory_free((Memory *)&h->stack);
 	fun_memory_free((Memory *)&handle);
 }

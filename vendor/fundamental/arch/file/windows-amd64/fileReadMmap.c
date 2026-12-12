@@ -41,6 +41,25 @@ AsyncStatus poll_mmap(AsyncResult *result)
 	}
 
 	if (!state->mapping_handle) {
+		LARGE_INTEGER file_size;
+		if (!GetFileSizeEx(state->file_handle, &file_size)) {
+			result->error = (ErrorResult){ .code = GetLastError(),
+										   .message = "GetFileSizeEx error" };
+			final_status = ASYNC_ERROR;
+			goto cleanup;
+		}
+
+		/* A view past the end of the file faults on first access. */
+		uint64_t size = (uint64_t)file_size.QuadPart;
+		if (state->parameters.offset > size ||
+			state->parameters.bytes_to_read > size - state->parameters.offset) {
+			result->error =
+				(ErrorResult){ .code = ERROR_CODE_INDEX_OUT_OF_BOUNDS,
+							   .message = "Read past end of file" };
+			final_status = ASYNC_ERROR;
+			goto cleanup;
+		}
+
 		state->mapping_handle = CreateFileMappingW(state->file_handle, NULL,
 												   PAGE_READONLY, 0, 0, NULL);
 		if (!state->mapping_handle) {

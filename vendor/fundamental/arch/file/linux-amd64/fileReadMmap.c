@@ -49,6 +49,16 @@ static inline long syscall2(long n, long a1, long a2)
 	return ret;
 }
 
+static inline long syscall3(long n, long a1, long a2, long a3)
+{
+	long ret;
+	__asm__ __volatile__("syscall"
+						 : "=a"(ret)
+						 : "a"(n), "D"(a1), "S"(a2), "d"(a3)
+						 : "rcx", "r11", "memory");
+	return ret;
+}
+
 static inline long syscall6(long n, long a1, long a2, long a3, long a4, long a5,
 							long a6)
 {
@@ -84,8 +94,8 @@ AsyncStatus poll_mmap(AsyncResult *result)
 	AsyncStatus final_status = ASYNC_COMPLETED;
 
 	if (!state->fd_valid) {
-		int fd = (int)syscall2(SYS_open, (long)state->parameters.file_path,
-							   O_RDONLY);
+		int fd = (int)syscall3(SYS_open, (long)state->parameters.file_path,
+							   O_RDONLY, 0);
 		if (fd < 0) {
 			result->error = fun_error_result(-fd, "Failed to open file");
 			final_status = ASYNC_ERROR;
@@ -111,17 +121,24 @@ AsyncStatus poll_mmap(AsyncResult *result)
 			goto cleanup;
 		}
 
+		/* A mapping past the end of the file faults on first access. */
+		uint64_t file_size = (uint64_t)file_stat.st_size;
+		if (state->parameters.offset > file_size ||
+			state->parameters.bytes_to_read >
+				file_size - state->parameters.offset) {
+			result->error = fun_error_result(ERROR_CODE_INDEX_OUT_OF_BOUNDS,
+											 "Read past end of file");
+			final_status = ASYNC_ERROR;
+			goto cleanup;
+		}
+
 		uint64_t granularity = get_page_size();
 		state->adjusted_offset =
 			(state->parameters.offset / granularity) * granularity;
 		uint64_t intra_page_offset =
 			state->parameters.offset - state->adjusted_offset;
 
-		if (state->parameters.bytes_to_read > UINT64_MAX - intra_page_offset) {
-			result->error = ERROR_RESULT_INTEGER_OVERFLOW;
-			final_status = ASYNC_ERROR;
-			goto cleanup;
-		}
+		/* Bounded by the file size, so this addition cannot overflow. */
 		uint64_t view_size =
 			state->parameters.bytes_to_read + intra_page_offset;
 

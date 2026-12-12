@@ -25,11 +25,13 @@ I provide copy-paste examples for configuration management using the Fundamental
 | Get int | `fun_config_get_int()` | See below |
 | Get bool | `fun_config_get_bool()` | See below |
 | Get with default | `fun_config_get_*_or_default()` | See below |
+| Enumerate INI keys | `fun_config_for_each_ini()` | See below |
+| Persist one key | `fun_config_set_ini()` | See below |
 
 **Cascade Priority (highest to lowest):**
 1. CLI arguments (`--config:key=value`)
 2. Environment variables (`APPNAME_KEY=value`)
-3. INI file (`~/.config/appname/appname.ini`)
+3. INI file (`{executable_dir}/{app_name}.ini`)
 
 ---
 
@@ -38,13 +40,13 @@ I provide copy-paste examples for configuration management using the Fundamental
 Load configuration with cascading sources.
 
 ```c
-#include "config/config.h"
-#include "console/console.h"
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
 
-int config_load_example(void)
+int config_load_example(int argc, const char **argv)
 {
-    // Load config (cascade: CLI → env → INI)
-    ConfigResult config_result = fun_config_load("myapp");
+    // Load config (cascade: CLI → env → INI); pass argc/argv to parse --config:
+    ConfigResult config_result = fun_config_load("myapp", argc, argv);
     if (fun_error_is_error(config_result.error)) {
         fun_console_error_line("Failed to load configuration");
         return 1;
@@ -62,7 +64,7 @@ int config_load_example(void)
 **What gets loaded:**
 - CLI: `./myapp --config:database.host=localhost`
 - Env: `MYAPP_DATABASE_HOST=localhost`
-- INI: `~/.config/myapp/myapp.ini`
+- INI: `{executable_dir}/myapp.ini`
 
 ---
 
@@ -71,8 +73,8 @@ int config_load_example(void)
 Get a required string configuration value.
 
 ```c
-#include "config/config.h"
-#include "console/console.h"
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
 
 void required_string_example(Config *config)
 {
@@ -102,7 +104,7 @@ void required_string_example(Config *config)
 Get an optional value with a sensible default.
 
 ```c
-#include "config/config.h"
+#include "fundamental/config/config.h"
 
 void optional_with_default_example(Config *config)
 {
@@ -135,13 +137,11 @@ int64_t max_connections = fun_config_get_int_or_default(config, "pool.max", 10);
 Understanding the cascade priority.
 
 ```ini
-# File: ~/.config/myapp/myapp.ini
-[database]
-host = localhost
-port = 5432
-
-[debug]
-enabled = false
+# File: {executable_dir}/myapp.ini
+# The dialect is flat: section headers are ignored/decorative.
+database.host = localhost
+database.port = 5432
+debug.enabled = false
 ```
 
 ```bash
@@ -176,7 +176,7 @@ bool debug = fun_config_get_bool_or_default(config, "debug.enabled", false);
 Get various configuration value types.
 
 ```c
-#include "config/config.h"
+#include "fundamental/config/config.h"
 
 void get_all_types_example(Config *config)
 {
@@ -206,21 +206,17 @@ void get_all_types_example(Config *config)
 
 ## Task: Nested Configuration Keys
 
-Access nested configuration sections.
+Nested keys are expressed with dots in a flat INI file. Section headers are
+ignored by the parser, so do not rely on them.
 
 ```ini
-# INI file format
-[database]
-host = localhost
-port = 5432
-
-[database.connection]
-timeout = 30
-retries = 3
-
-[logging]
-level = info
-file = /var/log/myapp.log
+# INI file format (flat key=value; dots express hierarchy)
+database.host = localhost
+database.port = 5432
+database.connection.timeout = 30
+database.connection.retries = 3
+logging.level = info
+logging.file = /var/log/myapp.log
 ```
 
 ```c
@@ -234,18 +230,111 @@ StringResult level = fun_config_get_string(config, "logging.level");
 
 ---
 
+## Task: Enumerate Keys Loaded from the INI File
+
+Visit every key/value pair from the INI source. CLI (`--config:...`) and
+environment values are excluded, and iteration order is unspecified.
+
+Keys and values point into the `Config`'s owned buffer: they stay valid until
+`fun_config_destroy()`, so copy anything that must outlive the config.
+
+```c
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
+
+typedef struct {
+    int count;
+} KeyCounter;
+
+/* Return true to continue, false to stop early (still a successful result) */
+static bool print_key(String key, String value, void *context)
+{
+    (void)value;
+    KeyCounter *counter = (KeyCounter *)context;
+    counter->count++;
+    fun_console_write_line(key);
+    return true;
+}
+
+void list_ini_keys_example(Config *config)
+{
+    KeyCounter counter = { 0 };
+    size_tResult walk = fun_config_for_each_ini(config, print_key, &counter);
+
+    if (fun_error_is_ok(walk.error)) {
+        // walk.value == counter.count == number of pairs visited
+    }
+}
+```
+
+**Key Points:**
+- Only INI entries are visited; cascade lookups are not affected.
+- Comments, blank lines and malformed lines are simply absent.
+- NULL `config` or NULL callback returns `ERROR_CODE_NULL_POINTER`.
+- Do not modify or destroy the `Config` during the walk.
+- Keys/values are untrusted text: the parser preserves control bytes, so escape
+  them before printing to a terminal or log.
+
+---
+
+## Task: Persist a Key Back to the INI File
+
+`fun_config_set_ini()` updates one key in the file the Config was loaded from,
+or appends the key when no line matches. Only the value token changes: comments,
+indentation, spacing, other lines and line endings are preserved. The result
+value says which happened (`true` = existing line updated, `false` = appended).
+
+```c
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
+
+void bump_dependency_version(Config *config)
+{
+    boolResult written = fun_config_set_ini(
+        config, "fundamental", "github:owner/repo@v2#sha256=bb");
+
+    if (fun_error_is_ok(written.error)) {
+        if (written.value) {
+            fun_console_write_line("updated the existing line");
+        } else {
+            fun_console_write_line("appended a new line");
+        }
+    } else if (written.error.code == ERROR_CODE_CONFIG_INI_NOT_FOUND) {
+        fun_console_write_line("no INI file: a write never creates one");
+    } else {
+        fun_console_write_line(written.error.message);
+    }
+}
+```
+
+**Key Points:**
+- The write never creates the INI file: a missing or deleted file returns
+  `ERROR_CODE_CONFIG_INI_NOT_FOUND` and leaves the directory untouched.
+- The last matching line is updated, because duplicate keys resolve last-wins.
+- Writing a value that already reads back identically changes nothing.
+- Rejected input (`ERROR_CODE_CONFIG_PARSE_ERROR`): empty or whitespace-padded
+  keys, a key containing `=` or CR/LF or starting with `;`/`#`, and values with
+  leading/trailing space or tab or CR/LF.
+- A file or result larger than `CONFIG_INI_BUFFER_SIZE` fails with
+  `ERROR_CODE_BUFFER_TOO_SMALL` and is left byte-identical.
+- The in-memory snapshot is stale after a write: call `fun_config_load()` again
+  to observe the new value.
+- No fsync: success means the bytes reached the operating system.
+
+---
+
 ## Complete Example
 
 ```c
-#include "config/config.h"
-#include "console/console.h"
-#include "memory/memory.h"
-#include "string/string.h"
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
+#include "fundamental/memory/memory.h"
+#include "fundamental/string/string.h"
 
 int main(int argc, const char **argv)
 {
-    // Load configuration
-    ConfigResult config_result = fun_config_load("myapp");
+    // Load configuration (CLI args are optional; pass 0/NULL to skip)
+    ConfigResult config_result = fun_config_load("myapp", argc, argv);
     if (fun_error_is_error(config_result.error)) {
         fun_console_error_line("Failed to load configuration");
         return 1;
@@ -258,7 +347,7 @@ int main(int argc, const char **argv)
         fun_console_error_line("ERROR: database.host is required");
         fun_console_error_line("Set via: --config:database.host=VALUE");
         fun_console_error_line("     or: export MYAPP_DATABASE_HOST=VALUE");
-        fun_console_error_line("     or: Add [database] host=VALUE to myapp.ini");
+        fun_console_error_line("     or: add database.host=VALUE to myapp.ini");
         fun_config_destroy(config);
         return 1;
     }
@@ -278,14 +367,16 @@ int main(int argc, const char **argv)
     
     StringTemplateParam params[] = {
         { "host", { .stringValue = host_result.value } },
-        { "port", { .intValue = port } }
+        { "port", { .intValue = port } },
+        { "timeout", { .intValue = timeout } }
     };
     
     fun_string_template(
         "postgresql://${host}:#{port}/main?timeout=#{timeout}",
         params,
         3,
-        connection_string
+        connection_string,
+        256
     );
     
     if (debug) {
@@ -309,4 +400,4 @@ int main(int argc, const char **argv)
 
 - **[fundamental-string.md](fundamental-string.md)** - String templating
 - **[fundamental-console.md](fundamental-console.md)** - Output for errors
-- **[config/config.h](../../include/config/config.h)** - Complete config API
+- **[fundamental/config/config.h](../../include/fundamental/config/config.h)** - Complete config API

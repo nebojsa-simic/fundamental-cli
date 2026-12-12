@@ -130,9 +130,10 @@ static const char *T_SKILL =
 static void mkdir_str(const char *dir)
 {
 	char buf[256];
-	const char *comps[16];
-	Path p = { comps, 0, false };
-	fun_path_from_cstr(dir, buf, sizeof(buf), &p);
+	const char *comps[FUN_PATH_MAX_COMPONENTS];
+	Path p = { comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	if (fun_error_is_error(fun_path_from_cstr(dir, buf, sizeof(buf), &p)))
+		return;
 	fun_filesystem_create_directory(p);
 }
 
@@ -174,10 +175,9 @@ int cmd_init_execute(int argc, const char **argv)
 	}
 
 	char ini_buf[512];
-	StringTemplateParam params[] = {
-		{ .key = (String) "cpu", .value = { .stringValue = cpu } }
-	};
-	fun_string_template((String) T_INI, params, 1, ini_buf, sizeof(ini_buf));
+	StringTemplateParam params[] = { { .key = (String) "cpu",
+									   .value = { .stringValue = cpu } } };
+	fun_string_template((String)T_INI, params, 1, ini_buf, sizeof(ini_buf));
 
 	if (fun_error_is_ok(cfg.error))
 		fun_config_destroy(&cfg.value);
@@ -232,7 +232,8 @@ int cmd_init_execute(int argc, const char **argv)
 		"  1. Build: .\\build-windows-amd64.bat or ./build-linux-amd64.sh\n\n");
 	fun_console_write_line(
 		"  2. Run: .\\build\\app-windows-amd64.exe or ./build/app-linux-amd64\n\n");
-	fun_console_write_line("  Re-vendor fundamental later with: fun update\n\n");
+	fun_console_write_line(
+		"  Re-vendor fundamental later with: fun update\n\n");
 
 	return 0;
 }

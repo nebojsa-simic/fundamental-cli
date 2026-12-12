@@ -289,9 +289,16 @@ static FileTestSpec test_specs[] = {
 
 static int test_file_pipeline(FileTestSpec *spec)
 {
-	Path path = { 0 };
+	const char *path_comps[FUN_PATH_MAX_COMPONENTS];
+	Path path = { path_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
 	char path_buf[256];
-	fun_path_from_cstr(spec->file_path, path_buf, sizeof(path_buf), &path);
+	ErrorResult conv =
+		fun_path_from_cstr(spec->file_path, path_buf, sizeof(path_buf), &path);
+	if (fun_error_is_error(conv)) {
+		fun_console_write("ERROR: Invalid path ");
+		fun_console_write_line(spec->file_path);
+		return -1;
+	}
 
 	boolResult exists = fun_file_exists(path);
 	if (!exists.value) {

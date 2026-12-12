@@ -13,9 +13,15 @@ TestDiscoveryResult test_discover(String tests_dir)
 	result.error_message = (String) "";
 
 	char _td_buf[512];
-	Path _td_path = { (const char *[16]){ 0 }, 0, false };
-	fun_path_from_cstr(tests_dir, _td_buf, sizeof(_td_buf), &_td_path);
-	boolResult dir_exists = fun_path_exists(_td_path);
+	const char *_td_comps[FUN_PATH_MAX_COMPONENTS];
+	Path _td_path = { _td_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	ErrorResult _td_conv =
+		fun_path_from_cstr(tests_dir, _td_buf, sizeof(_td_buf), &_td_path);
+	boolResult dir_exists;
+	dir_exists.error = _td_conv;
+	dir_exists.value = false;
+	if (fun_error_is_ok(_td_conv))
+		dir_exists = fun_path_exists(_td_path);
 	if (fun_error_is_error(dir_exists.error)) {
 		result.status = TEST_DISCOVERY_ERROR;
 		result.error_message = (String) "exists_err";
@@ -151,8 +157,10 @@ int test_has_test_file(String dir_path)
 	test_c_path[len] = '/';
 	fun_string_copy((String) "test.c", test_c_path + len + 1,
 					sizeof(test_c_path) - len - 1);
-	Path _tc_path = { (const char *[8]){ 0 }, 0, false };
-	fun_path_from_string(test_c_path, &_tc_path);
+	const char *_tc_comps[FUN_PATH_MAX_COMPONENTS];
+	Path _tc_path = { _tc_comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+	if (fun_error_is_error(fun_path_from_string(test_c_path, &_tc_path)))
+		return 0;
 	boolResult exists = fun_file_exists(_tc_path);
 	return fun_error_is_ok(exists.error) && exists.value;
 }

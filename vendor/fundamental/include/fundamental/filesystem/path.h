@@ -16,21 +16,46 @@
 /**
  * Path represents a filesystem path as an array of string components
  * without platform-specific separators.
- * 
- * Components are stored as an array of const char* pointers.
+ *
+ * Components are stored in a caller-owned array of const char* pointers.
+ * `count` is how many entries are in use; `capacity` is how many pointer
+ * slots the array holds. A destination Path's count is ignored and its
+ * capacity bounds every write: if the result does not fit, the operation
+ * returns ERROR_CODE_BUFFER_TOO_SMALL and leaves the Path (array, count,
+ * is_absolute) unchanged. A capacity of zero means the destination has
+ * no writable slots; if components is NULL with a non-zero capacity the
+ * operation returns ERROR_CODE_NULL_POINTER.
+ *
+ * An input Path with count > capacity is rejected with
+ * ERROR_CODE_PATH_INVALID, and a non-empty input with components == NULL
+ * is rejected with ERROR_CODE_NULL_POINTER (NULL takes precedence).
+ * fun_path_to_string() still renders an empty NULL-component Path as ".".
+ * A successful empty result may therefore have components == NULL while
+ * fun_path_is_valid() returns false (it rejects every NULL array).
+ *
  * The is_absolute flag indicates whether the path is absolute.
- * 
+ *
  * Example:
- * Path path;
- * path.components = (const char*[]){"home", "user", "documents"};
- * path.count = 3;
- * path.is_absolute = true;
+ * const char *comps[16];
+ * Path path = { comps, 0, false, 16 };
  */
 typedef struct {
 	const char **components; // Array of path component strings
-	size_t count; // Number of components
+	size_t count; // Number of components currently in use
 	bool is_absolute; // Whether path is absolute
+	size_t capacity; // Number of pointer slots available in components
 } Path;
+
+/**
+ * Recommended number of components for a caller-owned array that must
+ * accept arbitrary path depth (for example archive extraction).
+ *
+ * This macro is not a limit enforced by the library: every function
+ * that writes a Path is bounded by that Path's `capacity`, which the
+ * caller sets to the real array size. A destination with capacity 0
+ * cannot receive components.
+ */
+#define FUN_PATH_MAX_COMPONENTS 256
 
 /**
  * OutputPath is a typedef for Path* to follow library conventions
@@ -61,10 +86,10 @@ DEFINE_RESULT_TYPE(Path);
  * @return ErrorResult with operation status
  * 
  * Example:
- * Path path;
- * const char *components[16];
- * path.components = components;
- * ErrorResult result = fun_path_from_string("/home/user/docs", &path);
+ * char text[] = "/home/user/docs";
+ * const char *components[FUN_PATH_MAX_COMPONENTS];
+ * Path parsed = { components, 0, false, FUN_PATH_MAX_COMPONENTS };
+ * ErrorResult result = fun_path_from_string(text, &parsed);
  */
 ErrorResult fun_path_from_string(char *path, OutputPath output);
 
@@ -82,23 +107,35 @@ ErrorResult fun_path_from_string(char *path, OutputPath output);
  *
  * Example:
  * char buf[512];
- * const char *comps[16];
- * Path path = { comps, 0, false };
+ * const char *comps[FUN_PATH_MAX_COMPONENTS];
+ * Path path = { comps, 0, false, FUN_PATH_MAX_COMPONENTS };
  * ErrorResult r = fun_path_from_cstr("tests/foo/test.c", buf, sizeof(buf), &path);
  */
 static inline ErrorResult fun_path_from_cstr(const char *path, char *buf,
 											 size_t buf_size, OutputPath output)
 {
-	if (path == NULL || buf == NULL) {
+	if (path == NULL || buf == NULL || output == NULL) {
 		return (ErrorResult){ .code = ERROR_CODE_NULL_POINTER,
 							  .message = "NULL pointer" };
 	}
+	if (buf_size == 0) {
+		return (ErrorResult){ .code = ERROR_CODE_BUFFER_TOO_SMALL,
+							  .message = "Buffer size is 0" };
+	}
+
+	/* Measure first so a path that does not fit writes nothing. */
 	size_t len = 0;
-	while (path[len] && len < buf_size - 1) {
-		buf[len] = path[len];
+	while (path[len] != '\0') {
 		len++;
 	}
-	buf[len] = '\0';
+	if (len >= buf_size) {
+		return (ErrorResult){ .code = ERROR_CODE_BUFFER_TOO_SMALL,
+							  .message = "Path does not fit buffer" };
+	}
+
+	for (size_t i = 0; i <= len; i++) {
+		buf[i] = path[i];
+	}
 	return fun_path_from_string(buf, output);
 }
 
@@ -138,6 +175,7 @@ ErrorResult fun_path_to_string(Path path, OutputString output,
  * Path result;
  * const char *components[32];
  * result.components = components;
+ * result.capacity = 32;
  * fun_path_join(base, relative, &result);
  */
 ErrorResult fun_path_join(Path base, Path relative, OutputPath output);
@@ -155,6 +193,7 @@ ErrorResult fun_path_join(Path base, Path relative, OutputPath output);
  * Path normalized;
  * const char *components[32];
  * normalized.components = components;
+ * normalized.capacity = 32;
  * fun_path_normalize(path, &normalized);
  */
 ErrorResult fun_path_normalize(Path path, OutputPath output);
@@ -172,6 +211,7 @@ ErrorResult fun_path_normalize(Path path, OutputPath output);
  * Path parent;
  * const char *components[32];
  * parent.components = components;
+ * parent.capacity = 32;
  * fun_path_get_parent(path, &parent);
  */
 ErrorResult fun_path_get_parent(Path path, OutputPath output);
@@ -189,6 +229,7 @@ ErrorResult fun_path_get_parent(Path path, OutputPath output);
  * Path filename;
  * const char *components[1];
  * filename.components = components;
+ * filename.capacity = 1;
  * fun_path_get_filename(path, &filename);
  */
 ErrorResult fun_path_get_filename(Path path, OutputPath output);
@@ -213,11 +254,12 @@ PathComponent fun_path_get_component(Path path, size_t index);
 
 /**
  * Get number of components in path.
- * 
+ *
  * @param path REQUIRED - Path to query
- * 
- * @return Number of components
- * 
+ *
+ * @return Number of components, or 0 when the Path is inconsistent
+ *         (count greater than capacity)
+ *
  * Example:
  * Path path = ...;
  * size_t count = fun_path_component_count(path);

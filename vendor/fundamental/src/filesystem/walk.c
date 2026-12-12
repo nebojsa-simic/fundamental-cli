@@ -37,6 +37,11 @@ typedef struct {
 typedef char
 	_walk_mem_size_check[FUN_WALK_MEMORY_SIZE >= sizeof(WalkMem) ? 1 : -1];
 
+_Static_assert(sizeof(((FunWalkFrame *)0)->components) /
+					   sizeof((((FunWalkFrame *)0)->components)[0]) ==
+				   FUN_WALK_MAX_COMPONENTS,
+			   "components must match FUN_WALK_MAX_COMPONENTS");
+
 /* ===================================================================
  * Private Helpers
  * =================================================================== */
@@ -162,8 +167,16 @@ size_t fun_filesystem_walk_memory_size(void)
 ErrorResult fun_filesystem_walk_init(FunWalkState *state, Memory work_mem,
 									 Path root)
 {
-	if (state == NULL || work_mem == NULL || root.components == NULL ||
-		root.count == 0)
+	if (state == NULL || work_mem == NULL)
+		return ERROR_RESULT_NULL_POINTER;
+
+	if (root.count > 0 && root.components == NULL)
+		return ERROR_RESULT_NULL_POINTER;
+
+	if (root.count > root.capacity)
+		return ERROR_RESULT_PATH_INVALID;
+
+	if (root.components == NULL || root.count == 0)
 		return ERROR_RESULT_NULL_POINTER;
 
 	walk_zero(work_mem, FUN_WALK_MEMORY_SIZE);
@@ -258,6 +271,7 @@ boolResult fun_filesystem_walk_next(FunWalkState *state, FileEntry *entry,
 		entry->path.components = mem->entry_comps;
 		entry->path.count = (size_t)comp_count;
 		entry->path.is_absolute = (bool)is_abs;
+		entry->path.capacity = FUN_WALK_MAX_COMPONENTS;
 		entry->name = (comp_count > 0) ? mem->entry_comps[comp_count - 1] : "";
 		entry->is_directory = (type == 'D');
 		entry->depth = state->_top;

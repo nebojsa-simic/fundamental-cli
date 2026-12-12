@@ -9,6 +9,10 @@
  * NOTE: this is not a hardware CSPRNG.  It is deterministic given identical
  * timing/address/counter state.  For higher assurance, feed additional OS
  * entropy through fun_random_add_entropy() at startup.
+ *
+ * If the clock cannot be read, fun_timing_now_ns() returns 0, so the time
+ * samples contribute nothing to the seed; a sandbox that denies the clock
+ * syscall must supply entropy through fun_random_add_entropy().
  */
 #include <stdint.h>
 #include <stddef.h>

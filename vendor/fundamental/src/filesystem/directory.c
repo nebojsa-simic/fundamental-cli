@@ -62,7 +62,16 @@ static ErrorResult path_to_string_internal(Path path, char *buffer,
 								"Path components is NULL");
 	}
 
+	if (path.count > path.capacity) {
+		return fun_error_result(ERROR_CODE_PATH_INVALID,
+								"Path count exceeds capacity");
+	}
+
 	if (path.count == 0) {
+		if (buffer_size < 2) {
+			return fun_error_result(ERROR_CODE_PATH_TOO_LONG,
+									"Path exceeds buffer");
+		}
 		buffer[0] = '.';
 		buffer[1] = '\0';
 		return ERROR_RESULT_NO_ERROR;
