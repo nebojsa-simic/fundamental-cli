@@ -21,7 +21,7 @@ I provide copy-paste examples for using collections in the Fundamental Library.
 | Collection | Type Definition | Operations |
 |------------|----------------|------------|
 | Dynamic Array | `DEFINE_ARRAY_TYPE(T)` | create, push, get, pop, destroy |
-| HashMap | `HashMap` + hash/equals | put, get, contains, remove, for_each |
+| HashMap | `HashMap` + hash/equals | put, put_if_absent, get, contains, remove, for_each |
 | Set | `IntSet`, `StringSet` | add, contains, remove |
 | RB-Tree | `IntRBTree`, `StringRBTree` | insert, search, delete |
 
@@ -200,6 +200,75 @@ void hashmap_string_string_example(void)
 
 ---
 
+## Task: Insert Only If Absent (First-Wins)
+
+`fun_hashmap_put()` replaces an existing value. `fun_hashmap_put_if_absent()`
+keeps the first one, which is what layered configuration and duplicate INI keys
+need.
+
+```c
+#include "fundamental/hashmap/hashmap.h"
+
+void hashmap_first_wins_example(void)
+{
+    HashMapResult map_result = fun_hashmap_create(
+        sizeof(int), sizeof(int), 16, fun_hash_int, fun_equals_int);
+    if (fun_error_is_error(map_result.error))
+        return;
+
+    HashMap *map = &map_result.value;
+    int key = 1;
+    int first = 10;
+    int second = 99;
+
+    // Absent key: value == true, map size becomes 1
+    boolResult inserted = fun_hashmap_put_if_absent(map, &key, &first);
+
+    // Present key: value == false, stored value is still 10
+    boolResult duplicate = fun_hashmap_put_if_absent(map, &key, &second);
+
+    (void)inserted;
+    (void)duplicate;
+
+    fun_hashmap_destroy(map);
+}
+```
+
+Typed maps generate the same helper:
+
+```c
+DEFINE_HASHMAP_TYPE(int, int)
+
+void hashmap_first_wins_typed_example(void)
+{
+    intintHashMapResult created = fun_hashmap_int_int_create(16);
+    if (fun_error_is_error(created.error))
+        return;
+
+    // Returns boolResult: true on insert, false when the key already exists
+    boolResult inserted = fun_hashmap_int_int_put_if_absent(&created.value, 1, 10);
+
+    fun_hashmap_int_int_destroy(&created.value);
+}
+```
+
+**Key Points:**
+- Present key: `value == false`, nothing is allocated, stored bytes are
+  untouched. Absent key: allocation plus copy, `value == true`.
+- `value` is `false` on every error: `ERROR_CODE_NULL_POINTER`,
+  `ERROR_CODE_HASHMAP_FULL` (map left unchanged) and
+  `ERROR_CODE_HASHMAP_DESTROYED`.
+- A zeroed or destroyed map makes `put`, `put_if_absent`, `get`, `contains` and
+  `remove` return `ERROR_CODE_HASHMAP_DESTROYED` instead of crashing; `size()`
+  returns `0` and `for_each()` is a successful no-op.
+- Typed `_get` helpers discard the error and return `0` for both a missing key
+  and an unusable map; call `fun_hashmap_get()` when the two must be told apart.
+- `DEFINE_HASHMAP_STRING_KEY` hashes the key pointer, not the string; for
+  content-keyed string maps define hash/equals as shown in the String-keys task
+  above.
+
+---
+
 ## Task: Iterate HashMap
 
 Visit all key-value pairs with `fun_hashmap_for_each()`. Iteration order is
@@ -275,7 +344,7 @@ void set_example(void)
     fun_set_int_add(set, 2);  // Duplicate - ignored
     
     // Check membership
-    BoolResult contains = fun_set_int_contains(set, 2);
+    boolResult contains = fun_set_int_contains(set, 2);
     if (contains.value) {
         // 2 is in the set
     }
@@ -322,7 +391,7 @@ void rbtree_example(void)
     fun_rbtree_int_insert(tree, 20);
     
     // Search
-    BoolResult found = fun_rbtree_int_search(tree, 30);
+    boolResult found = fun_rbtree_int_search(tree, 30);
     if (found.value) {
         // Found 30 in tree
     }

@@ -7,6 +7,14 @@ static inline size_t hashmap_bucket_index(const HashMap *map, uint64_t hash)
 	return hash % map->bucket_count;
 }
 
+// Internal helper: A map is usable while it has a bucket array. A zeroed or
+// destroyed map has none (fun_hashmap_destroy() also clears hash_fn, so this
+// must be checked before any hash function is called).
+static inline bool hashmap_is_usable(const HashMap *map)
+{
+	return map->buckets != NULL && map->bucket_count != 0;
+}
+
 // Internal helper: Find entry by key in a bucket chain
 static HashMapEntry *hashmap_find_entry_in_chain(HashMapEntry *chain,
 												 const void *key,
@@ -20,6 +28,53 @@ static HashMapEntry *hashmap_find_entry_in_chain(HashMapEntry *chain,
 		current = current->next;
 	}
 	return NULL;
+}
+
+// Internal helper: Allocate entry, key and value, then prepend to the bucket
+// chain. On failure nothing is linked and every partial allocation is freed, so
+// the map is left exactly as it was.
+static ErrorResult hashmap_insert_new(HashMap *map, size_t bucket_idx,
+									  const void *key, const void *value)
+{
+	MemoryResult entry_result = fun_memory_allocate(sizeof(HashMapEntry));
+	if (fun_error_is_error(entry_result.error)) {
+		return fun_error_result(ERROR_CODE_HASHMAP_FULL,
+								"Failed to allocate new entry");
+	}
+
+	Memory entry = entry_result.value;
+	HashMapEntry *new_entry = (HashMapEntry *)entry;
+	Memory key_copy = NULL;
+	Memory value_copy = NULL;
+
+	MemoryResult key_result = fun_memory_allocate(map->key_size);
+	if (fun_error_is_error(key_result.error)) {
+		fun_memory_free(&entry);
+		return fun_error_result(ERROR_CODE_HASHMAP_FULL,
+								"Failed to allocate key");
+	}
+	key_copy = key_result.value;
+	fun_memory_copy((Memory)key, key_copy, map->key_size);
+
+	MemoryResult value_result = fun_memory_allocate(map->value_size);
+	if (fun_error_is_error(value_result.error)) {
+		fun_memory_free(&key_copy);
+		fun_memory_free(&entry);
+		return fun_error_result(ERROR_CODE_HASHMAP_FULL,
+								"Failed to allocate value");
+	}
+	value_copy = value_result.value;
+	fun_memory_copy((Memory)value, value_copy, map->value_size);
+
+	new_entry->key = key_copy;
+	new_entry->value = value_copy;
+	new_entry->next = map->buckets[bucket_idx]; // Prepend to chain
+
+	// Insert at head of bucket chain
+	map->buckets[bucket_idx] = new_entry;
+	map->entry_count++;
+
+	return ERROR_RESULT_NO_ERROR;
 }
 
 HashMapResult fun_hashmap_create(size_t key_size, size_t value_size,
@@ -65,10 +120,18 @@ HashMapResult fun_hashmap_create(size_t key_size, size_t value_size,
 	return result;
 }
 
+// Module-local: a zeroed or destroyed map has no buckets to index.
+static ErrorResult ERROR_RESULT_HASHMAP_DESTROYED = {
+	ERROR_CODE_HASHMAP_DESTROYED, "HashMap is destroyed or was never created"
+};
+
 ErrorResult fun_hashmap_put(HashMap *map, const void *key, const void *value)
 {
 	if (!map || !key || !value) {
 		return ERROR_RESULT_NULL_POINTER;
+	}
+	if (!hashmap_is_usable(map)) {
+		return ERROR_RESULT_HASHMAP_DESTROYED;
 	}
 
 	// Calculate hash and bucket index
@@ -85,44 +148,36 @@ ErrorResult fun_hashmap_put(HashMap *map, const void *key, const void *value)
 		return ERROR_RESULT_NO_ERROR;
 	}
 
-	// Create new entry (insert case)
-	MemoryResult entry_result = fun_memory_allocate(sizeof(HashMapEntry));
-	if (fun_error_is_error(entry_result.error)) {
-		return fun_error_result(ERROR_CODE_HASHMAP_FULL,
-								"Failed to allocate new entry");
+	return hashmap_insert_new(map, bucket_idx, key, value);
+}
+
+boolResult fun_hashmap_put_if_absent(HashMap *map, const void *key,
+									 const void *value)
+{
+	boolResult result = { .value = false, .error = ERROR_RESULT_NO_ERROR };
+
+	if (!map || !key || !value) {
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+	if (!hashmap_is_usable(map)) {
+		result.error = ERROR_RESULT_HASHMAP_DESTROYED;
+		return result;
 	}
 
-	HashMapEntry *new_entry = (HashMapEntry *)entry_result.value;
+	// Calculate hash and bucket index
+	uint64_t hash = map->hash_fn(key);
+	size_t bucket_idx = hashmap_bucket_index(map, hash);
 
-	// Allocate and copy key
-	MemoryResult key_result = fun_memory_allocate(map->key_size);
-	if (fun_error_is_error(key_result.error)) {
-		fun_memory_free((Memory *)&new_entry);
-		return fun_error_result(ERROR_CODE_HASHMAP_FULL,
-								"Failed to allocate key");
+	// First wins: an existing key keeps its stored value and costs nothing.
+	if (hashmap_find_entry_in_chain(map->buckets[bucket_idx], key,
+									map->equals_fn)) {
+		return result;
 	}
-	fun_memory_copy((Memory)key, key_result.value, map->key_size);
 
-	// Allocate and copy value
-	MemoryResult value_result = fun_memory_allocate(map->value_size);
-	if (fun_error_is_error(value_result.error)) {
-		fun_memory_free((Memory *)&key_result.value);
-		fun_memory_free((Memory *)&new_entry);
-		return fun_error_result(ERROR_CODE_HASHMAP_FULL,
-								"Failed to allocate value");
-	}
-	fun_memory_copy((Memory)value, value_result.value, map->value_size);
-
-	// Set up the new entry
-	new_entry->key = key_result.value;
-	new_entry->value = value_result.value;
-	new_entry->next = map->buckets[bucket_idx]; // Prepend to chain
-
-	// Insert at head of bucket chain
-	map->buckets[bucket_idx] = new_entry;
-	map->entry_count++;
-
-	return ERROR_RESULT_NO_ERROR;
+	result.error = hashmap_insert_new(map, bucket_idx, key, value);
+	result.value = fun_error_is_ok(result.error);
+	return result;
 }
 
 ErrorResult fun_hashmap_get(const HashMap *map, const void *key,
@@ -130,6 +185,9 @@ ErrorResult fun_hashmap_get(const HashMap *map, const void *key,
 {
 	if (!map || !key || !out_value) {
 		return ERROR_RESULT_NULL_POINTER;
+	}
+	if (!hashmap_is_usable(map)) {
+		return ERROR_RESULT_HASHMAP_DESTROYED;
 	}
 
 	// Calculate hash and bucket index
@@ -154,6 +212,9 @@ ErrorResult fun_hashmap_remove(HashMap *map, const void *key)
 {
 	if (!map || !key) {
 		return ERROR_RESULT_NULL_POINTER;
+	}
+	if (!hashmap_is_usable(map)) {
+		return ERROR_RESULT_HASHMAP_DESTROYED;
 	}
 
 	// Calculate hash and bucket index
@@ -194,6 +255,9 @@ ErrorResult fun_hashmap_contains(const HashMap *map, const void *key,
 {
 	if (!map || !key || !out_contains) {
 		return ERROR_RESULT_NULL_POINTER;
+	}
+	if (!hashmap_is_usable(map)) {
+		return ERROR_RESULT_HASHMAP_DESTROYED;
 	}
 
 	// Calculate hash and bucket index

@@ -52,13 +52,29 @@ typedef bool (*HashMapEachFunction)(const void *key, const void *value,
 #define ERROR_CODE_KEY_NOT_FOUND 201
 #define ERROR_CODE_HASHMAP_FULL 202
 #define ERROR_CODE_INVALID_HASH 203
+// Reported when the map has no bucket array or a zero bucket count: a zeroed or
+// already-destroyed map. Checked before any hash function is called, because
+// fun_hashmap_destroy() clears hash_fn. An uninitialised (non-zeroed) HashMap
+// is not detected: zero-initialise it or use fun_hashmap_create().
+#define ERROR_CODE_HASHMAP_DESTROYED 205
 
 // Core HashMap API - type-agnostic operations
 HashMapResult fun_hashmap_create(size_t key_size, size_t value_size,
 								 size_t initial_bucket_count,
 								 HashFunction hash_fn,
 								 KeyEqualFunction equals_fn);
+// Every operation below returns ERROR_CODE_HASHMAP_DESTROYED for an unusable
+// map, unless it carries a more specific contract of its own.
 ErrorResult fun_hashmap_put(HashMap *map, const void *key, const void *value);
+// Insert only when the key is absent (first-wins).
+// Present key: value=false, stored pair and entry count untouched.
+// Absent key: key and value copied in, value=true.
+// value is false whenever the call reports an error:
+//   NULL map/key/value -> ERROR_CODE_NULL_POINTER
+//   allocation failure -> ERROR_CODE_HASHMAP_FULL (map unchanged)
+//   destroyed map      -> ERROR_CODE_HASHMAP_DESTROYED
+CanReturnError(bool)
+	fun_hashmap_put_if_absent(HashMap *map, const void *key, const void *value);
 ErrorResult fun_hashmap_get(const HashMap *map, const void *key,
 							void *out_value);
 ErrorResult fun_hashmap_remove(HashMap *map, const void *key);
@@ -74,6 +90,10 @@ size_t fun_hashmap_size(const HashMap *map);
 ErrorResult fun_hashmap_for_each(const HashMap *map, HashMapEachFunction fn,
 								 void *context);
 ErrorResult fun_hashmap_destroy(HashMap *map);
+
+// The typed fun_hashmap_<K>_<V>_get() helpers below discard the error code and
+// return a zero-initialised value, so a missing key and an unusable map both
+// read as 0. Call fun_hashmap_get() directly when the two must be told apart.
 
 // Macro to define type-safe HashMap with custom hash/equals functions
 // Usage: DEFINE_HASHMAP_TYPE_CUSTOM(Point, int, fun_hash_Point, fun_equals_Point)
@@ -104,10 +124,16 @@ ErrorResult fun_hashmap_destroy(HashMap *map);
 		return fun_hashmap_put(&map->map, &key, &value);                      \
 	}                                                                         \
                                                                               \
+	static inline boolResult fun_hashmap_##K##_##V##_put_if_absent(           \
+		K##V##HashMap *map, K key, V value)                                   \
+	{                                                                         \
+		return fun_hashmap_put_if_absent(&map->map, &key, &value);            \
+	}                                                                         \
+                                                                              \
 	static inline V fun_hashmap_##K##_##V##_get(const K##V##HashMap *map,     \
 												K key)                        \
 	{                                                                         \
-		V value;                                                              \
+		V value = { 0 };                                                      \
 		ErrorResult result = fun_hashmap_get(&map->map, &key, &value);        \
 		(void)result;                                                         \
 		return value;                                                         \
@@ -183,10 +209,16 @@ ErrorResult fun_hashmap_destroy(HashMap *map);
 		return fun_hashmap_put(&map->map, &key, &value);                      \
 	}                                                                         \
                                                                               \
+	static inline boolResult fun_hashmap_##K##_##V##_put_if_absent(           \
+		K##V##HashMap *map, K key, V value)                                   \
+	{                                                                         \
+		return fun_hashmap_put_if_absent(&map->map, &key, &value);            \
+	}                                                                         \
+                                                                              \
 	static inline V fun_hashmap_##K##_##V##_get(const K##V##HashMap *map,     \
 												K key)                        \
 	{                                                                         \
-		V value;                                                              \
+		V value = { 0 };                                                      \
 		ErrorResult result = fun_hashmap_get(&map->map, &key, &value);        \
 		(void)result;                                                         \
 		return value;                                                         \
@@ -245,10 +277,16 @@ ErrorResult fun_hashmap_destroy(HashMap *map);
 		return fun_hashmap_put(&map->map, &key, &value);                    \
 	}                                                                       \
                                                                             \
+	static inline boolResult fun_hashmap_String_##V##_put_if_absent(        \
+		String##V##HashMap *map, char *key, V value)                        \
+	{                                                                       \
+		return fun_hashmap_put_if_absent(&map->map, &key, &value);          \
+	}                                                                       \
+                                                                            \
 	static inline V fun_hashmap_String_##V##_get(                           \
 		const String##V##HashMap *map, char *key)                           \
 	{                                                                       \
-		V value;                                                            \
+		V value = { 0 };                                                    \
 		ErrorResult result = fun_hashmap_get(&map->map, &key, &value);      \
 		(void)result;                                                       \
 		return value;                                                       \
