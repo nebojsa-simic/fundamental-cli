@@ -72,6 +72,22 @@ typedef struct Append {
 // Core File Operations (Explicit Required Parameters)
 // ------------------------------------------------------------------
 
+/*
+ * Buffer lifetime with the ring strategy: a FILE_MODE_RING_BASED operation (or
+ * one selected by FILE_MODE_AUTO) that is cancelled by its await deadline, whose
+ * submit fails after the request was built, or whose completion queue cannot be
+ * read may still have a transfer in flight. The OS can still read or write the
+ * caller's buffer until that transfer's completion is drained by the next poll,
+ * cancellation or ring-based create of the same kind, so the buffer must stay
+ * allocated until then - and for the rest of the process when no drain can
+ * happen (an unreadable completion queue, or a failed submit whose entry is
+ * never flushed). A deferred request also keeps its target open until that
+ * drain: a ring write exclusively, a ring append with read sharing, a ring read
+ * without write or delete sharing, so a later write open of the same path can
+ * fail with ERROR_CODE_FILE_IO_FAILED. On the unreadable-queue path the handle is
+ * closed at once while the OS may still touch the buffer.
+ */
+
 /**
  * Read exact number of bytes from file
  *

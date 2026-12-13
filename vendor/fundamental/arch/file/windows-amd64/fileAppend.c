@@ -9,8 +9,7 @@
 #undef NTDDI_VERSION
 #define NTDDI_VERSION NTDDI_WIN10_NI
 
-#include "ioringcompat.h"
-#include <ioringapi.h>
+#include "ring_shared.h"
 
 // ------------------------------------------------------------------
 // mmap-based append
@@ -147,44 +146,37 @@ cleanup:
 // ------------------------------------------------------------------
 
 typedef struct {
-	HIORING io_ring;
-	IORING_INFO info;
-} IoRingAppendContext;
-
-typedef struct {
 	Append parameters;
-	IoRingAppendContext *global_context;
+	RingShared *shared;
 	HANDLE file_handle;
-	uint64_t request_id;
-	AsyncStatus async_status;
+	RingRequest request;
 } RingAppendState;
 
-static IoRingAppendContext global_append_context = { 0 };
-static uint64_t next_append_request_id = 1;
+static RingShared global_append_context = { 0 };
 
 /*
- * Request ids are non-zero so an all-zero completion record (what an empty
- * queue can produce) can never match a live request. Wrap skips 0.
+ * Release the state of a request the ring has finished with. Called either
+ * after ring_shared_unregister() returned or from the ring drain with the lock
+ * held, so it must not touch the ring.
  */
-static inline uint64_t allocate_append_request_id(void)
+static void release_ring_append_state(void *owner)
 {
-	uint64_t id = next_append_request_id++;
-	if (next_append_request_id == 0)
-		next_append_request_id = 1;
-	return id;
-}
-
-static inline void destroy_ring_append(RingAppendState *state)
-{
+	RingAppendState *state = (RingAppendState *)owner;
 	if (state->file_handle != INVALID_HANDLE_VALUE)
 		CloseHandle(state->file_handle);
 	void *mem = state;
 	fun_memory_free(&mem);
 }
 
+static inline void destroy_ring_append(RingAppendState *state)
+{
+	ring_shared_unregister(state->shared, &state->request);
+	release_ring_append_state(state);
+}
+
 static inline void finish_ring_append(AsyncResult *result)
 {
-	destroy_ring_append(result->state);
+	destroy_ring_append((RingAppendState *)result->state);
 	result->state = NULL;
 	result->poll = NULL;
 }
@@ -192,57 +184,38 @@ static inline void finish_ring_append(AsyncResult *result)
 static AsyncStatus poll_ring_append(AsyncResult *result)
 {
 	RingAppendState *state = result->state;
-	IORING_CQE cqe = { 0 };
 
-	if (state->async_status != ASYNC_PENDING) {
+	if (result->error.code == ERROR_CODE_ASYNC_TIMEOUT) {
 		/*
-		 * An earlier poll consumed a completion that belongs to another
-		 * request (shared ring without per-request routing, see #26). Keep
-		 * the historical behaviour: terminate this request with that
-		 * completion's status.
+		 * fun_async_await() cancelled this operation at its deadline.
+		 * ring_shared_cancel_result() detaches the result first, because the
+		 * cancel may release the state, then marks the request and drains.
 		 */
-		AsyncStatus status = state->async_status;
-		FileAdaptiveState *adaptive = state->parameters.adaptive;
-		uint64_t bytes = state->parameters.bytes_to_append;
-		finish_ring_append(result);
-		if (status == ASYNC_COMPLETED)
-			file_adaptive_update(adaptive, bytes);
-		else if (!fun_error_is_error(result->error))
-			result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
-											 "IoRing completion failed");
-		return status;
+		return ring_shared_cancel_result(state->shared, &state->request,
+										 result);
 	}
 
-	HRESULT hr = PopIoRingCompletion(state->global_context->io_ring, &cqe);
-	if (hr == S_FALSE)
+	IORING_CQE completion = { 0 };
+	ErrorResult poll_error = ERROR_RESULT_NO_ERROR;
+	AsyncStatus status = ring_shared_poll(state->shared, &state->request,
+										  &completion, &poll_error);
+	if (status == ASYNC_PENDING)
 		return ASYNC_PENDING;
-	if (hr != S_OK) {
-		result->error =
-			FAILED(hr) ?
-				file_error_from_hresult(hr, "PopIoRingCompletion failed") :
-				fun_error_result(ERROR_CODE_FILE_IO_FAILED,
-								 "PopIoRingCompletion failed");
+	if (status == ASYNC_ERROR) {
+		/* The completion queue cannot be read, so a deferred release could
+		   never happen: release now and fail the request. */
+		result->error = poll_error;
 		finish_ring_append(result);
 		return ASYNC_ERROR;
 	}
 
-	AsyncStatus status = SUCCEEDED(cqe.ResultCode) ? ASYNC_COMPLETED :
-													 ASYNC_ERROR;
-	if (cqe.UserData != state->request_id) {
-		/* Shared-ring routing defect (#26): keep the historical behaviour. */
-		state->async_status = status;
-		if (status == ASYNC_ERROR && !fun_error_is_error(result->error))
-			result->error =
-				file_error_from_hresult(cqe.ResultCode, "IoRing append failed");
-		return ASYNC_PENDING;
-	}
-
 	FileAdaptiveState *adaptive = state->parameters.adaptive;
 	uint64_t bytes = state->parameters.bytes_to_append;
-	if (status == ASYNC_ERROR) {
-		result->error =
-			file_error_from_hresult(cqe.ResultCode, "IoRing append failed");
-	} else if (cqe.Information < bytes) {
+	if (FAILED(completion.ResultCode)) {
+		status = ASYNC_ERROR;
+		result->error = file_error_from_hresult(completion.ResultCode,
+												"IoRing append failed");
+	} else if (completion.Information < bytes) {
 		/* A partial append is not a success. */
 		status = ASYNC_ERROR;
 		result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
@@ -256,25 +229,6 @@ static AsyncStatus poll_ring_append(AsyncResult *result)
 
 static AsyncResult create_ring_append(Append parameters)
 {
-	if (!global_append_context.io_ring) {
-		IORING_CREATE_FLAGS flags = {
-			.Advisory = IORING_CREATE_ADVISORY_FLAGS_NONE,
-			.Required = IORING_CREATE_REQUIRED_FLAGS_NONE
-		};
-		/*
-		 * IORING_OP_WRITE needs version 3 (Windows 11 22H2+); a version-1
-		 * ring rejects BuildIoRingWriteFile with E_NOTIMPL.
-		 */
-		HRESULT hr = CreateIoRing(IORING_VERSION_3, flags, 0, 0,
-								  &global_append_context.io_ring);
-		if (FAILED(hr))
-			return (AsyncResult){ .status = ASYNC_ERROR,
-								  .error = file_error_from_hresult(
-									  hr, "CreateIoRing failed") };
-		GetIoRingInfo(global_append_context.io_ring,
-					  &global_append_context.info);
-	}
-
 	MemoryResult mem_result = fun_memory_allocate(sizeof(RingAppendState));
 	if (fun_error_is_error(mem_result.error))
 		return (AsyncResult){ .status = ASYNC_ERROR,
@@ -284,11 +238,20 @@ static AsyncResult create_ring_append(Append parameters)
 	ErrorResult setup_error =
 		fun_error_result(ERROR_CODE_FILE_IO_FAILED, "Ring append setup failed");
 	RingAppendState *state = (RingAppendState *)mem_result.value;
-	state->global_context = &global_append_context;
+	state->shared = &global_append_context;
 	state->file_handle = INVALID_HANDLE_VALUE;
-	state->request_id = allocate_append_request_id();
-	state->async_status = ASYNC_PENDING;
 	state->parameters = parameters;
+	ring_shared_init_request(&state->request, release_ring_append_state, state);
+
+	/*
+	 * IORING_OP_WRITE needs version 3 (Windows 11 22H2+); a version-1 ring
+	 * rejects BuildIoRingWriteFile with E_NOTIMPL.
+	 */
+	ErrorResult ensure = ring_shared_ensure(state->shared, IORING_VERSION_3);
+	if (fun_error_is_error(ensure)) {
+		setup_error = ensure;
+		goto cleanup;
+	}
 
 	// Open with FILE_APPEND_DATA so the OS handles the offset atomically
 	file = CreateFile(parameters.file_path, FILE_APPEND_DATA, FILE_SHARE_READ,
@@ -301,26 +264,55 @@ static AsyncResult create_ring_append(Append parameters)
 
 	state->file_handle = file;
 
+	/*
+	 * Build, submit and register under the ring lock: a record can only exist
+	 * after the submit, and the request is registered before any poll can see
+	 * it, so it can never be popped by someone else as an ownerless record.
+	 */
+	ring_shared_lock(state->shared);
+	state->request.id = ring_shared_allocate_id(state->shared);
 	IORING_HANDLE_REF file_ref = IoRingHandleRefFromHandle(file);
 	IORING_BUFFER_REF buffer_ref = IoRingBufferRefFromPointer(parameters.input);
 
 	// offset = -1 means append (FILE_USE_FILE_POINTER_POSITION)
-	HRESULT hr = BuildIoRingWriteFile(state->global_context->io_ring, file_ref,
+	HRESULT hr = BuildIoRingWriteFile(state->shared->handle, file_ref,
 									  buffer_ref, parameters.bytes_to_append,
 									  (UINT64)-1, FILE_WRITE_FLAGS_NONE,
-									  state->request_id, IOSQE_FLAGS_NONE);
+									  state->request.id, IOSQE_FLAGS_NONE);
 	if (FAILED(hr)) {
+		ring_shared_unlock(state->shared);
 		setup_error =
 			file_error_from_hresult(hr, "BuildIoRingWriteFile failed");
 		goto cleanup;
 	}
 
 	UINT32 submitted;
-	hr = SubmitIoRing(state->global_context->io_ring, 0, 1, &submitted);
+	hr = SubmitIoRing(state->shared->handle, 0, 1, &submitted);
 	if (FAILED(hr)) {
-		setup_error = file_error_from_hresult(hr, "SubmitIoRing failed");
-		goto cleanup;
+		/*
+		 * The built append may already be queued in the ring, and a later
+		 * submit flushes it: freeing the state or closing the handle here would
+		 * let that flush write through a closed handle from a freed buffer.
+		 * Keep the request registered as cancelled and let the drain release it
+		 * when the record arrives. If the entry was never submitted, no record
+		 * arrives and the state stays until the process ends.
+		 */
+		RingShared *shared = state->shared;
+		state->request.cancelled = true;
+		ring_shared_register(shared, &state->request);
+		/* The submit may have queued the entry before failing, so drain once: a
+		   record that already landed is released here instead of being kept.
+		   `state` may be released by that drain, so nothing touches it after
+		   this point. */
+		(void)ring_shared_drain_locked(shared);
+		ring_shared_unlock(shared);
+		return (AsyncResult){ .status = ASYNC_ERROR,
+							  .error = file_error_from_hresult(
+								  hr, "SubmitIoRing failed") };
 	}
+
+	ring_shared_register(state->shared, &state->request);
+	ring_shared_unlock(state->shared);
 
 	return (AsyncResult){ .state = state,
 						  .poll = poll_ring_append,
