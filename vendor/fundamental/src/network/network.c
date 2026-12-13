@@ -1329,8 +1329,8 @@ AsyncResult fun_network_udp_send(NetworkAddress addr, const void *data,
  * ------------------------------------------------------------------ */
 
 AsyncResult fun_network_tls_connect(NetworkAddress address,
-                                    const char *hostname,
-                                    OutputTcpNetworkConnection out_conn)
+									const char *hostname,
+									OutputTcpNetworkConnection out_conn)
 {
 	AsyncResult result;
 	struct TcpNetworkConnection_s *conn;
@@ -1341,7 +1341,8 @@ AsyncResult fun_network_tls_connect(NetworkAddress address,
 	result.state = (void *)0;
 	result.error = ERROR_RESULT_NO_ERROR;
 
-	if (!out_conn || !hostname || !fun_tls_handshake_create || !fun_tls_default_roots) {
+	if (!out_conn || !hostname || !fun_tls_handshake_create ||
+		!fun_tls_default_roots) {
 		result.status = ASYNC_ERROR;
 		result.error = ERROR_RESULT_NULL_POINTER;
 		return result;
@@ -1370,9 +1371,8 @@ AsyncResult fun_network_tls_connect(NetworkAddress address,
 
 	conn->tls_num_roots =
 		fun_tls_default_roots(conn->tls_roots, NETWORK_TLS_MAX_ROOTS);
-	conn->tls_hs =
-		fun_tls_handshake_create(hostname, conn->tls_roots,
-								 conn->tls_num_roots, net_now_unix());
+	conn->tls_hs = fun_tls_handshake_create(
+		hostname, conn->tls_roots, conn->tls_num_roots, net_now_unix());
 	if (!conn->tls_hs) {
 		pool_release(conn);
 		result.status = ASYNC_ERROR;
@@ -1386,7 +1386,7 @@ AsyncResult fun_network_tls_connect(NetworkAddress address,
 }
 
 AsyncResult fun_network_tls_upgrade(TcpNetworkConnection conn,
-                                    const char *hostname)
+									const char *hostname)
 {
 	AsyncResult result;
 
@@ -1394,7 +1394,8 @@ AsyncResult fun_network_tls_upgrade(TcpNetworkConnection conn,
 	result.state = (void *)0;
 	result.error = ERROR_RESULT_NO_ERROR;
 
-	if (!conn || !hostname || !fun_tls_handshake_create || !fun_tls_default_roots) {
+	if (!conn || !hostname || !fun_tls_handshake_create ||
+		!fun_tls_default_roots) {
 		result.status = ASYNC_ERROR;
 		result.error = ERROR_RESULT_NULL_POINTER;
 		return result;
@@ -1411,9 +1412,8 @@ AsyncResult fun_network_tls_upgrade(TcpNetworkConnection conn,
 	conn->tls_out_conn = (OutputTcpNetworkConnection)0;
 	conn->tls_num_roots =
 		fun_tls_default_roots(conn->tls_roots, NETWORK_TLS_MAX_ROOTS);
-	conn->tls_hs =
-		fun_tls_handshake_create(hostname, conn->tls_roots,
-								 conn->tls_num_roots, net_now_unix());
+	conn->tls_hs = fun_tls_handshake_create(
+		hostname, conn->tls_roots, conn->tls_num_roots, net_now_unix());
 	if (!conn->tls_hs) {
 		result.status = ASYNC_ERROR;
 		result.error = ERROR_RESULT_TLS_HANDSHAKE_FAILED;
@@ -1424,9 +1424,3 @@ AsyncResult fun_network_tls_upgrade(TcpNetworkConnection conn,
 	result.status = ASYNC_PENDING;
 	return result;
 }
-
-
-
-
-
-

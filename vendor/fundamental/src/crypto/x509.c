@@ -1123,8 +1123,7 @@ int fun_crypto_x509_validate_chain_at(const fun_crypto_x509_cert *certs,
 	   identity alone. Otherwise fall back to signature verification. */
 	if (num_certs >= 2) {
 		for (i = 0; i < num_roots; i++) {
-			if (cert_identity_equal(&certs[num_certs - 1],
-									&trusted_roots[i])) {
+			if (cert_identity_equal(&certs[num_certs - 1], &trusted_roots[i])) {
 				found_root = 1;
 				break;
 			}

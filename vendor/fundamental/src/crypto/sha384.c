@@ -73,8 +73,7 @@ static void sha384_transform(const uint8_t block[128], uint64_t state[8])
 			   ((uint64_t)block[i * 8 + 3] << 32) |
 			   ((uint64_t)block[i * 8 + 4] << 24) |
 			   ((uint64_t)block[i * 8 + 5] << 16) |
-			   ((uint64_t)block[i * 8 + 6] << 8) |
-			   (uint64_t)block[i * 8 + 7];
+			   ((uint64_t)block[i * 8 + 6] << 8) | (uint64_t)block[i * 8 + 7];
 	for (i = 16; i < 80; i++)
 		w[i] = s1(w[i - 2]) + w[i - 7] + s0(w[i - 15]) + w[i - 16];
 

@@ -177,8 +177,8 @@ int fun_crypto_ecdsa_p384_verify(const uint8_t hash[48],
 
 typedef struct {
 	uint8_t modulus[FUN_CRYPTO_RSA_MAX_MODULUS]; /* big-endian */
-	size_t modulus_len;							 /* bytes */
-	uint32_t exponent;							 /* public exponent */
+	size_t modulus_len; /* bytes */
+	uint32_t exponent; /* public exponent */
 } fun_crypto_rsa_key;
 
 /*

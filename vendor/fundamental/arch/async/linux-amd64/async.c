@@ -43,8 +43,7 @@ void arch_async_sleep_ms(unsigned int ms)
 	do {
 		__asm__ __volatile__("syscall"
 							 : "=a"(ret)
-							 : "0"((long)SYS_NANOSLEEP), "D"(&ts),
-							   "S"(&rem)
+							 : "0"((long)SYS_NANOSLEEP), "D"(&ts), "S"(&rem)
 							 : "rcx", "r11", "memory");
 		if (ret == -(long)SYS_EINTR) {
 			/* Sleep only for the time that was left. */

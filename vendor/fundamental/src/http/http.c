@@ -504,8 +504,7 @@ static AsyncStatus http_poll(AsyncResult *result)
 				http_fail(result, st, ERROR_RESULT_BUFFER_TOO_SMALL);
 				return ASYNC_ERROR;
 			}
-			if ((st->hdrlen >= 4 &&
-				 st->hdrbuf[st->hdrlen - 4] == '\r' &&
+			if ((st->hdrlen >= 4 && st->hdrbuf[st->hdrlen - 4] == '\r' &&
 				 st->hdrbuf[st->hdrlen - 3] == '\n' &&
 				 st->hdrbuf[st->hdrlen - 2] == '\r' &&
 				 st->hdrbuf[st->hdrlen - 1] == '\n') ||

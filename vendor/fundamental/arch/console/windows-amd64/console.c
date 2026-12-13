@@ -15,8 +15,7 @@ static void ensure_utf8_console_output(void)
 	done = 1;
 
 	HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-	if (hOut != INVALID_HANDLE_VALUE &&
-		GetFileType(hOut) == FILE_TYPE_CHAR)
+	if (hOut != INVALID_HANDLE_VALUE && GetFileType(hOut) == FILE_TYPE_CHAR)
 		SetConsoleOutputCP(CP_UTF8);
 }
 
