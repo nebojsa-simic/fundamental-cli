@@ -49,7 +49,7 @@ DEFINE_ARRAY_TYPE(Item)
 ```
 
 **Key Points:**
-- Creates `IntArray`, `ItemArray` types
+- Creates `intArray`, `ItemArray` types (the macro pastes its argument verbatim)
 - Generates type-safe functions: `fun_array_int_*`, `fun_array_item_*`
 - Must call corresponding destroy function to free memory
 
@@ -68,11 +68,11 @@ DEFINE_ARRAY_TYPE(int)
 void array_example(void)
 {
     // Create array
-    IntArrayResult array_result = fun_array_int_create(16);  // Initial capacity
+    intArrayResult array_result = fun_array_int_create(16);  // Initial capacity
     if (fun_error_is_error(array_result.error)) {
         return;
     }
-    IntArray *array = &array_result.value;
+    intArray *array = &array_result.value;
     
     // Push elements
     fun_array_int_push(array, 10);
@@ -81,19 +81,16 @@ void array_example(void)
     
     // Get element
     int value = fun_array_int_get(array, 1);  // Returns 20
-    
+
     // Get length
-    size_t len = fun_array_int_length(array);  // Returns 3
-    
+    size_t len = fun_array_int_size(array);  // Returns 3
+
     // Iterate
     for (size_t i = 0; i < len; i++) {
         int item = fun_array_int_get(array, i);
         // ... process item ...
     }
-    
-    // Pop (remove last)
-    int last = fun_array_int_pop(array);
-    
+
     // Destroy (REQUIRED - frees memory)
     fun_array_int_destroy(array);
 }
@@ -101,8 +98,12 @@ void array_example(void)
 
 **Key Points:**
 - Always call `destroy()` when done
-- Array grows automatically as you push
-- Index bounds not checked - ensure valid indices
+- Array grows automatically as you push (capacity doubles)
+- There is no pop/remove operation; build a new array for a shorter one
+- `get` and `set` bounds-check and return `ERROR_CODE_INVALID_INDEX` for an
+  index >= count; the typed `fun_array_int_get` helper discards the error and
+  returns 0, so use `fun_array_get` when you must distinguish "missing" from 0
+- `fun_array_int_create(0)` floors capacity at 1 and allocates immediately
 
 ---
 
@@ -421,21 +422,21 @@ fun_rbtree_string_destroy(&tree_result.value);
 
 ❌ **Memory leak:**
 ```c
-IntArrayResult r = fun_array_int_create(16);
+intArrayResult r = fun_array_int_create(16);
 // ... use array ...
 // Forgot to destroy - LEAK!
 ```
 
 ✅ **Correct:**
 ```c
-IntArrayResult r = fun_array_int_create(16);
+intArrayResult r = fun_array_int_create(16);
 // ... use array ...
 fun_array_int_destroy(&r.value);  // Always free
 ```
 
 **Destroy on error paths too:**
 ```c
-IntArrayResult r = fun_array_int_create(16);
+intArrayResult r = fun_array_int_create(16);
 if (some_error) {
     fun_array_int_destroy(&r.value);  // Free before return
     return 1;
