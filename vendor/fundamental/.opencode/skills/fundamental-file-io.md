@@ -23,10 +23,108 @@ I provide copy-paste examples for file operations using the Fundamental Library.
 | Read file | `fun_read_file_in_memory()` | See below |
 | Write file | `fun_write_memory_to_file()` | See below |
 | Append file | `fun_append_memory_to_file()` | See below |
+| Open a handle | `fun_file_open()` | See below |
+| Ranged read | `fun_file_read_at()` | See below |
+| Ranged write | `fun_file_write_at()` | See below |
+| Read whole file | `fun_file_read_whole()` | See below |
+| Flush to storage | `fun_file_flush()` | See below |
+| Close a handle | `fun_file_close()` | See below |
 | Check exists | `fun_file_exists()` | See below |
 | Stream read | `fun_stream_create_file_read()` | See fundamental-stream |
 
 **See Also:** [fundamental-memory](fundamental-memory.md) for allocation patterns, [fundamental-directory](fundamental-directory.md) for directory operations
+
+---
+
+## Task: Reuse One Open File (Handle API)
+
+Open once, then issue ranged reads and writes on the same handle. The handle is
+caller-owned: zero-initialise it, do not move it while an operation is pending.
+`FileMode` and the adaptive state live on the handle, so `read_at` / `write_at`
+take no mode.
+
+```c
+#include "fundamental/file/file.h"
+#include "fundamental/memory/memory.h"
+#include "fundamental/console/console.h"
+
+int handle_example(void)
+{
+    FileHandle handle = { 0 };
+    ErrorResult error = fun_async_await_result(
+        fun_file_open(&handle, "path/to/file.bin", FUN_FILE_READ,
+                      FILE_MODE_AUTO),
+        -1);
+    if (fun_error_is_error(error)) {
+        fun_console_error_line("Failed to open file");
+        return 1;
+    }
+
+    uint64_t size = 0;
+    error = fun_async_await_result(fun_file_size_of(&handle, &size), -1);
+    if (fun_error_is_error(error)) {
+        (void)fun_async_await_result(fun_file_close(&handle), -1);
+        return 1;
+    }
+
+    char head[64];
+    size_t got = 0;
+    error = fun_async_await_result(
+        fun_file_read_at(&handle, 0, head, sizeof head, &got), -1);
+    /* got == 0 means the read started at or past the end of the file;
+       an error leaves got untouched. */
+    if (fun_error_is_error(error)) {
+        (void)fun_async_await_result(fun_file_close(&handle), -1);
+        return 1;
+    }
+
+    (void)fun_async_await_result(fun_file_close(&handle), -1);
+    return 0;
+}
+```
+
+Writing and durability:
+
+```c
+FileHandle handle = { 0 };
+if (fun_error_is_error(fun_async_await_result(
+        fun_file_open(&handle, "path/to/out.bin",
+                      FUN_FILE_WRITE | FUN_FILE_TRUNCATE, FILE_MODE_MMAP),
+        -1)))
+    return 1;
+
+/* ASYNC_COMPLETED means exactly this many bytes were written. */
+if (fun_error_is_error(fun_async_await_result(
+        fun_file_write_at(&handle, 0, data, length), -1))) { /* ... */ }
+
+/* ASYNC is a no-op; SYNC/FULL issue fsync / FlushFileBuffers. */
+if (fun_error_is_error(fun_async_await_result(
+        fun_file_flush(&handle, FILE_DURABILITY_SYNC), -1))) { /* ... */ }
+
+(void)fun_async_await_result(fun_file_close(&handle), -1);
+```
+
+Key rules:
+
+- `fun_file_open` flags: `FUN_FILE_READ`, `FUN_FILE_WRITE`, `FUN_FILE_APPEND`,
+  `FUN_FILE_TRUNCATE`, `FUN_FILE_REQUIRE_EXISTING`, `FUN_FILE_FOLLOW_LINKS`.
+  A read-only open never creates; without `FUN_FILE_FOLLOW_LINKS` a symlink or
+  non-regular target is refused (`PATH_INVALID` / `FILE_NOT_REGULAR`).
+- `got < capacity` is the end of the file, not an error. `read_at` clamps to the
+  handle's size for a regular file; a pipe (size unknown) is read up to
+  `capacity`.
+- `FUN_FILE_APPEND` handles take their offset from the end of the file; a
+  non-zero offset passed to `fun_file_write_at` is `FILE_INVALID_ARGUMENT`.
+- `fun_file_read_whole` fails with `BUFFER_TOO_SMALL` when the allocator's
+  capacity for `dest` is smaller than the file.
+- A synchronous flush on a read-only handle, a write on a read-only handle and a
+  read on a write-only handle are `FILE_INVALID_ARGUMENT`; operations on a
+  closed handle are `FILE_NOT_OPEN`.
+- `fun_file_close` drains deferred ring completions first; if a cancelled
+  transfer still references the handle it returns `FILE_IO_FAILED` and keeps the
+  handle open (retry after a later ring operation of the same kind).
+- Build lists: a program that compiles `fileRead.c`, `fileWrite.c` or
+  `fileAppend.c` must also compile `arch/file/<platform>/fileHandle.c`.
 
 ---
 
@@ -58,7 +156,7 @@ int read_file_example(void)
     });
     
     // STEP 3: Wait for completion
-    fun_async_await(&read_result);
+    fun_async_await(&read_result, -1);
     
     // STEP 4: Check for errors
     if (read_result.status == ASYNC_ERROR) {
@@ -80,7 +178,7 @@ int read_file_example(void)
 
 **Key Points:**
 - Buffer must be pre-allocated (caller-allocated memory pattern)
-- Async operation requires `fun_async_await()` to block until complete
+- Async operation requires `fun_async_await(&result, -1)` to block until complete
 - Always check `read_result.status` for `ASYNC_ERROR`
 - Free memory even on error paths
 
@@ -117,7 +215,7 @@ int write_file_example(void)
     });
     
     // STEP 3: Wait and check
-    fun_async_await(&write_result);
+    fun_async_await(&write_result, -1);
     
     if (write_result.status == ASYNC_ERROR) {
         fun_console_error_line("Failed to write file");
@@ -179,7 +277,7 @@ AsyncResult result = fun_read_file_in_memory((Read){
     .output = buffer,
     .bytes_to_read = 1
 });
-fun_async_await(&result);
+fun_async_await(&result, -1);
 
 if (result.status == ASYNC_ERROR) {
     // File doesn't exist or can't be read
@@ -215,7 +313,7 @@ int append_file_example(void)
         .bytes_to_append = 14  // Length of data
     });
     
-    fun_async_await(&append_result);
+    fun_async_await(&append_result, -1);
     
     if (append_result.status == ASYNC_ERROR) {
         fun_console_error_line("Failed to append");
@@ -259,7 +357,7 @@ int stream_read_example(void)
         4096,  // Buffer size
         FILE_MODE_STANDARD
     );
-    fun_async_await(&open_result);
+    fun_async_await(&open_result, -1);
     
     if (open_result.status == ASYNC_ERROR) {
         fun_console_error_line("Failed to open file");
@@ -273,7 +371,7 @@ int stream_read_example(void)
     while (fun_stream_can_read(stream)) {
         uint64_t bytes_read;
         AsyncResult read_result = fun_stream_read(stream, &bytes_read);
-        fun_async_await(&read_result);
+        fun_async_await(&read_result, -1);
         
         if (read_result.status == ASYNC_ERROR) {
             break;
@@ -314,7 +412,7 @@ Common file operation error codes:
 
 ```c
 AsyncResult result = fun_read_file_in_memory(params);
-fun_async_await(&result);
+fun_async_await(&result, -1);
 
 if (result.status == ASYNC_ERROR) {
     // Handle error based on result.error.code
@@ -359,7 +457,7 @@ fun_memory_free(&r.value);
 ```c
 MemoryResult r = fun_memory_allocate(1024);
 AsyncResult read = fun_read_file_in_memory(...);
-fun_async_await(&read);
+fun_async_await(&read, -1);
 if (read.status == ASYNC_ERROR) {
     return 1;  // LEAK! Buffer not freed
 }
@@ -370,7 +468,7 @@ fun_memory_free(&r.value);
 ```c
 MemoryResult r = fun_memory_allocate(1024);
 AsyncResult read = fun_read_file_in_memory(...);
-fun_async_await(&read);
+fun_async_await(&read, -1);
 if (read.status == ASYNC_ERROR) {
     fun_memory_free(&r.value);  // Free before return
     return 1;

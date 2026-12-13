@@ -34,6 +34,9 @@ typedef struct RingRequest {
 	   only close the handle and release the memory - never touch the ring. */
 	void (*release)(void *owner);
 	void *owner;
+	/* Opaque tag used by close to find requests that still reference a
+	   caller-owned FileHandle. Never dereferenced by the ring. */
+	void *handle_tag;
 	struct RingRequest *next;
 } RingRequest;
 
@@ -43,6 +46,14 @@ typedef struct {
 	uint64_t next_id;
 	SRWLOCK lock; /* zero-initialised is SRWLOCK_INIT */
 } RingShared;
+
+/*
+ * The two process-wide registries. They live in fileHandle.c so that
+ * fun_file_close can drain them and ask whether a cancelled request still
+ * references its handle; the strategy TUs use them instead of owning statics.
+ */
+extern RingShared file_ring_read_context;
+extern RingShared file_ring_write_context;
 
 static inline void ring_shared_init_request(RingRequest *request,
 											void (*release)(void *owner),
@@ -54,6 +65,7 @@ static inline void ring_shared_init_request(RingRequest *request,
 	request->completion = (IORING_CQE){ 0 };
 	request->release = release;
 	request->owner = owner;
+	request->handle_tag = NULL;
 	request->next = NULL;
 }
 
@@ -286,4 +298,59 @@ static inline AsyncStatus ring_shared_cancel_result(RingShared *shared,
 	result->poll = NULL;
 	ring_shared_cancel(shared, request);
 	return ASYNC_ERROR;
+}
+
+/*
+ * Clear a request's handle tag when ownership of the native moves to the
+ * release (or the requesting handle is about to be freed). Without this, a
+ * later handle that reuses the address would make fun_file_close refuse
+ * spuriously. The lock is taken because a concurrent close may be comparing.
+ */
+static inline void ring_shared_clear_tag(RingShared *shared,
+										 RingRequest *request)
+{
+	ring_shared_lock(shared);
+	request->handle_tag = NULL;
+	ring_shared_unlock(shared);
+}
+
+/*
+ * True when a registered request still references `tag` (a FileHandle
+ * pointer). Callers use this from fun_file_close: a cancelled request keeps
+ * its record (and the file handle the OS may still use) until a drain reaps it.
+ * A registry without a created ring cannot hold requests, so it is skipped.
+ */
+static inline bool ring_shared_references(RingShared *shared, const void *tag)
+{
+	bool found = false;
+	if (!shared->handle)
+		return false;
+
+	ring_shared_lock(shared);
+	for (RingRequest *request = shared->pending; request;
+		 request = request->next) {
+		if (request->handle_tag == tag) {
+			found = true;
+			break;
+		}
+	}
+	ring_shared_unlock(shared);
+	return found;
+}
+
+/*
+ * Drain and reap an existing registry once. Never creates a ring, so a close
+ * does not build a completion queue just to tear it down. A queue that cannot
+ * be read is ignored here: the timeout status of the request that is being
+ * closed has already been decided by the await.
+ */
+static inline void ring_shared_settle(RingShared *shared)
+{
+	if (!shared->handle)
+		return;
+
+	ring_shared_lock(shared);
+	(void)ring_shared_drain_locked(shared);
+	ring_shared_reap_cancelled_locked(shared);
+	ring_shared_unlock(shared);
 }

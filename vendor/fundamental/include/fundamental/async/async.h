@@ -46,6 +46,29 @@ struct AsyncResult {
 CanReturnError(void) fun_async_await(AsyncResult *result, int timeout_ms);
 
 /*
+ * Await a result by value and return only its error.
+ *
+ * Convenience over fun_async_await() for a freshly created result whose status
+ * the caller does not need to inspect afterwards:
+ *
+ *   ErrorResult e = fun_async_await_result(fun_file_open(&h, p, flags, mode), -1);
+ *   if (fun_error_is_error(e)) { report(e); return; }
+ *
+ * The result is consumed. A completed operation has already released what its
+ * state pointed at, so the AsyncResult the caller holds must not be awaited,
+ * polled or inspected afterwards - use fun_async_await() when the result has
+ * to stay observable. Byte counts are unaffected: they travel through the
+ * operation's own size_t pointer arguments.
+ *
+ * @param result      Result to await, taken by value.
+ * @param timeout_ms  -1 blocks indefinitely, 0 polls once and cancels a still
+ *                    pending operation, >0 waits that many milliseconds.
+ * @return ERROR_RESULT_NO_ERROR when the operation completed; the operation's
+ *         own error, or ERROR_RESULT_ASYNC_TIMEOUT, otherwise.
+ */
+ErrorResult fun_async_await_result(AsyncResult result, int timeout_ms);
+
+/*
  * Wait until all results complete or timeout_ms elapses.
  * Timeout applies as wall-clock across all results.
  * Each pending result gets the same bounded spin, then sleep between polls, as

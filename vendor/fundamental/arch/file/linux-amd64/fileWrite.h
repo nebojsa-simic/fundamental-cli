@@ -1,15 +1,24 @@
+#pragma once
 #include "fundamental/file/file.h"
 #include "fundamental/memory/memory.h"
 #include "ring_layout.h"
 
-#include <stdint.h>
-#include <stddef.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
+/*
+ * Per-operation state for a ranged write on an open handle. The handle owns the
+ * descriptor; an operation never closes it. An append handle ignores `offset`
+ * and writes at the end of the file: the mmap strategy takes that position from
+ * the size it reads before extending, the ring strategy submits offset -1.
+ */
 typedef struct {
-	Write parameters;
+	FileHandle *handle;
+	uint64_t offset;
+	const void *src;
+	size_t length;
 	int file_descriptor;
-	bool fd_valid;
 	void *mapped_address;
 	bool mmap_valid;
 	uint64_t adjusted_offset;
@@ -18,7 +27,11 @@ typedef struct {
 } MMapWriteState;
 
 typedef struct {
-	Write parameters;
+	FileHandle *handle;
+	uint64_t offset;
+	const void *src;
+	size_t length;
+	bool append;
 	/* ring file descriptors */
 	int ring_fd;
 	int file_fd;
@@ -39,7 +52,6 @@ typedef struct {
 	struct io_uring_cqe *cqes_base;
 	/* state flags */
 	bool ring_initialized;
-	bool file_opened;
 	bool io_submitted;
 	bool cqe_consumed;
 	/* tracks bytes written so far for partial-completion re-submission */
@@ -47,4 +59,22 @@ typedef struct {
 } RingWriteState;
 
 AsyncStatus poll_mmap_write(AsyncResult *result);
-AsyncResult create_ring_write(Write parameters);
+AsyncResult create_ring_write(FileHandle *h, uint64_t offset, const void *src,
+							  size_t length);
+
+/*
+ * The one-shot write machine, shared by fun_write_memory_to_file and
+ * fun_append_memory_to_file: open -> write_at -> flush -> close.
+ */
+typedef struct {
+	String file_path;
+	Memory input;
+	uint64_t bytes_to_write;
+	uint64_t offset;
+	FileMode mode;
+	FileDurabilityMode durability_mode;
+	FileAdaptiveState *adaptive;
+	FunFileFlags extra_flags;
+} OneShotWriteRequest;
+
+AsyncResult file_one_shot_write(OneShotWriteRequest request);

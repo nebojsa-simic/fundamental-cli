@@ -375,7 +375,7 @@ int iterate_files_example(void)
             .output = file_buf.value,
             .bytes_to_read = 1024
         });
-        fun_async_await(&read);
+        fun_async_await(&read, -1);
         fun_memory_free(&file_buf.value);
         */
         

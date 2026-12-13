@@ -1,14 +1,13 @@
 #include "fileWrite.h"
 #include "fileAdaptive.h"
 #include "file_error.h"
+#include "fileHandle.h"
 #include "syscall_nums.h"
 #include "page_size.h"
 
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
-typedef long ssize_t;
-typedef unsigned long size_t;
 typedef long off_t;
 
 struct stat {
@@ -31,32 +30,12 @@ struct stat {
 	unsigned long __unused[3];
 };
 
-static inline long syscall1(long n, long a1)
-{
-	long ret;
-	__asm__ __volatile__("syscall"
-						 : "=a"(ret)
-						 : "a"(n), "D"(a1)
-						 : "rcx", "r11", "memory");
-	return ret;
-}
-
 static inline long syscall2(long n, long a1, long a2)
 {
 	long ret;
 	__asm__ __volatile__("syscall"
 						 : "=a"(ret)
 						 : "a"(n), "D"(a1), "S"(a2)
-						 : "rcx", "r11", "memory");
-	return ret;
-}
-
-static inline long syscall3(long n, long a1, long a2, long a3)
-{
-	long ret;
-	__asm__ __volatile__("syscall"
-						 : "=a"(ret)
-						 : "a"(n), "D"(a1), "S"(a2), "d"(a3)
 						 : "rcx", "r11", "memory");
 	return ret;
 }
@@ -96,23 +75,9 @@ static inline int sys_ftruncate(int fd, off_t length)
 AsyncStatus poll_mmap_write(AsyncResult *result)
 {
 	MMapWriteState *state = (MMapWriteState *)result->state;
-	FileAdaptiveState *adaptive = state->parameters.adaptive;
-	uint64_t bytes = state->parameters.bytes_to_write;
+	FileHandle *handle = state->handle;
+	uint64_t bytes = state->length;
 	AsyncStatus final_status = ASYNC_COMPLETED;
-
-	if (!state->fd_valid) {
-		int fd = (int)syscall3(SYS_open, (long)state->parameters.file_path,
-							   O_RDWR | O_CREAT, 0644);
-		if (fd < 0) {
-			result->error =
-				file_error_from_errno(-fd, "Failed to open/create file");
-			final_status = ASYNC_ERROR;
-			goto cleanup;
-		}
-		state->file_descriptor = fd;
-		state->fd_valid = true;
-		return ASYNC_PENDING;
-	}
 
 	if (!state->file_extended) {
 		struct stat file_stat;
@@ -125,16 +90,16 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 			goto cleanup;
 		}
 
-		state->original_file_size = file_stat.st_size;
+		state->original_file_size = (uint64_t)file_stat.st_size;
+		if (handle->flags & FUN_FILE_APPEND)
+			state->offset = state->original_file_size;
 
-		if (state->parameters.offset >
-			UINT64_MAX - state->parameters.bytes_to_write) {
+		if (state->offset > UINT64_MAX - state->length) {
 			result->error = ERROR_RESULT_INTEGER_OVERFLOW;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
-		uint64_t required_size =
-			state->parameters.offset + state->parameters.bytes_to_write;
+		uint64_t required_size = state->offset + state->length;
 
 		if (required_size > state->original_file_size) {
 			long truncate_result =
@@ -152,18 +117,15 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 
 	if (!state->mmap_valid) {
 		uint64_t granularity = get_page_size();
-		state->adjusted_offset =
-			(state->parameters.offset / granularity) * granularity;
-		uint64_t intra_page_offset =
-			state->parameters.offset - state->adjusted_offset;
+		state->adjusted_offset = (state->offset / granularity) * granularity;
+		uint64_t intra_page_offset = state->offset - state->adjusted_offset;
 
-		if (state->parameters.bytes_to_write > UINT64_MAX - intra_page_offset) {
+		if (state->length > UINT64_MAX - intra_page_offset) {
 			result->error = ERROR_RESULT_INTEGER_OVERFLOW;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
-		uint64_t view_size =
-			state->parameters.bytes_to_write + intra_page_offset;
+		uint64_t view_size = state->length + intra_page_offset;
 
 		void *mapped = sys_mmap(NULL, view_size, PROT_READ | PROT_WRITE,
 								MAP_SHARED, state->file_descriptor,
@@ -179,42 +141,18 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 		return ASYNC_PENDING;
 	}
 
-	uint64_t actual_offset = state->parameters.offset - state->adjusted_offset;
+	uint64_t actual_offset = state->offset - state->adjusted_offset;
 	void *write_location = (char *)state->mapped_address + actual_offset;
-	fun_memory_copy(state->parameters.input, write_location,
-					state->parameters.bytes_to_write);
-
-	if (state->parameters.durability_mode == FILE_DURABILITY_SYNC) {
-		uint64_t view_size =
-			state->parameters.bytes_to_write +
-			(state->parameters.offset - state->adjusted_offset);
-		long sync_result = syscall3(SYS_msync, (long)state->mapped_address,
-									(long)view_size, MS_SYNC);
-		if (sync_result < 0) {
-			result->error =
-				file_io_error_from_errno(-sync_result, "msync failed");
-			final_status = ASYNC_ERROR;
-		}
-	} else if (state->parameters.durability_mode == FILE_DURABILITY_FULL) {
-		long sync_result = syscall1(SYS_fsync, state->file_descriptor);
-		if (sync_result < 0) {
-			result->error =
-				file_io_error_from_errno(-sync_result, "fsync failed");
-			final_status = ASYNC_ERROR;
-		}
-	}
+	fun_memory_copy((Memory)state->src, write_location, state->length);
 
 cleanup:
 	if (state->mmap_valid) {
 		uint64_t view_size =
-			state->parameters.bytes_to_write +
-			(state->parameters.offset - state->adjusted_offset);
+			state->length + (state->offset - state->adjusted_offset);
 		sys_munmap(state->mapped_address, view_size);
 	}
-	if (state->fd_valid)
-		syscall1(SYS_close, state->file_descriptor);
 	fun_memory_free((Memory *)&state);
 	if (final_status == ASYNC_COMPLETED)
-		file_adaptive_update(adaptive, bytes);
+		file_adaptive_update(&handle->adaptive, bytes);
 	return final_status;
 }

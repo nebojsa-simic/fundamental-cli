@@ -1,6 +1,7 @@
 #include "fileRead.h"
 #include "fileAdaptive.h"
 #include "file_error.h"
+#include "fileHandle.h"
 
 static DWORD get_allocation_granularity()
 {
@@ -12,35 +13,16 @@ static DWORD get_allocation_granularity()
 AsyncStatus poll_mmap(AsyncResult *result)
 {
 	MMapState *state = (MMapState *)result->state;
-	FileAdaptiveState *adaptive = state->parameters.adaptive;
-	uint64_t bytes = state->parameters.bytes_to_read;
+	uint64_t bytes = state->length;
 	AsyncStatus final_status = ASYNC_COMPLETED;
 
-	if (!state->file_handle) {
-		wchar_t wide_path_buffer[MAX_PATH];
-		int chars_converted =
-			MultiByteToWideChar(CP_UTF8, 0, state->parameters.file_path, -1,
-								wide_path_buffer, MAX_PATH);
-		if (chars_converted == 0) {
-			result->error = file_error_from_win32(GetLastError(),
-												  "MultiByteToWideChar error");
-			final_status = ASYNC_ERROR;
-			goto cleanup;
-		}
-
-		state->file_handle = CreateFileW(wide_path_buffer, GENERIC_READ,
-										 FILE_SHARE_READ, NULL, OPEN_EXISTING,
-										 FILE_ATTRIBUTE_NORMAL, NULL);
-		if (state->file_handle == INVALID_HANDLE_VALUE) {
-			result->error = file_open_error_win32(state->parameters.file_path,
-												  "CreateFileW error");
-			final_status = ASYNC_ERROR;
-			goto cleanup;
-		}
-		return ASYNC_PENDING;
-	}
-
 	if (!state->mapping_handle) {
+		if (GetFileType(state->file_handle) != FILE_TYPE_DISK) {
+			result->error = ERROR_RESULT_FILE_NOT_REGULAR;
+			final_status = ASYNC_ERROR;
+			goto cleanup;
+		}
+
 		LARGE_INTEGER file_size;
 		if (!GetFileSizeEx(state->file_handle, &file_size)) {
 			result->error =
@@ -49,10 +31,10 @@ AsyncStatus poll_mmap(AsyncResult *result)
 			goto cleanup;
 		}
 
-		/* A view past the end of the file faults on first access. */
+		/* A view past the end of the file faults on first access. The
+		   constructor clamped the request, but the file may have shrunk. */
 		uint64_t size = (uint64_t)file_size.QuadPart;
-		if (state->parameters.offset > size ||
-			state->parameters.bytes_to_read > size - state->parameters.offset) {
+		if (state->offset > size || state->length > size - state->offset) {
 			result->error = ERROR_RESULT_FILE_EOF;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
@@ -71,12 +53,11 @@ AsyncStatus poll_mmap(AsyncResult *result)
 
 	if (!state->mapped_view) {
 		DWORD granularity = get_allocation_granularity();
-		state->adjusted_offset =
-			state->parameters.offset / granularity * granularity;
+		state->adjusted_offset = state->offset / granularity * granularity;
 		DWORD offset_high = (DWORD)(state->adjusted_offset >> 32);
 		DWORD offset_low = (DWORD)(state->adjusted_offset & 0xFFFFFFFF);
-		SIZE_T view_size = state->parameters.bytes_to_read +
-						   (state->parameters.offset - state->adjusted_offset);
+		SIZE_T view_size =
+			state->length + (state->offset - state->adjusted_offset);
 
 		state->mapped_view = MapViewOfFile(state->mapping_handle, FILE_MAP_READ,
 										   offset_high, offset_low, view_size);
@@ -89,13 +70,15 @@ AsyncStatus poll_mmap(AsyncResult *result)
 		return ASYNC_PENDING;
 	}
 
-	BYTE *data_ptr = (BYTE *)state->mapped_view +
-					 (state->parameters.offset - state->adjusted_offset);
-	voidResult copy_result = fun_memory_copy(data_ptr, state->parameters.output,
-											 state->parameters.bytes_to_read);
+	BYTE *data_ptr =
+		(BYTE *)state->mapped_view + (state->offset - state->adjusted_offset);
+	voidResult copy_result =
+		fun_memory_copy(data_ptr, state->dest, state->length);
 	if (fun_error_is_error(copy_result.error)) {
 		result->error = copy_result.error;
 		final_status = ASYNC_ERROR;
+	} else {
+		*state->got = state->length;
 	}
 
 cleanup:
@@ -104,11 +87,10 @@ cleanup:
 			UnmapViewOfFile(state->mapped_view);
 		if (state->mapping_handle)
 			CloseHandle(state->mapping_handle);
-		if (state->file_handle && state->file_handle != INVALID_HANDLE_VALUE)
-			CloseHandle(state->file_handle);
+		FileHandle *handle = state->handle;
 		fun_memory_free((Memory *)&state);
+		if (final_status == ASYNC_COMPLETED)
+			file_adaptive_update(&handle->adaptive, bytes);
 	}
-	if (final_status == ASYNC_COMPLETED)
-		file_adaptive_update(adaptive, bytes);
 	return final_status;
 }

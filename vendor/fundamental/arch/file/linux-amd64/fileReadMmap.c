@@ -4,10 +4,9 @@
 #include "syscall_nums.h"
 #include "page_size.h"
 
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
-typedef unsigned long size_t;
 typedef long off_t;
 
 struct stat {
@@ -30,32 +29,12 @@ struct stat {
 	unsigned long __unused[3];
 };
 
-static inline long syscall1(long n, long a1)
-{
-	long ret;
-	__asm__ __volatile__("syscall"
-						 : "=a"(ret)
-						 : "a"(n), "D"(a1)
-						 : "rcx", "r11", "memory");
-	return ret;
-}
-
 static inline long syscall2(long n, long a1, long a2)
 {
 	long ret;
 	__asm__ __volatile__("syscall"
 						 : "=a"(ret)
 						 : "a"(n), "D"(a1), "S"(a2)
-						 : "rcx", "r11", "memory");
-	return ret;
-}
-
-static inline long syscall3(long n, long a1, long a2, long a3)
-{
-	long ret;
-	__asm__ __volatile__("syscall"
-						 : "=a"(ret)
-						 : "a"(n), "D"(a1), "S"(a2), "d"(a3)
 						 : "rcx", "r11", "memory");
 	return ret;
 }
@@ -90,22 +69,8 @@ static inline int sys_munmap(void *addr, size_t length)
 AsyncStatus poll_mmap(AsyncResult *result)
 {
 	MMapState *state = (MMapState *)result->state;
-	FileAdaptiveState *adaptive = state->parameters.adaptive;
-	uint64_t bytes = state->parameters.bytes_to_read;
+	uint64_t bytes = state->length;
 	AsyncStatus final_status = ASYNC_COMPLETED;
-
-	if (!state->fd_valid) {
-		int fd = (int)syscall3(SYS_open, (long)state->parameters.file_path,
-							   O_RDONLY | O_NONBLOCK, 0);
-		if (fd < 0) {
-			result->error = file_error_from_errno(-fd, "Failed to open file");
-			final_status = ASYNC_ERROR;
-			goto cleanup;
-		}
-		state->file_descriptor = fd;
-		state->fd_valid = true;
-		return ASYNC_PENDING;
-	}
 
 	if (!state->mmap_valid) {
 		struct stat file_stat;
@@ -118,39 +83,31 @@ AsyncStatus poll_mmap(AsyncResult *result)
 			goto cleanup;
 		}
 
-		/* A directory or device is opened successfully, then fails later. */
+		/* A directory or device is opened successfully, then fails later.
+		   FOLLOW_LINKS lets the one-shot wrappers open such a target, so the
+		   strategy still has to refuse to map it. */
 		if (!ARCH_IS_REGULAR(file_stat.st_mode)) {
 			result->error = ERROR_RESULT_FILE_NOT_REGULAR;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
 
-		/* off_t is a signed 64-bit type; reject offsets that overflow it. */
-		if (state->parameters.offset > (uint64_t)INT64_MAX) {
-			result->error = ERROR_RESULT_INTEGER_OVERFLOW;
-			final_status = ASYNC_ERROR;
-			goto cleanup;
-		}
-
-		/* A mapping past the end of the file faults on first access. */
+		/* A mapping past the end of the file faults on first access. The
+		   constructor clamped the request, but the file may have shrunk. */
 		uint64_t file_size = (uint64_t)file_stat.st_size;
-		if (state->parameters.offset > file_size ||
-			state->parameters.bytes_to_read >
-				file_size - state->parameters.offset) {
+		if (state->offset > file_size ||
+			state->length > file_size - state->offset) {
 			result->error = ERROR_RESULT_FILE_EOF;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
 
 		uint64_t granularity = get_page_size();
-		state->adjusted_offset =
-			(state->parameters.offset / granularity) * granularity;
-		uint64_t intra_page_offset =
-			state->parameters.offset - state->adjusted_offset;
+		state->adjusted_offset = (state->offset / granularity) * granularity;
+		uint64_t intra_page_offset = state->offset - state->adjusted_offset;
 
 		/* Bounded by the file size, so this addition cannot overflow. */
-		uint64_t view_size =
-			state->parameters.bytes_to_read + intra_page_offset;
+		uint64_t view_size = state->length + intra_page_offset;
 
 		void *mapped = sys_mmap(NULL, view_size, PROT_READ, MAP_PRIVATE,
 								state->file_descriptor,
@@ -169,27 +126,27 @@ AsyncStatus poll_mmap(AsyncResult *result)
 	}
 
 	uint8_t *data_ptr = (uint8_t *)state->mapped_address +
-						(state->parameters.offset - state->adjusted_offset);
-	voidResult copy_result = fun_memory_copy(data_ptr, state->parameters.output,
-											 state->parameters.bytes_to_read);
+						(state->offset - state->adjusted_offset);
+	voidResult copy_result =
+		fun_memory_copy(data_ptr, state->dest, state->length);
 	if (fun_error_is_error(copy_result.error)) {
 		result->error = copy_result.error;
 		final_status = ASYNC_ERROR;
+	} else {
+		*state->got = state->length;
 	}
 
 cleanup:
 	if (state) {
 		if (state->mmap_valid) {
 			uint64_t view_size =
-				state->parameters.bytes_to_read +
-				(state->parameters.offset - state->adjusted_offset);
+				state->length + (state->offset - state->adjusted_offset);
 			sys_munmap(state->mapped_address, view_size);
 		}
-		if (state->fd_valid)
-			syscall1(SYS_close, state->file_descriptor);
+		FileHandle *handle = state->handle;
 		fun_memory_free((Memory *)&state);
+		if (final_status == ASYNC_COMPLETED)
+			file_adaptive_update(&handle->adaptive, bytes);
 	}
-	if (final_status == ASYNC_COMPLETED)
-		file_adaptive_update(adaptive, bytes);
 	return final_status;
 }

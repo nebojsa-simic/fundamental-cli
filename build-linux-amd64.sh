@@ -51,6 +51,7 @@ gcc \
     vendor/fundamental/arch/file/linux-amd64/fileRead.c \
     vendor/fundamental/arch/file/linux-amd64/fileReadMmap.c \
     vendor/fundamental/arch/file/linux-amd64/fileReadRing.c \
+    vendor/fundamental/arch/file/linux-amd64/fileHandle.c \
     vendor/fundamental/arch/file/linux-amd64/fileWrite.c \
     vendor/fundamental/arch/file/linux-amd64/fileWriteMmap.c \
     vendor/fundamental/arch/file/linux-amd64/fileWriteRing.c \

@@ -80,6 +80,16 @@ voidResult fun_async_await(AsyncResult *result, int timeout_ms)
 	return out;
 }
 
+/*
+ * By-value sibling of fun_async_await(): the copy on the stack is driven to a
+ * terminal state and only its error survives. The caller's copy is consumed by
+ * contract - see the header comment.
+ */
+ErrorResult fun_async_await_result(AsyncResult result, int timeout_ms)
+{
+	return fun_async_await(&result, timeout_ms).error;
+}
+
 voidResult fun_async_await_all(AsyncResult **results, size_t count,
 							   int timeout_ms)
 {

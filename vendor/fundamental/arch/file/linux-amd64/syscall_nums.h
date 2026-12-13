@@ -46,6 +46,9 @@
 #define O_DIRECT 040000
 #define O_DIRECTORY 0400000
 #define O_NOFOLLOW 0400000
+/* Close-on-exec: a caller-owned handle must not be inherited by a child the
+   program spawns. x86_64 Linux value. */
+#define O_CLOEXEC 02000000
 
 /* ============================================================================
  * Memory Protection Flags (sys/mman.h)

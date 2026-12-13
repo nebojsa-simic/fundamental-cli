@@ -1,11 +1,12 @@
 #include "fileWrite.h"
+#include "fileHandle.h"
 #include "fileAdaptive.h"
 #include "file_error.h"
 #include "syscall_nums.h"
 
-#include <stdint.h>
-#include <stddef.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 static inline long syscall1(long n, long a1)
 {
@@ -23,16 +24,6 @@ static inline long syscall2(long n, long a1, long a2)
 	__asm__ __volatile__("syscall"
 						 : "=a"(ret)
 						 : "a"(n), "D"(a1), "S"(a2)
-						 : "rcx", "r11", "memory");
-	return ret;
-}
-
-static inline long syscall3(long n, long a1, long a2, long a3)
-{
-	long ret;
-	__asm__ __volatile__("syscall"
-						 : "=a"(ret)
-						 : "a"(n), "D"(a1), "S"(a2), "d"(a3)
 						 : "rcx", "r11", "memory");
 	return ret;
 }
@@ -73,9 +64,15 @@ static inline long syscall6(long n, long a1, long a2, long a3, long a4, long a5,
 static AsyncStatus poll_ring_write(AsyncResult *result)
 {
 	RingWriteState *state = (RingWriteState *)result->state;
-	FileAdaptiveState *adaptive = state->parameters.adaptive;
-	uint64_t bytes = state->parameters.bytes_to_write;
+	uint64_t bytes = state->length;
 	AsyncStatus final_status = ASYNC_COMPLETED;
+
+	if (result->error.code == ERROR_CODE_ASYNC_TIMEOUT) {
+		/* The await deadline cancelled this operation; tear the private ring
+		   down so the state is not orphaned. */
+		final_status = ASYNC_ERROR;
+		goto cleanup;
+	}
 
 	if (!state->ring_initialized) {
 		struct io_uring_params params = { 0 };
@@ -156,26 +153,13 @@ static AsyncStatus poll_ring_write(AsyncResult *result)
 		return ASYNC_PENDING;
 	}
 
-	if (!state->file_opened) {
-		int fd = (int)syscall3(SYS_open, (long)state->parameters.file_path,
-							   O_WRONLY | O_CREAT | O_TRUNC, 0644);
-		if (fd < 0) {
-			result->error = file_error_from_errno(-fd, "Failed to open file");
-			final_status = ASYNC_ERROR;
-			goto cleanup;
-		}
-		state->file_fd = fd;
-		state->file_opened = true;
-		return ASYNC_PENDING;
-	}
-
 	if (!state->io_submitted) {
-		uint64_t bytes_remaining =
-			state->parameters.bytes_to_write - state->bytes_transferred;
-		uint64_t write_offset =
-			state->parameters.offset + state->bytes_transferred;
+		uint64_t bytes_remaining = state->length - state->bytes_transferred;
+		uint64_t write_offset = state->append ?
+									(uint64_t)-1 :
+									state->offset + state->bytes_transferred;
 		const char *buf_ptr =
-			(const char *)state->parameters.input + state->bytes_transferred;
+			(const char *)state->src + state->bytes_transferred;
 
 		uint32_t sq_tail = *state->sq_tail;
 		uint32_t sq_index = sq_tail & *state->sq_mask;
@@ -236,7 +220,7 @@ static AsyncStatus poll_ring_write(AsyncResult *result)
 
 		state->bytes_transferred += (uint64_t)cqe->res;
 
-		if (state->bytes_transferred < state->parameters.bytes_to_write) {
+		if (state->bytes_transferred < state->length) {
 			/* Partial write — resubmit for the remaining bytes. */
 			state->io_submitted = false;
 			return ASYNC_PENDING;
@@ -255,26 +239,34 @@ cleanup:
 		syscall2(SYS_munmap, (long)state->sq_ring, (long)state->sq_ring_size);
 	if (state->ring_fd >= 0)
 		syscall1(SYS_close, state->ring_fd);
-	if (state->file_opened)
-		syscall1(SYS_close, state->file_fd);
-	fun_memory_free((Memory *)&state);
-	if (final_status == ASYNC_COMPLETED)
-		file_adaptive_update(adaptive, bytes);
+	{
+		FileHandle *handle = state->handle;
+		fun_memory_free((Memory *)&state);
+		if (final_status == ASYNC_COMPLETED)
+			file_adaptive_update(&handle->adaptive, bytes);
+	}
 	return final_status;
 }
 
-AsyncResult create_ring_write(Write parameters)
+AsyncResult create_ring_write(FileHandle *h, uint64_t offset, const void *src,
+							  size_t length)
 {
+	if (length > UINT32_MAX)
+		return file_result_error(ERROR_RESULT_FILE_INVALID_ARGUMENT);
+
 	MemoryResult mem_result = fun_memory_allocate(sizeof(RingWriteState));
 	if (fun_error_is_error(mem_result.error))
-		return (AsyncResult){ .status = ASYNC_ERROR,
-							  .error = mem_result.error };
+		return file_result_error(mem_result.error);
 
 	RingWriteState *state = (RingWriteState *)mem_result.value;
 	*state = (RingWriteState){
-		.parameters = parameters,
+		.handle = h,
+		.offset = offset,
+		.src = src,
+		.length = length,
+		.append = (h->flags & FUN_FILE_APPEND) != 0,
 		.ring_fd = -1,
-		.file_fd = -1,
+		.file_fd = (int)h->native_handle,
 		.sq_ring = NULL,
 		.cq_ring = NULL,
 		.sqes = NULL,
@@ -289,7 +281,6 @@ AsyncResult create_ring_write(Write parameters)
 		.cq_mask = NULL,
 		.cqes_base = NULL,
 		.ring_initialized = false,
-		.file_opened = false,
 		.io_submitted = false,
 		.cqe_consumed = false,
 		.bytes_transferred = 0,

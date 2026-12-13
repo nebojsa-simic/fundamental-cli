@@ -24,6 +24,7 @@ I provide copy-paste examples for async operations using the Fundamental Library
 | Await with timeout | `fun_async_await(&r, 500)` | Returns error on expiry |
 | One-shot await | `fun_async_await(&r, 0)` | Polls once; a still-pending op is **cancelled** with `ASYNC_TIMEOUT` |
 | Await all | `fun_async_await_all(arr, n, -1)` | Wait for multiple operations |
+| Await by value (error only) | `fun_async_await_result(op, -1)` | Consumes the result; returns its `ErrorResult` |
 | Check status | `r.status` | `ASYNC_PENDING / COMPLETED / ERROR` |
 | Check error | `r.error.code` | `ERROR_CODE_ASYNC_TIMEOUT` on expiry |
 
@@ -67,6 +68,29 @@ void async_await_example(void)
     }
 
     fun_memory_free(&mem_result.value);
+}
+```
+
+---
+
+## Task: Await By Value (error only)
+
+For a freshly created result whose status you never inspect, this keeps the call
+site to one line. It takes the result **by value**, awaits it, and returns only
+the error. The result is consumed: do not await or inspect your copy afterwards.
+
+```c
+#include "async/async.h"
+
+void one_shot_example(void)
+{
+    /* Consumes the result; you get the error, not the status. */
+    ErrorResult e = fun_async_await_result(fun_something(...), -1);
+
+    if (fun_error_is_error(e)) {
+        /* e.code is the operation's error or ERROR_CODE_ASYNC_TIMEOUT */
+        return;
+    }
 }
 ```
 
