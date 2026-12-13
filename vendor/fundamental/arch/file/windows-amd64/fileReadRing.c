@@ -23,7 +23,7 @@ typedef struct {
 } RingReadState;
 
 static IoRingContext global_read_context = { 0 };
-static uint64_t next_read_request_id = 0;
+static uint64_t next_read_request_id = 1;
 
 static inline ErrorResult initialize_io_ring(IoRingContext *ctx)
 {
@@ -39,19 +39,49 @@ static inline ErrorResult initialize_io_ring(IoRingContext *ctx)
 	return ERROR_RESULT_NO_ERROR;
 }
 
+/*
+ * Request ids are non-zero so an all-zero completion record (what an empty
+ * queue can produce) can never match a live request. Wrap skips 0.
+ */
+static inline uint64_t allocate_read_request_id(void)
+{
+	uint64_t id = next_read_request_id++;
+	if (next_read_request_id == 0)
+		next_read_request_id = 1;
+	return id;
+}
+
+static inline void destroy_ring_read(RingReadState *state)
+{
+	if (state->file_handle != INVALID_HANDLE_VALUE)
+		CloseHandle(state->file_handle);
+	void *mem = state;
+	fun_memory_free(&mem);
+}
+
+static inline void finish_ring_read(AsyncResult *result)
+{
+	destroy_ring_read(result->state);
+	result->state = NULL;
+	result->poll = NULL;
+}
+
 static inline AsyncStatus poll_ring_read(AsyncResult *result)
 {
 	RingReadState *state = result->state;
-	IORING_CQE cqe;
+	IORING_CQE cqe = { 0 };
 
 	if (state->async_status != ASYNC_PENDING) {
+		/*
+		 * An earlier poll consumed a completion that belongs to another
+		 * request (shared ring without per-request routing, see #26). Keep
+		 * the historical behaviour: terminate this request with that
+		 * completion's status.
+		 */
 		AsyncStatus status = state->async_status;
 		FileAdaptiveState *adaptive = state->parameters.adaptive;
 		uint64_t bytes = state->parameters.bytes_to_read;
-		if (state->file_handle != INVALID_HANDLE_VALUE)
-			CloseHandle(state->file_handle);
-		void *mem = state;
-		fun_memory_free(&mem);
+		finish_ring_read(result);
 		if (status == ASYNC_COMPLETED)
 			file_adaptive_update(adaptive, bytes);
 		else if (!fun_error_is_error(result->error))
@@ -60,31 +90,48 @@ static inline AsyncStatus poll_ring_read(AsyncResult *result)
 		return status;
 	}
 
-	if (SUCCEEDED(PopIoRingCompletion(state->global_context->io_ring, &cqe))) {
-		AsyncStatus status = cqe.ResultCode >= 0 ? ASYNC_COMPLETED :
-												   ASYNC_ERROR;
+	HRESULT hr = PopIoRingCompletion(state->global_context->io_ring, &cqe);
+	if (hr == S_FALSE)
+		return ASYNC_PENDING;
+	if (hr != S_OK) {
 		/*
-		 * The shared ring has no per-request routing (pre-existing defect,
-		 * tracked separately); a foreign completion is consumed here. Keep the
-		 * historical behaviour so no request stays pending forever.
+		 * Only S_OK carries a completion record. Fail closed on any other
+		 * code instead of reading a record that may not have been written.
 		 */
+		result->error =
+			FAILED(hr) ?
+				file_error_from_hresult(hr, "PopIoRingCompletion failed") :
+				fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+								 "PopIoRingCompletion failed");
+		finish_ring_read(result);
+		return ASYNC_ERROR;
+	}
+
+	AsyncStatus status = SUCCEEDED(cqe.ResultCode) ? ASYNC_COMPLETED :
+													 ASYNC_ERROR;
+	if (cqe.UserData != state->request_id) {
+		/* Shared-ring routing defect (#26): keep the historical behaviour. */
 		state->async_status = status;
 		if (status == ASYNC_ERROR && !fun_error_is_error(result->error))
 			result->error =
 				file_error_from_hresult(cqe.ResultCode, "IoRing read failed");
-		if (cqe.UserData == state->request_id) {
-			FileAdaptiveState *adaptive = state->parameters.adaptive;
-			uint64_t bytes = state->parameters.bytes_to_read;
-			if (state->file_handle != INVALID_HANDLE_VALUE)
-				CloseHandle(state->file_handle);
-			void *mem = state;
-			fun_memory_free(&mem);
-			if (status == ASYNC_COMPLETED)
-				file_adaptive_update(adaptive, bytes);
-			return status;
-		}
+		return ASYNC_PENDING;
 	}
-	return ASYNC_PENDING;
+
+	FileAdaptiveState *adaptive = state->parameters.adaptive;
+	uint64_t bytes = state->parameters.bytes_to_read;
+	if (status == ASYNC_ERROR) {
+		result->error =
+			file_error_from_hresult(cqe.ResultCode, "IoRing read failed");
+	} else if (cqe.Information < bytes) {
+		/* A short read inside the requested range is not a success. */
+		status = ASYNC_ERROR;
+		result->error = ERROR_RESULT_FILE_EOF;
+	}
+	finish_ring_read(result);
+	if (status == ASYNC_COMPLETED)
+		file_adaptive_update(adaptive, bytes);
+	return status;
 }
 
 AsyncResult create_ring_read(Read parameters)
@@ -99,7 +146,8 @@ AsyncResult create_ring_read(Read parameters)
 		fun_error_result(ERROR_CODE_FILE_IO_FAILED, "Ring read setup failed");
 	RingReadState *state = (RingReadState *)mem_result.value;
 	state->global_context = &global_read_context;
-	state->request_id = next_read_request_id++;
+	state->file_handle = INVALID_HANDLE_VALUE;
+	state->request_id = allocate_read_request_id();
 	state->async_status = ASYNC_PENDING;
 	state->parameters = parameters;
 
@@ -146,11 +194,6 @@ AsyncResult create_ring_read(Read parameters)
 						  .status = ASYNC_PENDING };
 
 cleanup:
-	if (state) {
-		void *mem = state;
-		fun_memory_free(&mem);
-	}
-	if (file != INVALID_HANDLE_VALUE)
-		CloseHandle(file);
+	destroy_ring_read(state);
 	return (AsyncResult){ .status = ASYNC_ERROR, .error = setup_error };
 }
