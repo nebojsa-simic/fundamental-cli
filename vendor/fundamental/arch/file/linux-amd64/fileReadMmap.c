@@ -1,5 +1,6 @@
 #include "fileRead.h"
 #include "fileAdaptive.h"
+#include "file_error.h"
 #include "syscall_nums.h"
 #include "page_size.h"
 
@@ -95,9 +96,9 @@ AsyncStatus poll_mmap(AsyncResult *result)
 
 	if (!state->fd_valid) {
 		int fd = (int)syscall3(SYS_open, (long)state->parameters.file_path,
-							   O_RDONLY, 0);
+							   O_RDONLY | O_NONBLOCK, 0);
 		if (fd < 0) {
-			result->error = fun_error_result(-fd, "Failed to open file");
+			result->error = file_error_from_errno(-fd, "Failed to open file");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -108,8 +109,18 @@ AsyncStatus poll_mmap(AsyncResult *result)
 
 	if (!state->mmap_valid) {
 		struct stat file_stat;
-		if (syscall2(SYS_fstat, state->file_descriptor, (long)&file_stat) < 0) {
-			result->error = fun_error_result(1, "Failed to get file size");
+		long stat_result =
+			syscall2(SYS_fstat, state->file_descriptor, (long)&file_stat);
+		if (stat_result < 0) {
+			result->error = file_io_error_from_errno(-stat_result,
+													 "Failed to get file size");
+			final_status = ASYNC_ERROR;
+			goto cleanup;
+		}
+
+		/* A directory or device is opened successfully, then fails later. */
+		if (!ARCH_IS_REGULAR(file_stat.st_mode)) {
+			result->error = ERROR_RESULT_FILE_NOT_REGULAR;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -126,8 +137,7 @@ AsyncStatus poll_mmap(AsyncResult *result)
 		if (state->parameters.offset > file_size ||
 			state->parameters.bytes_to_read >
 				file_size - state->parameters.offset) {
-			result->error = fun_error_result(ERROR_CODE_INDEX_OUT_OF_BOUNDS,
-											 "Read past end of file");
+			result->error = ERROR_RESULT_FILE_EOF;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -146,7 +156,9 @@ AsyncStatus poll_mmap(AsyncResult *result)
 								state->file_descriptor,
 								(off_t)state->adjusted_offset);
 		if ((long)mapped < 0 && (long)mapped >= -4095) {
-			result->error = fun_error_result(1, "Failed to mmap file");
+			/* mmap returns a pointer, so the errno is not recoverable here. */
+			result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+											 "Failed to mmap file");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}

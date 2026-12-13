@@ -74,7 +74,7 @@ AsyncStatus poll_stream_read(AsyncResult *result)
 	StreamReadState *stream_state =
 		(StreamReadState *)state->stream->internal_state;
 	if (!stream_state || stream_state->file_descriptor < 0) {
-		result->error = fun_error_result(3, "Stream not properly opened");
+		result->error = ERROR_RESULT_FILE_NOT_OPEN;
 		result->status = ASYNC_ERROR;
 		state->read_complete = true;
 		return ASYNC_ERROR;
@@ -108,7 +108,8 @@ AsyncStatus poll_stream_read(AsyncResult *result)
 								  (off_t)state->stream->current_position,
 								  SEEK_SET);
 	if (seek_result < 0) {
-		result->error = fun_error_result(1, "Failed to set file position");
+		result->error = file_io_error_from_errno(-seek_result,
+												 "Failed to set file position");
 		result->status = ASYNC_ERROR;
 		state->read_complete = true;
 		return ASYNC_ERROR;
@@ -117,7 +118,8 @@ AsyncStatus poll_stream_read(AsyncResult *result)
 	ssize_t bytes_read_sys = sys_read(stream_state->file_descriptor,
 									  state->stream->buffer, (size_t)to_read);
 	if (bytes_read_sys < 0) {
-		result->error = fun_error_result(1, "Failed to read file");
+		result->error =
+			file_io_error_from_errno(-bytes_read_sys, "Failed to read file");
 		result->status = ASYNC_ERROR;
 		state->read_complete = true;
 		return ASYNC_ERROR;

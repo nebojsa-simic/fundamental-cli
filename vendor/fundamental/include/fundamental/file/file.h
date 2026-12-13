@@ -153,9 +153,10 @@ ErrorResult fun_lock_file(String filePath, FileLockHandle *outLockHandle);
 /*
  * Acquire an exclusive lock on a file with an explicit timeout.
  *
- * Uses LOCK_EX | LOCK_NB with a monotonic-clock retry loop.  Each retry
- * sleeps ~100 ms before re-attempting.  If timeout_ms elapses without
- * acquiring the lock the function returns ERROR_CODE_LOCK_TIMEOUT (15).
+ * Retries a non-blocking exclusive acquire every ~100 ms against a monotonic
+ * clock: flock(LOCK_EX | LOCK_NB) on Linux, an exclusive CreateFileW on
+ * Windows.  If timeout_ms elapses without acquiring the lock the function
+ * returns ERROR_CODE_LOCK_TIMEOUT (15).
  *
  * @param filePath      Path of the file to lock (must already exist).
  * @param timeout_ms    Maximum wait in milliseconds (0 = one attempt only).

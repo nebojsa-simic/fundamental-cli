@@ -57,8 +57,7 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 	StreamReadState *stream_state =
 		(StreamReadState *)state->stream->internal_state;
 	if (!stream_state || stream_state->file_descriptor < 0) {
-		result->error =
-			fun_error_result(3, "Stream not properly opened for write");
+		result->error = ERROR_RESULT_FILE_NOT_OPEN;
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;
@@ -69,8 +68,8 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 								 (long)state->stream->current_position,
 								 SEEK_SET);
 	if (seek_result < 0) {
-		result->error =
-			fun_error_result(1, "Failed to set file write position");
+		result->error = file_io_error_from_errno(
+			-seek_result, "Failed to set file write position");
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;
@@ -80,7 +79,8 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 	ssize_t bytes_written_sys = sys_write(
 		stream_state->file_descriptor, state->data, (size_t)state->data_size);
 	if (bytes_written_sys < 0) {
-		result->error = fun_error_result(1, "Failed to write file");
+		result->error = file_io_error_from_errno(-bytes_written_sys,
+												 "Failed to write file");
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;
@@ -93,7 +93,8 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 
 	// Check if all data was written
 	if ((uint64_t)bytes_written_sys < state->data_size) {
-		result->error = fun_error_result(1, "Unable to write all data");
+		result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+										 "Unable to write all data");
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;

@@ -1,5 +1,6 @@
 #include "fileRead.h"
 #include "fileAdaptive.h"
+#include "file_error.h"
 
 static DWORD get_allocation_granularity()
 {
@@ -21,9 +22,8 @@ AsyncStatus poll_mmap(AsyncResult *result)
 			MultiByteToWideChar(CP_UTF8, 0, state->parameters.file_path, -1,
 								wide_path_buffer, MAX_PATH);
 		if (chars_converted == 0) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "MultiByteToWideChar error" };
+			result->error = file_error_from_win32(GetLastError(),
+												  "MultiByteToWideChar error");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -32,8 +32,8 @@ AsyncStatus poll_mmap(AsyncResult *result)
 										 FILE_SHARE_READ, NULL, OPEN_EXISTING,
 										 FILE_ATTRIBUTE_NORMAL, NULL);
 		if (state->file_handle == INVALID_HANDLE_VALUE) {
-			result->error = (ErrorResult){ .code = GetLastError(),
-										   .message = "CreateFileW error" };
+			result->error = file_open_error_win32(state->parameters.file_path,
+												  "CreateFileW error");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -43,8 +43,8 @@ AsyncStatus poll_mmap(AsyncResult *result)
 	if (!state->mapping_handle) {
 		LARGE_INTEGER file_size;
 		if (!GetFileSizeEx(state->file_handle, &file_size)) {
-			result->error = (ErrorResult){ .code = GetLastError(),
-										   .message = "GetFileSizeEx error" };
+			result->error =
+				file_io_error_from_win32(GetLastError(), "GetFileSizeEx error");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -53,9 +53,7 @@ AsyncStatus poll_mmap(AsyncResult *result)
 		uint64_t size = (uint64_t)file_size.QuadPart;
 		if (state->parameters.offset > size ||
 			state->parameters.bytes_to_read > size - state->parameters.offset) {
-			result->error =
-				(ErrorResult){ .code = ERROR_CODE_INDEX_OUT_OF_BOUNDS,
-							   .message = "Read past end of file" };
+			result->error = ERROR_RESULT_FILE_EOF;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -63,9 +61,8 @@ AsyncStatus poll_mmap(AsyncResult *result)
 		state->mapping_handle = CreateFileMappingW(state->file_handle, NULL,
 												   PAGE_READONLY, 0, 0, NULL);
 		if (!state->mapping_handle) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "CreateFileMappingW error" };
+			result->error = file_io_error_from_win32(
+				GetLastError(), "CreateFileMappingW error");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -84,8 +81,8 @@ AsyncStatus poll_mmap(AsyncResult *result)
 		state->mapped_view = MapViewOfFile(state->mapping_handle, FILE_MAP_READ,
 										   offset_high, offset_low, view_size);
 		if (!state->mapped_view) {
-			result->error = (ErrorResult){ .code = GetLastError(),
-										   .message = "MapViewOfFile error" };
+			result->error =
+				file_io_error_from_win32(GetLastError(), "MapViewOfFile error");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}

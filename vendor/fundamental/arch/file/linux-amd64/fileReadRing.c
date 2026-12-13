@@ -1,5 +1,6 @@
 #include "fileRead.h"
 #include "fileAdaptive.h"
+#include "file_error.h"
 #include "syscall_nums.h"
 
 #include <stdint.h>
@@ -71,7 +72,9 @@ static AsyncStatus poll_io_ring(AsyncResult *result)
 
 		int ring_fd = (int)syscall2(SYS_io_uring_setup, 1, (long)&params);
 		if (ring_fd < 0) {
-			result->error = fun_error_result(-ring_fd, "io_uring_setup failed");
+			result->error =
+				file_io_error_from_errno(-ring_fd, "io_uring_setup failed");
+			fun_memory_free((Memory *)&state);
 			return ASYNC_ERROR;
 		}
 		state->ring_fd = ring_fd;
@@ -93,7 +96,9 @@ static AsyncStatus poll_io_ring(AsyncResult *result)
 										 (long)IORING_OFF_SQ_RING);
 		if ((long)sq_ring < 0) {
 			syscall1(SYS_close, ring_fd);
-			result->error = fun_error_result(1, "Failed to mmap SQ ring");
+			result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+											 "Failed to mmap SQ ring");
+			fun_memory_free((Memory *)&state);
 			return ASYNC_ERROR;
 		}
 		state->sq_ring = sq_ring;
@@ -105,7 +110,9 @@ static AsyncStatus poll_io_ring(AsyncResult *result)
 		if ((long)cq_ring < 0) {
 			syscall2(SYS_munmap, (long)sq_ring, (long)sq_ring_size);
 			syscall1(SYS_close, ring_fd);
-			result->error = fun_error_result(1, "Failed to mmap CQ ring");
+			result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+											 "Failed to mmap CQ ring");
+			fun_memory_free((Memory *)&state);
 			return ASYNC_ERROR;
 		}
 		state->cq_ring = cq_ring;
@@ -118,7 +125,9 @@ static AsyncStatus poll_io_ring(AsyncResult *result)
 			syscall2(SYS_munmap, (long)cq_ring, (long)cq_ring_size);
 			syscall2(SYS_munmap, (long)sq_ring, (long)sq_ring_size);
 			syscall1(SYS_close, ring_fd);
-			result->error = fun_error_result(1, "Failed to mmap SQEs");
+			result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+											 "Failed to mmap SQEs");
+			fun_memory_free((Memory *)&state);
 			return ASYNC_ERROR;
 		}
 		state->sqes = sqes;
@@ -141,9 +150,9 @@ static AsyncStatus poll_io_ring(AsyncResult *result)
 
 	if (!state->file_opened) {
 		int fd = (int)syscall2(SYS_open, (long)state->parameters.file_path,
-							   O_RDONLY);
+							   O_RDONLY | O_NONBLOCK);
 		if (fd < 0) {
-			result->error = fun_error_result(-fd, "Failed to open file");
+			result->error = file_error_from_errno(-fd, "Failed to open file");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -182,7 +191,8 @@ static AsyncStatus poll_io_ring(AsyncResult *result)
 		long ret = syscall4(SYS_io_uring_enter, state->ring_fd, 1, 1,
 							IORING_ENTER_GETEVENTS);
 		if (ret < 0) {
-			result->error = fun_error_result(-ret, "io_uring_enter failed");
+			result->error =
+				file_io_error_from_errno(-ret, "io_uring_enter failed");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -214,14 +224,14 @@ static AsyncStatus poll_io_ring(AsyncResult *result)
 		smp_store_release(state->cq_head, cq_head + 1);
 
 		if (cqe->res < 0) {
-			result->error = fun_error_result(-cqe->res, "io_uring read failed");
+			result->error =
+				file_io_error_from_errno(-cqe->res, "io_uring read failed");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
 
 		if (cqe->res == 0) {
-			result->error =
-				fun_error_result(1, "io_uring read: unexpected EOF");
+			result->error = ERROR_RESULT_FILE_EOF;
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}

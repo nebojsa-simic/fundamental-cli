@@ -1,6 +1,7 @@
 #include "fundamental/file/file.h"
 #include "fundamental/memory/memory.h"
 #include "fundamental/error/error.h"
+#include "file_error.h"
 #include "syscall_nums.h"
 
 #include <stdint.h>
@@ -49,7 +50,7 @@ ErrorResult fun_file_lock_with_timeout(String filePath, uint32_t timeout_ms,
 
 	int fd = (int)syscall2(SYS_open, (long)filePath, O_RDWR);
 	if (fd < 0)
-		return fun_error_result(-fd, "Failed to open file for locking");
+		return file_error_from_errno(-fd, "Failed to open file for locking");
 
 	long start_ms = get_monotonic_ms();
 
@@ -61,7 +62,8 @@ ErrorResult fun_file_lock_with_timeout(String filePath, uint32_t timeout_ms,
 		}
 		if (ret != -EAGAIN) {
 			syscall1(SYS_close, fd);
-			return fun_error_result(-ret, "Failed to acquire file lock");
+			return file_io_error_from_errno(-ret,
+											"Failed to acquire file lock");
 		}
 		long elapsed_ms = get_monotonic_ms() - start_ms;
 		if (elapsed_ms < 0 || (uint32_t)elapsed_ms >= timeout_ms) {
@@ -92,7 +94,7 @@ ErrorResult fun_unlock_file(FileLockHandle lockHandle)
 	syscall1(SYS_close, fd);
 
 	if (result < 0) {
-		return fun_error_result(-result, "Failed to release file lock");
+		return file_io_error_from_errno(-result, "Failed to release file lock");
 	}
 
 	return ERROR_RESULT_NO_ERROR;

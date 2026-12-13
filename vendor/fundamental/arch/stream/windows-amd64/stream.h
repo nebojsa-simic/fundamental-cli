@@ -1,4 +1,5 @@
 #include "fundamental/stream/stream.h"
+#include "../../file/windows-amd64/file_error.h"
 
 #include <windows.h>
 

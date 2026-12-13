@@ -1,5 +1,6 @@
 #include "fileWrite.h"
 #include "fileAdaptive.h"
+#include "file_error.h"
 
 AsyncStatus poll_mmap_write(AsyncResult *result)
 {
@@ -15,9 +16,9 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 								wide_path_buffer, MAX_PATH);
 		if (chars_converted == 0) {
 			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Path conversion failed" };
-			return ASYNC_ERROR;
+				file_error_from_win32(GetLastError(), "Path conversion failed");
+			final_status = ASYNC_ERROR;
+			goto cleanup;
 		}
 
 		state->file_handle = CreateFileW(wide_path_buffer,
@@ -25,10 +26,10 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 										 FILE_SHARE_READ, NULL, OPEN_ALWAYS,
 										 FILE_ATTRIBUTE_NORMAL, NULL);
 		if (state->file_handle == INVALID_HANDLE_VALUE) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Failed to open/create file" };
-			return ASYNC_ERROR;
+			result->error = file_open_error_win32(state->parameters.file_path,
+												  "Failed to open/create file");
+			final_status = ASYNC_ERROR;
+			goto cleanup;
 		}
 		return ASYNC_PENDING;
 	}
@@ -36,9 +37,8 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 	if (!state->file_extended) {
 		LARGE_INTEGER file_size;
 		if (!GetFileSizeEx(state->file_handle, &file_size)) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Failed to get file size" };
+			result->error = file_io_error_from_win32(GetLastError(),
+													 "Failed to get file size");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -53,9 +53,8 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 			if (!SetFilePointerEx(state->file_handle, new_pos, NULL,
 								  FILE_BEGIN) ||
 				!SetEndOfFile(state->file_handle)) {
-				result->error =
-					(ErrorResult){ .code = GetLastError(),
-								   .message = "Failed to extend file" };
+				result->error = file_io_error_from_win32(
+					GetLastError(), "Failed to extend file");
 				final_status = ASYNC_ERROR;
 				goto cleanup;
 			}
@@ -68,9 +67,8 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 		state->mapping_handle = CreateFileMappingW(state->file_handle, NULL,
 												   PAGE_READWRITE, 0, 0, NULL);
 		if (!state->mapping_handle) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Failed to create file mapping" };
+			result->error = file_io_error_from_win32(
+				GetLastError(), "Failed to create file mapping");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -93,9 +91,8 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 										   FILE_MAP_WRITE, offset_high,
 										   offset_low, view_size);
 		if (!state->mapped_view) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Failed to map view of file" };
+			result->error = file_io_error_from_win32(
+				GetLastError(), "Failed to map view of file");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -111,8 +108,8 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 			(state->parameters.offset - state->adjusted_offset);
 		if (!FlushViewOfFile(state->mapped_view, view_size_flush) ||
 			!FlushFileBuffers(state->file_handle)) {
-			result->error = (ErrorResult){ .code = GetLastError(),
-										   .message = "Failed to flush data" };
+			result->error = file_io_error_from_win32(GetLastError(),
+													 "Failed to flush data");
 			final_status = ASYNC_ERROR;
 		}
 	}

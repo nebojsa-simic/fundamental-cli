@@ -63,7 +63,7 @@ AsyncStatus poll_stream_open(AsyncResult *result)
 												  -1, wide_path, MAX_PATH);
 		if (chars_converted == 0) {
 			result->error =
-				fun_error_result(GetLastError(), "Path conversion failed");
+				file_error_from_win32(GetLastError(), "Path conversion failed");
 			return ASYNC_ERROR;
 		}
 
@@ -79,7 +79,7 @@ AsyncStatus poll_stream_open(AsyncResult *result)
 
 		if (state->file_handle == INVALID_HANDLE_VALUE) {
 			result->error =
-				fun_error_result(GetLastError(), "Failed to open file");
+				file_open_error_win32(stream->file_path, "Failed to open file");
 			return ASYNC_ERROR;
 		}
 
@@ -87,9 +87,11 @@ AsyncStatus poll_stream_open(AsyncResult *result)
 		if (stream->mode == STREAM_MODE_READ) {
 			LARGE_INTEGER file_size;
 			if (!GetFileSizeEx(state->file_handle, &file_size)) {
+				ErrorResult size_error = file_io_error_from_win32(
+					GetLastError(), "Failed to get file size");
 				CloseHandle(state->file_handle);
-				result->error =
-					fun_error_result(GetLastError(), "Failed to get file size");
+				state->file_handle = INVALID_HANDLE_VALUE;
+				result->error = size_error;
 				return ASYNC_ERROR;
 			}
 			state->file_size = file_size.QuadPart;

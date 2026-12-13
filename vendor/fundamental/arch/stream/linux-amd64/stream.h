@@ -1,4 +1,5 @@
 #include "fundamental/stream/stream.h"
+#include "../../file/linux-amd64/file_error.h"
 
 #include <stdint.h>
 #include <stddef.h>

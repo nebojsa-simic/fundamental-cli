@@ -1,5 +1,6 @@
 #include "fileWrite.h"
 #include "fileAdaptive.h"
+#include "file_error.h"
 #include "syscall_nums.h"
 #include "page_size.h"
 
@@ -103,7 +104,8 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 		int fd = (int)syscall3(SYS_open, (long)state->parameters.file_path,
 							   O_RDWR | O_CREAT, 0644);
 		if (fd < 0) {
-			result->error = fun_error_result(-fd, "Failed to open/create file");
+			result->error =
+				file_error_from_errno(-fd, "Failed to open/create file");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -114,8 +116,11 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 
 	if (!state->file_extended) {
 		struct stat file_stat;
-		if (syscall2(SYS_fstat, state->file_descriptor, (long)&file_stat) < 0) {
-			result->error = fun_error_result(1, "Failed to get file size");
+		long stat_result =
+			syscall2(SYS_fstat, state->file_descriptor, (long)&file_stat);
+		if (stat_result < 0) {
+			result->error = file_io_error_from_errno(-stat_result,
+													 "Failed to get file size");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -132,9 +137,11 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 			state->parameters.offset + state->parameters.bytes_to_write;
 
 		if (required_size > state->original_file_size) {
-			if (sys_ftruncate(state->file_descriptor, (off_t)required_size) <
-				0) {
-				result->error = fun_error_result(1, "Failed to extend file");
+			long truncate_result =
+				sys_ftruncate(state->file_descriptor, (off_t)required_size);
+			if (truncate_result < 0) {
+				result->error = file_io_error_from_errno(
+					-truncate_result, "Failed to extend file");
 				final_status = ASYNC_ERROR;
 				goto cleanup;
 			}
@@ -162,8 +169,8 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 								MAP_SHARED, state->file_descriptor,
 								(off_t)state->adjusted_offset);
 		if ((long)mapped < 0 && (long)mapped >= -4095) {
-			result->error =
-				fun_error_result(1, "Failed to mmap file for write");
+			result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+											 "Failed to mmap file for write");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -181,14 +188,18 @@ AsyncStatus poll_mmap_write(AsyncResult *result)
 		uint64_t view_size =
 			state->parameters.bytes_to_write +
 			(state->parameters.offset - state->adjusted_offset);
-		if (syscall3(SYS_msync, (long)state->mapped_address, (long)view_size,
-					 MS_SYNC) < 0) {
-			result->error = fun_error_result(1, "msync failed");
+		long sync_result = syscall3(SYS_msync, (long)state->mapped_address,
+									(long)view_size, MS_SYNC);
+		if (sync_result < 0) {
+			result->error =
+				file_io_error_from_errno(-sync_result, "msync failed");
 			final_status = ASYNC_ERROR;
 		}
 	} else if (state->parameters.durability_mode == FILE_DURABILITY_FULL) {
-		if (syscall1(SYS_fsync, state->file_descriptor) < 0) {
-			result->error = fun_error_result(1, "fsync failed");
+		long sync_result = syscall1(SYS_fsync, state->file_descriptor);
+		if (sync_result < 0) {
+			result->error =
+				file_io_error_from_errno(-sync_result, "fsync failed");
 			final_status = ASYNC_ERROR;
 		}
 	}

@@ -1,6 +1,7 @@
 #include "fundamental/file/file.h"
 #include "fundamental/memory/memory.h"
 #include "fileAdaptive.h"
+#include "file_error.h"
 
 #include <windows.h>
 
@@ -42,8 +43,7 @@ static AsyncStatus poll_mmap_append(AsyncResult *result)
 		if (MultiByteToWideChar(CP_UTF8, 0, state->parameters.file_path, -1,
 								wide_path, MAX_PATH) == 0) {
 			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Path conversion failed" };
+				file_error_from_win32(GetLastError(), "Path conversion failed");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -53,17 +53,16 @@ static AsyncStatus poll_mmap_append(AsyncResult *result)
 										 FILE_SHARE_READ, NULL, OPEN_ALWAYS,
 										 FILE_ATTRIBUTE_NORMAL, NULL);
 		if (state->file_handle == INVALID_HANDLE_VALUE) {
-			result->error = (ErrorResult){ .code = GetLastError(),
-										   .message = "Failed to open file" };
+			result->error = file_open_error_win32(state->parameters.file_path,
+												  "Failed to open file");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
 
 		LARGE_INTEGER size;
 		if (!GetFileSizeEx(state->file_handle, &size)) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Failed to get file size" };
+			result->error = file_io_error_from_win32(GetLastError(),
+													 "Failed to get file size");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -79,8 +78,8 @@ static AsyncStatus poll_mmap_append(AsyncResult *result)
 		new_pos.QuadPart = new_size;
 		if (!SetFilePointerEx(state->file_handle, new_pos, NULL, FILE_BEGIN) ||
 			!SetEndOfFile(state->file_handle)) {
-			result->error = (ErrorResult){ .code = GetLastError(),
-										   .message = "Failed to extend file" };
+			result->error = file_io_error_from_win32(GetLastError(),
+													 "Failed to extend file");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -88,9 +87,8 @@ static AsyncStatus poll_mmap_append(AsyncResult *result)
 		state->mapping_handle = CreateFileMappingW(state->file_handle, NULL,
 												   PAGE_READWRITE, 0, 0, NULL);
 		if (!state->mapping_handle) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "Failed to create file mapping" };
+			result->error = file_io_error_from_win32(
+				GetLastError(), "Failed to create file mapping");
 			final_status = ASYNC_ERROR;
 			goto cleanup;
 		}
@@ -112,9 +110,8 @@ static AsyncStatus poll_mmap_append(AsyncResult *result)
 	state->mapped_view = MapViewOfFile(state->mapping_handle, FILE_MAP_WRITE,
 									   offset_high, offset_low, view_size);
 	if (!state->mapped_view) {
-		result->error =
-			(ErrorResult){ .code = GetLastError(),
-						   .message = "Failed to map view for append" };
+		result->error = file_io_error_from_win32(
+			GetLastError(), "Failed to map view for append");
 		final_status = ASYNC_ERROR;
 		goto cleanup;
 	}
@@ -127,7 +124,7 @@ static AsyncStatus poll_mmap_append(AsyncResult *result)
 	if (!FlushViewOfFile(state->mapped_view, view_size) ||
 		!FlushFileBuffers(state->file_handle)) {
 		result->error =
-			(ErrorResult){ .code = GetLastError(), .message = "Flush failed" };
+			file_io_error_from_win32(GetLastError(), "Flush failed");
 		final_status = ASYNC_ERROR;
 	}
 
@@ -180,13 +177,24 @@ static AsyncStatus poll_ring_append(AsyncResult *result)
 		fun_memory_free(&mem);
 		if (status == ASYNC_COMPLETED)
 			file_adaptive_update(adaptive, bytes);
+		else if (!fun_error_is_error(result->error))
+			result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+											 "IoRing completion failed");
 		return status;
 	}
 
 	if (SUCCEEDED(PopIoRingCompletion(state->global_context->io_ring, &cqe))) {
 		AsyncStatus status = cqe.ResultCode >= 0 ? ASYNC_COMPLETED :
 												   ASYNC_ERROR;
+		/*
+		 * The shared ring has no per-request routing (pre-existing defect,
+		 * tracked separately); a foreign completion is consumed here. Keep the
+		 * historical behaviour so no request stays pending forever.
+		 */
 		state->async_status = status;
+		if (status == ASYNC_ERROR && !fun_error_is_error(result->error))
+			result->error =
+				file_error_from_hresult(cqe.ResultCode, "IoRing append failed");
 		if (cqe.UserData == state->request_id) {
 			FileAdaptiveState *adaptive = state->parameters.adaptive;
 			uint64_t bytes = state->parameters.bytes_to_append;
@@ -212,10 +220,9 @@ static AsyncResult create_ring_append(Append parameters)
 		HRESULT hr = CreateIoRing(IORING_VERSION_1, flags, 0, 0,
 								  &global_append_context.io_ring);
 		if (FAILED(hr))
-			return (AsyncResult){
-				.status = ASYNC_ERROR,
-				.error = { .code = hr, .message = "CreateIoRing failed" }
-			};
+			return (AsyncResult){ .status = ASYNC_ERROR,
+								  .error = file_error_from_hresult(
+									  hr, "CreateIoRing failed") };
 		GetIoRingInfo(global_append_context.io_ring,
 					  &global_append_context.info);
 	}
@@ -226,6 +233,8 @@ static AsyncResult create_ring_append(Append parameters)
 							  .error = mem_result.error };
 
 	HANDLE file = INVALID_HANDLE_VALUE;
+	ErrorResult setup_error =
+		fun_error_result(ERROR_CODE_FILE_IO_FAILED, "Ring append setup failed");
 	RingAppendState *state = (RingAppendState *)mem_result.value;
 	state->global_context = &global_append_context;
 	state->request_id = next_append_request_id++;
@@ -235,8 +244,11 @@ static AsyncResult create_ring_append(Append parameters)
 	// Open with FILE_APPEND_DATA so the OS handles the offset atomically
 	file = CreateFile(parameters.file_path, FILE_APPEND_DATA, FILE_SHARE_READ,
 					  NULL, OPEN_ALWAYS, FILE_FLAG_OVERLAPPED, NULL);
-	if (file == INVALID_HANDLE_VALUE)
+	if (file == INVALID_HANDLE_VALUE) {
+		setup_error =
+			file_open_error_win32(parameters.file_path, "Failed to open file");
 		goto cleanup;
+	}
 
 	state->file_handle = file;
 
@@ -248,13 +260,18 @@ static AsyncResult create_ring_append(Append parameters)
 									  buffer_ref, parameters.bytes_to_append,
 									  (UINT64)-1, FILE_WRITE_FLAGS_NONE,
 									  state->request_id, IOSQE_FLAGS_NONE);
-	if (FAILED(hr))
+	if (FAILED(hr)) {
+		setup_error =
+			file_error_from_hresult(hr, "BuildIoRingWriteFile failed");
 		goto cleanup;
+	}
 
 	UINT32 submitted;
 	hr = SubmitIoRing(state->global_context->io_ring, 0, 1, &submitted);
-	if (FAILED(hr))
+	if (FAILED(hr)) {
+		setup_error = file_error_from_hresult(hr, "SubmitIoRing failed");
 		goto cleanup;
+	}
 
 	return (AsyncResult){ .state = state,
 						  .poll = poll_ring_append,
@@ -267,9 +284,7 @@ cleanup:
 	}
 	if (file != INVALID_HANDLE_VALUE)
 		CloseHandle(file);
-	return (AsyncResult){ .status = ASYNC_ERROR,
-						  .error = { .code = 1,
-									 .message = "Ring append setup failed" } };
+	return (AsyncResult){ .status = ASYNC_ERROR, .error = setup_error };
 }
 
 // ------------------------------------------------------------------

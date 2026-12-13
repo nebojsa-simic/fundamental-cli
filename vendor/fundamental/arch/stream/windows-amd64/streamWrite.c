@@ -26,8 +26,7 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 	StreamReadState *stream_state =
 		(StreamReadState *)state->stream->internal_state;
 	if (!stream_state || stream_state->file_handle == INVALID_HANDLE_VALUE) {
-		result->error =
-			fun_error_result(3, "Stream not properly opened for write");
+		result->error = ERROR_RESULT_FILE_NOT_OPEN;
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;
@@ -38,8 +37,8 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 	position.QuadPart = state->stream->current_position;
 	if (!SetFilePointerEx(stream_state->file_handle, position, NULL,
 						  FILE_BEGIN)) {
-		result->error = fun_error_result(GetLastError(),
-										 "Failed to set file write position");
+		result->error = file_io_error_from_win32(
+			GetLastError(), "Failed to set file write position");
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;
@@ -50,7 +49,7 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 	if (!WriteFile(stream_state->file_handle, state->data,
 				   (DWORD)state->data_size, &bytes_written_win, NULL)) {
 		result->error =
-			fun_error_result(GetLastError(), "Failed to write file");
+			file_io_error_from_win32(GetLastError(), "Failed to write file");
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;
@@ -63,8 +62,9 @@ static AsyncStatus poll_stream_write(AsyncResult *result)
 
 	// If we couldn't write all data, that might indicate an issue
 	if (bytes_written_win < state->data_size) {
-		result->error =
-			fun_error_result(GetLastError(), "Unable to write all data");
+		/* GetLastError() is meaningless after a successful WriteFile. */
+		result->error = fun_error_result(ERROR_CODE_FILE_IO_FAILED,
+										 "Unable to write all data");
 		result->status = ASYNC_ERROR;
 		state->write_complete = true;
 		return ASYNC_ERROR;

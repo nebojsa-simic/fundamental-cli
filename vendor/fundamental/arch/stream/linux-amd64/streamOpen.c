@@ -19,6 +19,7 @@ typedef unsigned long size_t;
 #define O_CREAT 0100
 #define O_TRUNC 01000
 #define O_APPEND 02000
+#define O_NONBLOCK 04000
 
 #define SEEK_SET 0
 #define SEEK_END 2
@@ -138,7 +139,12 @@ AsyncStatus poll_stream_open(AsyncResult *result)
 	if (!state->file_opened) {
 		int flags;
 		if (stream->mode == STREAM_MODE_READ) {
-			flags = O_RDONLY;
+			/*
+			 * O_NONBLOCK: a FIFO must not park the "async" open. It stays set
+			 * on the descriptor, but the regular-file gate below guarantees the
+			 * stream never reads from a FIFO or device.
+			 */
+			flags = O_RDONLY | O_NONBLOCK;
 		} else if (stream->mode == STREAM_MODE_WRITE) {
 			flags = O_WRONLY | O_CREAT | O_TRUNC;
 		} else {
@@ -152,7 +158,7 @@ AsyncStatus poll_stream_open(AsyncResult *result)
 			fd = (int)syscall2(SYS_open, (long)stream->file_path, flags);
 		}
 		if (fd < 0) {
-			result->error = fun_error_result(-fd, "Failed to open file");
+			result->error = file_error_from_errno(-fd, "Failed to open file");
 			return ASYNC_ERROR;
 		}
 
@@ -160,9 +166,19 @@ AsyncStatus poll_stream_open(AsyncResult *result)
 
 		if (stream->mode == STREAM_MODE_READ) {
 			struct stat file_stat;
-			if (syscall2(SYS_fstat, fd, (long)&file_stat) < 0) {
+			long stat_result = syscall2(SYS_fstat, fd, (long)&file_stat);
+			if (stat_result < 0) {
 				syscall1(SYS_close, fd);
-				result->error = fun_error_result(1, "Failed to get file size");
+				state->file_descriptor = -1;
+				result->error = file_io_error_from_errno(
+					-stat_result, "Failed to get file size");
+				return ASYNC_ERROR;
+			}
+			/* Directories open successfully, then fail on the first read. */
+			if (!ARCH_IS_REGULAR(file_stat.st_mode)) {
+				syscall1(SYS_close, fd);
+				state->file_descriptor = -1;
+				result->error = ERROR_RESULT_FILE_NOT_REGULAR;
 				return ASYNC_ERROR;
 			}
 			state->file_size = file_stat.st_size;

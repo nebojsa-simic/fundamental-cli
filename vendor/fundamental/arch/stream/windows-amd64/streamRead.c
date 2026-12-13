@@ -25,7 +25,7 @@ AsyncStatus poll_stream_read(AsyncResult *result)
 	StreamReadState *stream_state =
 		(StreamReadState *)state->stream->internal_state;
 	if (!stream_state || stream_state->file_handle == INVALID_HANDLE_VALUE) {
-		result->error = fun_error_result(3, "Stream not properly opened");
+		result->error = ERROR_RESULT_FILE_NOT_OPEN;
 		result->status = ASYNC_ERROR;
 		state->read_complete = true;
 		return ASYNC_ERROR;
@@ -61,8 +61,8 @@ AsyncStatus poll_stream_read(AsyncResult *result)
 	position.QuadPart = state->stream->current_position;
 	if (!SetFilePointerEx(stream_state->file_handle, position, NULL,
 						  FILE_BEGIN)) {
-		result->error =
-			fun_error_result(GetLastError(), "Failed to set file position");
+		result->error = file_io_error_from_win32(GetLastError(),
+												 "Failed to set file position");
 		result->status = ASYNC_ERROR;
 		state->read_complete = true;
 		return ASYNC_ERROR;
@@ -72,7 +72,8 @@ AsyncStatus poll_stream_read(AsyncResult *result)
 	DWORD bytes_read_win;
 	if (!ReadFile(stream_state->file_handle, state->stream->buffer,
 				  (DWORD)to_read, &bytes_read_win, NULL)) {
-		result->error = fun_error_result(GetLastError(), "Failed to read file");
+		result->error =
+			file_io_error_from_win32(GetLastError(), "Failed to read file");
 		result->status = ASYNC_ERROR;
 		state->read_complete = true;
 		return ASYNC_ERROR;

@@ -22,6 +22,12 @@
 #define ERROR_CODE_INTEGER_OVERFLOW 14
 #define ERROR_CODE_LOCK_TIMEOUT 15
 
+#define ERROR_CODE_FILE_NOT_FOUND 16
+#define ERROR_CODE_FILE_NOT_REGULAR 17
+#define ERROR_CODE_FILE_EOF 18
+#define ERROR_CODE_FILE_IO_FAILED 19
+#define ERROR_CODE_FILE_NOT_OPEN 20
+
 #define ERROR_CODE_COMPRESSION_INVALID_DATA 305
 #define ERROR_CODE_COMPRESSION_TRUNCATED 306
 #define ERROR_CODE_COMPRESSION_CHECKSUM_MISMATCH 307
@@ -118,7 +124,7 @@ typedef struct {
 #define CanReturnError(...) __VA_ARGS__##Result
 
 // Helper functions for error creation and checking
-static inline ErrorResult fun_error_result(uint8_t code, const char *message)
+static inline ErrorResult fun_error_result(uint16_t code, const char *message)
 {
 	ErrorResult result = { code, message };
 	return result;
@@ -157,6 +163,17 @@ static ErrorResult ERROR_RESULT_INTEGER_OVERFLOW = {
 };
 static ErrorResult ERROR_RESULT_LOCK_TIMEOUT = { ERROR_CODE_LOCK_TIMEOUT,
 												 "File lock timed out" };
+static ErrorResult ERROR_RESULT_FILE_NOT_FOUND = { ERROR_CODE_FILE_NOT_FOUND,
+												   "File not found" };
+static ErrorResult ERROR_RESULT_FILE_NOT_REGULAR = {
+	ERROR_CODE_FILE_NOT_REGULAR, "Path is not a regular file"
+};
+static ErrorResult ERROR_RESULT_FILE_EOF = { ERROR_CODE_FILE_EOF,
+											 "Unexpected end of file" };
+static ErrorResult ERROR_RESULT_FILE_IO_FAILED = { ERROR_CODE_FILE_IO_FAILED,
+												   "File I/O failed" };
+static ErrorResult ERROR_RESULT_FILE_NOT_OPEN = { ERROR_CODE_FILE_NOT_OPEN,
+												  "File is not open" };
 static ErrorResult ERROR_RESULT_COMPRESSION_INVALID_DATA = {
 	ERROR_CODE_COMPRESSION_INVALID_DATA, "Invalid compressed data"
 };

@@ -1,7 +1,14 @@
 #pragma once
 
+/*
+ * UNREFERENCED: no build script compiles this header today; the Windows read
+ * path selects mmap, and slice 5 of issue #18 removes the strategy switch
+ * entirely. Kept consistent with the error taxonomy until then.
+ */
+
 #include <windows.h>
 #include "fundamental/file/file.h"
+#include "file_error.h"
 
 typedef struct {
 	Read parameters;
@@ -19,9 +26,8 @@ static AsyncStatus poll_standard_read(AsyncResult *result)
 			MultiByteToWideChar(CP_UTF8, 0, state->parameters.file_path, -1,
 								wide_path_buffer, MAX_PATH);
 		if (chars_converted == 0) {
-			result->error =
-				(ErrorResult){ .code = GetLastError(),
-							   .message = "MultiByteToWideChar error" };
+			result->error = file_error_from_win32(GetLastError(),
+												  "MultiByteToWideChar error");
 			goto cleanup;
 		}
 
@@ -29,8 +35,8 @@ static AsyncStatus poll_standard_read(AsyncResult *result)
 										 FILE_SHARE_READ, NULL, OPEN_EXISTING,
 										 FILE_ATTRIBUTE_NORMAL, NULL);
 		if (state->file_handle == INVALID_HANDLE_VALUE) {
-			result->error = (ErrorResult){ .code = GetLastError(),
-										   .message = "CreateFileW error" };
+			result->error = file_open_error_win32(state->parameters.file_path,
+												  "CreateFileW error");
 			goto cleanup;
 		}
 
@@ -44,16 +50,16 @@ static AsyncStatus poll_standard_read(AsyncResult *result)
 
 	if (!SetFilePointerEx(state->file_handle, distance_to_move, &new_position,
 						  FILE_BEGIN)) {
-		result->error = (ErrorResult){ .code = GetLastError(),
-									   .message = "SetFilePointerEx error" };
+		result->error =
+			file_io_error_from_win32(GetLastError(), "SetFilePointerEx error");
 		goto cleanup;
 	}
 
 	DWORD bytes_read = 0;
 	if (!ReadFile(state->file_handle, state->parameters.output,
 				  (DWORD)state->parameters.bytes_to_read, &bytes_read, NULL)) {
-		result->error = (ErrorResult){ .code = GetLastError(),
-									   .message = "ReadFile error" };
+		result->error =
+			file_io_error_from_win32(GetLastError(), "ReadFile error");
 		goto cleanup;
 	}
 
