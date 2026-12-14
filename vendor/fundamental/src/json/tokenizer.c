@@ -66,7 +66,6 @@ static ErrorResult json_parse_string(FunJsonState *state, FunJsonToken *token,
 			state->_pos++;
 			if (state->_pos >= state->_len) {
 				if (state->_streaming) {
-					state->_save_pos = start;
 					token->type = FUN_JSON_INCOMPLETE;
 					return ERROR_RESULT_NO_ERROR;
 				}
@@ -80,7 +79,6 @@ static ErrorResult json_parse_string(FunJsonState *state, FunJsonToken *token,
 		state->_pos++;
 	}
 	if (state->_streaming) {
-		state->_save_pos = start;
 		token->type = FUN_JSON_INCOMPLETE;
 		return ERROR_RESULT_NO_ERROR;
 	}
@@ -91,7 +89,6 @@ static ErrorResult json_parse_number(FunJsonState *state, FunJsonToken *token)
 {
 #define NUM_INCOMPLETE                     \
 	do {                                   \
-		state->_save_pos = start;          \
 		token->type = FUN_JSON_INCOMPLETE; \
 		return ERROR_RESULT_NO_ERROR;      \
 	} while (0)
@@ -162,6 +159,11 @@ static ErrorResult json_parse_number(FunJsonState *state, FunJsonToken *token)
 			return ERROR_RESULT_JSON_INVALID_NUMBER;
 		while (p < state->_len && json_is_digit(state->_data[p]))
 			p++;
+		if (p >= state->_len) {
+			if (state->_streaming)
+				NUM_INCOMPLETE;
+			goto done;
+		}
 	}
 
 done:
@@ -180,7 +182,6 @@ static ErrorResult json_parse_literal(FunJsonState *state, const char *expected,
 	for (uint64_t i = 0; i < elen; i++) {
 		if (state->_pos + i >= state->_len) {
 			if (state->_streaming) {
-				state->_save_pos = state->_pos;
 				token->type = FUN_JSON_INCOMPLETE;
 				return ERROR_RESULT_NO_ERROR;
 			}
@@ -201,29 +202,37 @@ static ErrorResult json_value(FunJsonState *state, FunJsonToken *token);
 
 static ErrorResult json_object(FunJsonState *state, FunJsonToken *token)
 {
+	// Check before growing: an error return must never leave _depth past
+	// FUN_JSON_MAX_DEPTH, because the token context reads that depth's slots.
+	if (state->_depth >= FUN_JSON_MAX_DEPTH)
+		return ERROR_RESULT_JSON_NESTING_TOO_DEEP;
+
 	token->value = &state->_data[state->_pos];
 	state->_pos++;
 	token->type = FUN_JSON_OBJECT_START;
 	state->_depth++;
-	if (state->_depth > FUN_JSON_MAX_DEPTH)
-		return ERROR_RESULT_JSON_NESTING_TOO_DEEP;
 	state->_in_array[dc(state)] = false;
+	state->_array_index[dc(state)] = 0;
 	state->_expecting_key[dc(state)] = true;
 	state->_expecting_comma[dc(state)] = false;
+	state->_expecting_value[dc(state)] = false;
 	return ERROR_RESULT_NO_ERROR;
 }
 
 static ErrorResult json_array(FunJsonState *state, FunJsonToken *token)
 {
+	// Check before growing, as json_object does.
+	if (state->_depth >= FUN_JSON_MAX_DEPTH)
+		return ERROR_RESULT_JSON_NESTING_TOO_DEEP;
+
 	token->value = &state->_data[state->_pos];
 	state->_pos++;
 	token->type = FUN_JSON_ARRAY_START;
 	state->_depth++;
-	if (state->_depth > FUN_JSON_MAX_DEPTH)
-		return ERROR_RESULT_JSON_NESTING_TOO_DEEP;
 	state->_in_array[dc(state)] = true;
 	state->_array_index[dc(state)] = 0;
 	state->_expecting_value[dc(state)] = true;
+	state->_expecting_key[dc(state)] = false;
 	state->_expecting_comma[dc(state)] = false;
 	return ERROR_RESULT_NO_ERROR;
 }
@@ -284,6 +293,7 @@ ErrorResult fun_json_init(FunJsonState *state, char *data, uint64_t len)
 	state->_expecting_comma[0] = false;
 	state->_save_pos = 0;
 	state->_streaming = false;
+	state->_pending = false;
 	return ERROR_RESULT_NO_ERROR;
 }
 
@@ -294,18 +304,94 @@ ErrorResult fun_json_feed(FunJsonState *state, uint64_t new_len)
 
 	state->_len = new_len;
 	state->_streaming = true;
-	if (state->_save_pos > 0) {
+	if (state->_pending) {
+		// The rollback already left _pos at the resume offset; this
+		// assignment is the documented resume step, kept explicit so the
+		// contract survives a change to the rollback point.
 		state->_pos = state->_save_pos;
+		// Clear the marker before the retry, not when the token is finally
+		// delivered: a refeed that still ends inside the token must let
+		// fun_json_next re-arm the marker and keep reporting INCOMPLETE
+		// instead of END.
+		state->_pending = false;
 		state->_save_pos = 0;
 	}
 	return ERROR_RESULT_NO_ERROR;
 }
+
+uint64_tResult fun_json_compact(FunJsonState *state)
+{
+	uint64_tResult r;
+	r.value = 0;
+	r.error = ERROR_RESULT_NO_ERROR;
+
+	if (state == NULL) {
+		r.error = ERROR_RESULT_NULL_POINTER;
+		return r;
+	}
+
+	uint64_t keep_from = state->_pending ? state->_save_pos : state->_pos;
+	if (keep_from > state->_len)
+		keep_from = state->_len;
+	uint64_t retained = state->_len - keep_from;
+
+	for (uint64_t i = 0; i < retained; i++)
+		state->_data[i] = state->_data[keep_from + i];
+	state->_len = retained;
+	state->_pos = 0;
+	if (state->_pending)
+		state->_save_pos = 0;
+
+	r.value = retained;
+	return r;
+}
+
+static ErrorResult json_next_internal(FunJsonState *state, FunJsonToken *token);
 
 ErrorResult fun_json_next(FunJsonState *state, FunJsonToken *token)
 {
 	if (state == NULL || token == NULL)
 		return ERROR_RESULT_NULL_POINTER;
 
+	uint64_t entry_pos = state->_pos;
+	uint64_t d = state->_depth;
+	bool keep_in_array = false;
+	bool keep_key = false;
+	bool keep_value = false;
+	bool keep_comma = false;
+	uint64_t keep_index = 0;
+	// Only a streaming call can roll back, so a non-streaming call must not
+	// read the per-depth slots: an internally fabricated state may not have
+	// initialised every depth it traverses (for example after a mismatched
+	// closer pops _depth into a slot the fabricator never wrote).
+	bool snapshot = state->_streaming && d <= FUN_JSON_MAX_DEPTH;
+
+	if (snapshot) {
+		keep_in_array = state->_in_array[d];
+		keep_key = state->_expecting_key[d];
+		keep_value = state->_expecting_value[d];
+		keep_comma = state->_expecting_comma[d];
+		keep_index = state->_array_index[d];
+	}
+
+	ErrorResult err = json_next_internal(state, token);
+
+	if (snapshot && state->_streaming && !fun_error_is_error(err) &&
+		token->type == FUN_JSON_INCOMPLETE) {
+		state->_pos = entry_pos;
+		state->_in_array[d] = keep_in_array;
+		state->_expecting_key[d] = keep_key;
+		state->_expecting_value[d] = keep_value;
+		state->_expecting_comma[d] = keep_comma;
+		state->_array_index[d] = keep_index;
+		state->_pending = true;
+		state->_save_pos = entry_pos;
+	}
+	return err;
+}
+
+static ErrorResult json_next_internal(FunJsonState *state, FunJsonToken *token)
+{
 	json_skip_whitespace(state);
 	token->value = NULL;
 	token->length = 0;
@@ -314,7 +400,7 @@ ErrorResult fun_json_next(FunJsonState *state, FunJsonToken *token)
 	token->array_index = 0;
 
 	if (state->_pos >= state->_len) {
-		if (state->_streaming && state->_save_pos > 0) {
+		if (state->_streaming && state->_pending) {
 			token->type = FUN_JSON_INCOMPLETE;
 			return ERROR_RESULT_NO_ERROR;
 		}
@@ -366,19 +452,20 @@ ErrorResult fun_json_next(FunJsonState *state, FunJsonToken *token)
 		} else {
 			state->_expecting_key[dc(state)] = true;
 		}
-		return fun_json_next(state, token);
+		return json_next_internal(state, token);
 	}
 
 	if (c == ':') {
+		// A colon is only legal between an object member's key and its
+		// value: not inside an array, not before the key, and not twice.
+		// Rejecting the illegal positions also bounds this tail recursion
+		// to one frame per colon instead of one per repeated ':'.
+		if (state->_in_array[dc(state)] || state->_expecting_key[dc(state)] ||
+			state->_expecting_value[dc(state)])
+			return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
 		state->_pos++;
 		state->_expecting_value[dc(state)] = true;
-		return fun_json_next(state, token);
-	}
-
-	if (c == ':') {
-		state->_pos++;
-		state->_expecting_value[dc(state)] = true;
-		return fun_json_next(state, token);
+		return json_next_internal(state, token);
 	}
 
 	if (state->_in_array[dc(state)] && state->_expecting_value[dc(state)]) {
@@ -482,6 +569,9 @@ ErrorResult fun_json_for_each(String data, uint64_t len, String path,
 	s._expecting_value[arr.depth] = true;
 	s._expecting_key[arr.depth] = false;
 	s._expecting_comma[arr.depth] = false;
+	s._save_pos = 0;
+	s._streaming = false;
+	s._pending = false;
 
 	uint64_t idx = 0;
 	FunJsonToken t;
@@ -555,6 +645,9 @@ static ErrorResult json_query_scan(String data, uint64_t len, String path,
 	state._expecting_key[0] = false;
 	state._expecting_value[0] = false;
 	state._expecting_comma[0] = false;
+	state._save_pos = 0;
+	state._streaming = false;
+	state._pending = false;
 
 	const char *p = path;
 	while (*p) {
@@ -572,6 +665,8 @@ static ErrorResult json_query_scan(String data, uint64_t len, String path,
 
 		if (state._depth == 0) {
 			json_skip_whitespace(&state);
+			if (state._pos >= state._len)
+				return ERROR_RESULT_JSON_PARSE_ERROR;
 			char first = state._data[state._pos];
 			FunJsonToken first_token;
 			if (first == '{') {
@@ -924,6 +1019,9 @@ static uint64_tResult json_walk_number_array(String data, uint64_t len,
 	state._expecting_value[state._depth] = true;
 	state._expecting_comma[state._depth] = false;
 	state._expecting_key[state._depth] = false;
+	state._save_pos = 0;
+	state._streaming = false;
+	state._pending = false;
 
 	r.value = token.value ? (uint64_t)(token.value - data) + 1 : 1;
 	state._pos = r.value;
@@ -1014,6 +1112,9 @@ uint64_tResult fun_json_query_string_array(String data, uint64_t len,
 	state._expecting_value[state._depth] = true;
 	state._expecting_comma[state._depth] = false;
 	state._expecting_key[state._depth] = false;
+	state._save_pos = 0;
+	state._streaming = false;
+	state._pending = false;
 
 	uint64_t vp = token.value ? (uint64_t)(token.value - data) + 1 : 1;
 	state._pos = vp;
@@ -1059,6 +1160,8 @@ ErrorResult fun_json_init_at_path(FunJsonState *state, char *data, uint64_t len,
 	ErrorResult err = json_query_scan(data, len, path, &token, false);
 	if (fun_error_is_error(err))
 		return err;
+	if (token.depth == 0)
+		return ERROR_RESULT_JSON_PATH_NOT_FOUND;
 
 	*base_depth = token.depth;
 
@@ -1071,6 +1174,9 @@ ErrorResult fun_json_init_at_path(FunJsonState *state, char *data, uint64_t len,
 	state->_expecting_key[dc(state)] = false;
 	state->_expecting_value[dc(state)] = true;
 	state->_expecting_comma[dc(state)] = false;
+	state->_save_pos = 0;
+	state->_streaming = false;
+	state->_pending = false;
 
 	return ERROR_RESULT_NO_ERROR;
 }

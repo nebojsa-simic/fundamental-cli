@@ -44,6 +44,7 @@ typedef struct {
 	bool _expecting_comma[FUN_JSON_MAX_DEPTH + 1];
 	uint64_t _save_pos;
 	bool _streaming;
+	bool _pending;
 } FunJsonState;
 
 // === Initialization (Layer 1 — mutable buffer) ===
@@ -54,7 +55,31 @@ ErrorResult fun_json_init_at_path(FunJsonState *state, char *data, uint64_t len,
 
 // === Streaming support ===
 
+// Extends the available length of a streaming window and resumes a pending
+// token from the offset recorded when it was rolled back.
+//
+// Caller obligation: after fun_json_compact() returns `retained`, append the
+// next `n` bytes at offset `retained` and pass `retained + n` as `new_len`.
+// FunJsonState carries no capacity, so `new_len` is a caller assertion the
+// module cannot verify: it must fit the caller's allocation.
 ErrorResult fun_json_feed(FunJsonState *state, uint64_t new_len);
+
+// Shifts the still-needed bytes of a streaming window to offset 0 and returns
+// the retained byte count. The shift starts at the pending token's resume
+// offset when a token is pending, and at the cursor otherwise, so a document
+// larger than the buffer can be parsed.
+//
+// A state left by a failed parse, or one never put into streaming mode, may
+// hold a cursor past the available length (an unterminated `\u` escape does
+// this); the cursor is clamped to the window end, so compaction then discards
+// the window and returns 0. Callers must not rely on retained bytes after a
+// parse error.
+//
+// Caller obligation: compaction moves bytes, so it invalidates every
+// FunJsonToken value pointer previously yielded from the window. Consume or
+// copy a token's value before the next compaction, then append new bytes at
+// the returned offset.
+uint64_tResult fun_json_compact(FunJsonState *state);
 
 // === Token iteration (Layer 1) ===
 
