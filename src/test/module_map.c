@@ -82,9 +82,13 @@ ModuleMappingArrayResult test_module_map_init(void)
 	{
 		ModuleMapping mapping;
 		mapping.module_name = (String) "stream";
-		mapping.sources[0] = "../../vendor/fundamental/src/stream/stream.c";
-		mapping.sources[1] = "../../vendor/fundamental/arch/stream";
-		mapping.source_count = 2;
+		mapping.sources[0] =
+			"../../vendor/fundamental/src/stream/streamFromFile.c";
+		mapping.sources[1] =
+			"../../vendor/fundamental/src/stream/streamFromMemory.c";
+		mapping.sources[2] =
+			"../../vendor/fundamental/src/stream/streamRead.c";
+		mapping.source_count = 3;
 		fun_array_ModuleMapping_push(&result.value, mapping);
 	}
 

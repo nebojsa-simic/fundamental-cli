@@ -68,6 +68,7 @@ check_file "README.md"
 # -----------------------------------------------------------------------
 echo
 echo "[VENDOR] Copy fundamental into vendor/fundamental"
+rm -rf vendor/fundamental
 mkdir -p vendor
 cp -r "$FUNDAMENTAL_DIR" vendor/fundamental || fail "cp fundamental failed"
 pass "fundamental vendored"

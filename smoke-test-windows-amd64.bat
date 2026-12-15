@@ -85,6 +85,7 @@ if %FAIL% neq 0 exit /b 1
 REM -----------------------------------------------------------------------
 echo.
 echo [VENDOR] Copy fundamental into vendor\fundamental
+if exist vendor\fundamental rmdir /s /q vendor\fundamental
 xcopy /E /I /Y "%FUNDAMENTAL_DIR%" vendor\fundamental\ >nul
 if %ERRORLEVEL% neq 0 (
     echo [FAIL] xcopy fundamental failed
