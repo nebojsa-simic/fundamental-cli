@@ -1,48 +1,90 @@
 #pragma once
 #include "../error/error.h"
 #include "../async/async.h"
-#include "../memory/memory.h"
 #include "../file/file.h"
 
-typedef enum {
-	STREAM_MODE_READ = 0,
-	STREAM_MODE_WRITE = 1,
-	STREAM_MODE_APPEND = 2
-} StreamMode;
+/*
+ * State for a stream over a caller-owned file handle.
+ *
+ * The handle is not owned by the stream: fun_stream_from_file() stores the
+ * pointer, and no stream operation opens, closes, flushes or sizes it. The
+ * offset is the next byte to read; fun_stream_from_file() resets it to zero and
+ * a caller may set it before the first read to resume mid-file.
+ */
+typedef struct FunFileStreamState {
+	FileHandle *handle; // Caller-owned handle; never closed by the stream
+	uint64_t offset; // Next byte to read
+} FunFileStreamState;
 
-#define STREAM_READ_ONLY STREAM_MODE_READ
-#define STREAM_WRITE_ONLY STREAM_MODE_WRITE
-#define STREAM_APPEND_ONLY STREAM_MODE_APPEND
+/*
+ * State for a stream over a caller-owned memory buffer.
+ *
+ * data/length are the whole buffer and are not modified by the stream. offset
+ * is the next byte to deliver; fun_stream_from_memory() resets it to zero.
+ */
+typedef struct FunMemoryStreamState {
+	const void *data; // Caller-owned buffer; NULL is valid when length is 0
+	size_t length; // Buffer length in bytes
+	size_t offset; // Next byte to deliver
+} FunMemoryStreamState;
 
+/*
+ * Provider operations behind a FunStream.
+ *
+ * read() receives the provider state, the caller buffer, its capacity, a byte
+ * count out-parameter and an error out-parameter. It writes *got on success and
+ * sets *error when it returns ASYNC_ERROR. The file and memory providers always
+ * return a terminal status, so awaiting their result never blocks; the status
+ * type keeps room for a future provider that returns ASYNC_PENDING.
+ *
+ * close() releases whatever the provider owns. Both current providers own no
+ * resources, so their close is a no-op; the slot exists for future providers.
+ */
 typedef struct {
-	String file_path; // REQUIRED - Target file path
-	StreamMode mode; // REQUIRED - Stream direction
-	Memory buffer; // REQUIRED - Caller-allocated buffer
-	uint64_t buffer_size; // REQUIRED - Buffer capacity
-	uint64_t current_position; // Status - Current file position
-	uint64_t bytes_processed; // Status - Total bytes handled
-	bool end_of_stream; // Status - Stream completion
-	bool has_data_available; // Status - Data ready for processing
-	void *internal_state; // Internal - Platform-specific state
-} FileStream;
+	AsyncStatus (*read)(void *state, void *dest, size_t capacity, size_t *got,
+						ErrorResult *error);
+	AsyncStatus (*close)(void *state);
+} FunStreamVTable;
 
-DEFINE_RESULT_TYPE(FileStream);
+/* A pull-based stream: a vtable plus the provider state it dispatches on. */
+typedef struct {
+	const FunStreamVTable *vtable;
+	void *state;
+} FunStream;
 
-// Lifecycle operations
-AsyncResult fun_stream_open(String file_path, StreamMode mode, Memory buffer,
-							uint64_t buffer_size, FileMode file_mode);
-AsyncResult fun_stream_create_file_read(String file_path, Memory buffer,
-										uint64_t buffer_size, FileMode mode);
-AsyncResult fun_stream_destroy(FileStream *stream);
-AsyncResult fun_stream_close(FileStream *stream);
+/*
+ * Construct a file-backed stream over an open handle.
+ *
+ * Zeroes state->offset and points out at the file provider. The handle stays
+ * caller-owned: close it with fun_file_close() once the stream is done, and set
+ * state->offset before the first read to resume mid-file. A NULL state, handle
+ * or out is ERROR_CODE_NULL_POINTER; a handle that is not open is
+ * ERROR_CODE_FILE_NOT_OPEN.
+ */
+AsyncResult fun_stream_from_file(FunFileStreamState *state, FileHandle *handle,
+								 FunStream *out);
 
-// I/O operations
-AsyncResult fun_stream_read(FileStream *stream, uint64_t *bytes_read);
-AsyncResult fun_stream_write(FileStream *stream, Memory data,
-							 uint64_t data_size);
+/*
+ * Construct a memory-backed stream over a caller-owned buffer.
+ *
+ * Zeroes state->offset and points out at the memory provider, which copies
+ * synchronously. A NULL state or out, or NULL data with a non-zero length, is
+ * ERROR_CODE_NULL_POINTER; an empty buffer is valid and reads as end of stream.
+ */
+AsyncResult fun_stream_from_memory(FunMemoryStreamState *state,
+								   const void *data, size_t length,
+								   FunStream *out);
 
-// Status and control
-bool fun_stream_can_read(FileStream *stream);
-bool fun_stream_can_write(FileStream *stream, uint64_t requested_size);
-bool fun_stream_is_end_of_stream(FileStream *stream);
-uint64_t fun_stream_current_position(FileStream *stream);
+/*
+ * Read up to capacity bytes into dest and report the count in *got.
+ *
+ * The file and memory providers complete the returned result before it is
+ * returned, so awaiting it never blocks. A short read is not an error and
+ * *got == 0 on a completed read means end of stream. capacity == 0 completes
+ * with *got == 0 without touching the provider. A NULL stream, a NULL dest with
+ * non-zero capacity, or a NULL got is ERROR_CODE_NULL_POINTER; a stream with no
+ * vtable is ERROR_CODE_FILE_NOT_OPEN. Provider failures propagate unchanged.
+ * *got is written only on success.
+ */
+AsyncResult fun_stream_read(FunStream *stream, void *dest, size_t capacity,
+							size_t *got);
