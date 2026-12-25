@@ -12,8 +12,6 @@
 #include "fundamental/crypto/crypto.h"
 #include "fundamental/config/config.h"
 #include "fundamental/file/file.h"
-#include "fundamental/filesystem/filesystem.h"
-#include "fundamental/filesystem/path.h"
 #include "fundamental/memory/memory.h"
 #include "fundamental/async/async.h"
 #include "fundamental/string/string.h"
@@ -68,41 +66,39 @@ size_t fun_tls_parse_pem_roots(const char *pem, size_t pem_len,
 
 static int read_whole_file(const char *path, Memory *out, uint64_t *out_size)
 {
-	char path_buf[512];
-	const char *components[FUN_PATH_MAX_COMPONENTS];
-	_Static_assert(sizeof(components) / sizeof(components[0]) ==
-					   FUN_PATH_MAX_COMPONENTS,
-				   "components must match FUN_PATH_MAX_COMPONENTS");
-	Path parsed = { components, 0, false, FUN_PATH_MAX_COMPONENTS };
+	FileHandle handle = { 0 };
 	uint64_t size = 0;
-	voidResult size_result;
 	MemoryResult mem_result;
-	Read read_req;
-	AsyncResult read_result;
+	size_t total = 0;
+
+	if (fun_error_is_error(fun_async_await_result(
+			fun_file_open(&handle, path, FUN_FILE_READ | FUN_FILE_FOLLOW_LINKS,
+						  FILE_MODE_AUTO),
+			-1)))
+		return -1;
 
 	if (fun_error_is_error(
-			fun_path_from_cstr(path, path_buf, sizeof(path_buf), &parsed)))
+			fun_async_await_result(fun_file_size_of(&handle, &size), -1)) ||
+		size == 0 || size > TLS_PEM_MAX_FILE) {
+		(void)fun_async_await_result(fun_file_close(&handle), -1);
 		return -1;
-	size_result = fun_file_size(parsed, &size);
-	if (fun_error_is_error(size_result.error) || size == 0 ||
-		size > TLS_PEM_MAX_FILE)
-		return -1;
+	}
 
 	mem_result = fun_memory_allocate((size_t)size + 1);
-	if (fun_error_is_error(mem_result.error))
+	if (fun_error_is_error(mem_result.error)) {
+		(void)fun_async_await_result(fun_file_close(&handle), -1);
 		return -1;
+	}
 
-	read_req = (Read){ .file_path = path,
-					   .output = mem_result.value,
-					   .bytes_to_read = size,
-					   .offset = 0,
-					   .mode = FILE_MODE_AUTO };
-	read_result = fun_read_file_in_memory(read_req);
-	fun_async_await(&read_result, -1);
-	if (fun_error_is_error(read_result.error)) {
+	if (fun_error_is_error(fun_async_await_result(
+			fun_file_read_whole(&handle, mem_result.value, &total), -1)) ||
+		(uint64_t)total != size) {
+		(void)fun_async_await_result(fun_file_close(&handle), -1);
 		fun_memory_free(&mem_result.value);
 		return -1;
 	}
+
+	(void)fun_async_await_result(fun_file_close(&handle), -1);
 
 	((uint8_t *)mem_result.value)[size] = '\0';
 	*out = mem_result.value;
