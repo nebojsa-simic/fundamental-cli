@@ -21,25 +21,26 @@ BuildConfig build_config_load(void)
 	config.cpu = (String) "";
 	config.use_nostdlib = 0;
 
-	ConfigResult cfg = fun_config_load((String) "fun", 0, NULL);
-	if (fun_error_is_error(cfg.error)) {
+	Config cfg;
+	if (fun_error_is_error(fun_async_await_result(
+			fun_config_init(&cfg, (String) "fun", 0, NULL), -1))) {
 		return config;
 	}
 
-	String entry = fun_config_get_string_or_default(
-					   &cfg.value, (String) "entry", (String) "")
-					   .value;
-	String flags = fun_config_get_string_or_default(
-					   &cfg.value, (String) "flags", (String) "")
-					   .value;
-	String standard = fun_config_get_string_or_default(
-						  &cfg.value, (String) "standard", (String) "")
-						  .value;
-	String output = fun_config_get_string_or_default(
-						&cfg.value, (String) "output", (String) "")
-						.value;
-	String cpu = fun_config_get_string_or_default(
-					 &cfg.value, (String) "cpu", (String) "avx512")
+	String entry =
+		fun_config_get_string_or_default(&cfg, (String) "entry", (String) "")
+			.value;
+	String flags =
+		fun_config_get_string_or_default(&cfg, (String) "flags", (String) "")
+			.value;
+	String standard =
+		fun_config_get_string_or_default(&cfg, (String) "standard", (String) "")
+			.value;
+	String output =
+		fun_config_get_string_or_default(&cfg, (String) "output", (String) "")
+			.value;
+	String cpu = fun_config_get_string_or_default(&cfg, (String) "cpu",
+												  (String) "avx512")
 					 .value;
 
 	fun_string_copy(entry, entry_buf, sizeof(entry_buf));
@@ -48,7 +49,7 @@ BuildConfig build_config_load(void)
 	fun_string_copy(output, output_buf, sizeof(output_buf));
 	fun_string_copy(cpu, cpu_buf, sizeof(cpu_buf));
 
-	fun_config_destroy(&cfg.value);
+	fun_config_destroy(&cfg);
 
 	config.entry_point = (String)entry_buf;
 	config.flags = (String)flags_buf;

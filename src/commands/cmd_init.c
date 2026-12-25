@@ -158,19 +158,21 @@ static ErrorResult write_file(const char *path, const char *content)
 
 int cmd_init_execute(int argc, const char **argv)
 {
-	ConfigResult cfg = fun_config_load((String) "fun", argc, argv);
+	Config cfg;
+	bool cfg_ok = !fun_error_is_error(fun_async_await_result(
+		fun_config_init(&cfg, (String) "fun", argc, argv), -1));
 	String cpu = (String) "avx512";
-	if (fun_error_is_ok(cfg.error)) {
-		StringResult sr = fun_config_get_string_or_default(
-			&cfg.value, (String) "cpu", (String) "avx512");
+	if (cfg_ok) {
+		StringResult sr = fun_config_get_string_or_default(&cfg, (String) "cpu",
+														   (String) "avx512");
 		cpu = sr.value;
 	}
 
 	if (build_cpu_target_parse(cpu) == BUILD_CPU_INVALID) {
 		fun_console_error_line(
 			"Error: invalid --config:cpu value (expected scalar, avx2, or avx512)");
-		if (fun_error_is_ok(cfg.error))
-			fun_config_destroy(&cfg.value);
+		if (cfg_ok)
+			fun_config_destroy(&cfg);
 		return 1;
 	}
 
@@ -179,8 +181,8 @@ int cmd_init_execute(int argc, const char **argv)
 									   .value = { .stringValue = cpu } } };
 	fun_string_template((String)T_INI, params, 1, ini_buf, sizeof(ini_buf));
 
-	if (fun_error_is_ok(cfg.error))
-		fun_config_destroy(&cfg.value);
+	if (cfg_ok)
+		fun_config_destroy(&cfg);
 
 	fun_console_write_line("Initializing fundamental project...\n");
 

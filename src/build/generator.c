@@ -24,18 +24,19 @@ static size_t path_storage_pos = 0;
  * -------------------------------------------------------------------------- */
 int build_ini_read_name(char *output, size_t output_size)
 {
-	ConfigResult cfg = fun_config_load((String) "fun", 0, NULL);
-	if (fun_error_is_error(cfg.error))
+	Config cfg;
+	if (fun_error_is_error(fun_async_await_result(
+			fun_config_init(&cfg, (String) "fun", 0, NULL), -1)))
 		return 0;
 
-	StringResult name = fun_config_get_string(&cfg.value, (String) "name");
+	StringResult name = fun_config_get_string(&cfg, (String) "name");
 	int found = 0;
 	if (fun_error_is_ok(name.error) && fun_string_length(name.value) > 0) {
 		fun_string_copy(name.value, output, output_size);
 		found = 1;
 	}
 
-	fun_config_destroy(&cfg.value);
+	fun_config_destroy(&cfg);
 	return found;
 }
 
