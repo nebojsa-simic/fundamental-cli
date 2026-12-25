@@ -10,15 +10,23 @@
  * 
  * ## Usage
  * 
+ * Startup is implicit: the arch entry point invokes
+ * fun_startup_run(argc, argv) before cli_main() (hosted __main() invokes
+ * fun_startup_run(0, NULL)), so signal handlers are installed before
+ * cli_main() runs.
+ * 
  * ```c
  * static void app_cleanup(void) {
  *     // Cleanup code here
  * }
  * 
- * int main(void) {
- *     // Register BEFORE fun_startup_run()
+ * int cli_main(int argc, const char **argv) {
+ *     (void)argc;
+ *     (void)argv;
+ *     // Registered after startup/signal-handler install, but before the
+ *     // program's real work (safe for interactive programs). Normal shutdown
+ *     // runs it; Ctrl+C does not invoke handlers registered after startup.
  *     shutdown_register_cleanup(SHUTDOWN_PHASE_APP, app_cleanup);
- *     fun_startup_run();  // Installs signal handlers
  *     // ... program logic
  * }
  * ```
@@ -78,7 +86,14 @@ void fun_shutdown_run(fun_shutdown_type type, int exit_code);
  * Register a cleanup function for shutdown
  * 
  * The handler will be called during shutdown sequence, in reverse phase order.
- * Must be called BEFORE fun_startup_run() to ensure signal handlers are installed.
+ * Startup runs implicitly before cli_main() (arch entry point invokes
+ * fun_startup_run(argc, argv); hosted __main() invokes fun_startup_run(0, NULL))
+ * and installs signal handlers. Registering here therefore happens after
+ * signal-handler install, before the program's real work (safe for interactive
+ * programs). Normal shutdown runs the handler; Ctrl+C does not invoke handlers
+ * registered after startup. Applications that need cleanup on Ctrl+C must
+ * register before startup (for example through a constructor or before an
+ * explicit startup call in their own entry flow).
  * 
  * @param phase Shutdown phase constant (SHUTDOWN_PHASE_*)
  * @param handler Cleanup function to call (no parameters, no return)

@@ -112,20 +112,23 @@ static int read_whole_file(const char *path, Memory *out, uint64_t *out_size)
 
 size_t fun_tls_roots_load(fun_crypto_x509_cert *roots, size_t max_roots)
 {
-	Config cfg = fun_config_get_global();
-	StringResult bundle = fun_config_get_string(&cfg, "tls.ca_bundle");
+	Config *cfg = fun_config_get_global();
+	if (cfg) {
+		StringResult bundle = fun_config_get_string(cfg, "tls.ca_bundle");
 
-	if (fun_error_is_ok(bundle.error) && bundle.value && bundle.value[0]) {
-		Memory file = (Memory)0;
-		uint64_t size = 0;
-		size_t n;
-		if (read_whole_file(bundle.value, &file, &size) == 0) {
-			n = fun_tls_parse_pem_roots((const char *)file, (size_t)size, roots,
-										max_roots);
-			fun_memory_free(&file);
-			return n;
+		if (fun_error_is_ok(bundle.error) && bundle.value && bundle.value[0]) {
+			Memory file = (Memory)0;
+			uint64_t size = 0;
+			size_t n;
+			if (read_whole_file(bundle.value, &file, &size) == 0) {
+				n = fun_tls_parse_pem_roots((const char *)file, (size_t)size,
+											roots, max_roots);
+				fun_memory_free(&file);
+				return n;
+			}
+			/* Configured bundle failed to load: fall through to
+			 * embedded. */
 		}
-		/* Configured bundle failed to load: fall through to embedded. */
 	}
 
 	return fun_tls_default_roots(roots, max_roots);

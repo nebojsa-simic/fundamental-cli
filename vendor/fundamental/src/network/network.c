@@ -17,9 +17,6 @@
 #include "fundamental/tls/tls.h"
 #include "fundamental/timing/timing.h"
 
-/* Global config reference for network init */
-extern Config fun_config_get_global(void);
-
 #define NETWORK_TLS_MAX_ROOTS 32
 #define NETWORK_TLS_RECORD_MAX (TLS_RECORD_HEADER_LEN + TLS_MAX_PLAINTEXT + 64)
 #define NETWORK_TLS_PLAIN_CAP (2 * TLS_MAX_PLAINTEXT)
@@ -475,12 +472,14 @@ static void pool_init(void);
 int fun_network_init(void)
 {
 	/* Read rx_buf_size from [network] config section */
-	Config global_config = fun_config_get_global();
-	int64_tResult rx_size_result = fun_config_get_int_or_default(
-		&global_config, "network.rx_buf_size", NETWORK_RX_BUF_DEFAULT);
+	Config *global_config = fun_config_get_global();
+	if (global_config) {
+		int64_tResult rx_size_result = fun_config_get_int_or_default(
+			global_config, "network.rx_buf_size", NETWORK_RX_BUF_DEFAULT);
 
-	if (fun_error_is_ok(rx_size_result.error)) {
-		g_rx_buf_size = (size_t)rx_size_result.value;
+		if (fun_error_is_ok(rx_size_result.error)) {
+			g_rx_buf_size = (size_t)rx_size_result.value;
+		}
 	}
 
 	/* Initialize connection pool */

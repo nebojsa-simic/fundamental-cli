@@ -2,7 +2,12 @@
 // Provides centralized startup initialization with ordered phases
 
 #include "fundamental/startup/startup.h"
+#include "fundamental/async/async.h"
+#include "fundamental/config/config.h"
 #include "fundamental/console/console.h"
+
+/* Global config instance shared with the config module */
+extern Config g_config;
 
 /*
  * Phase function declarations - implemented by each module
@@ -10,7 +15,6 @@
 extern int fun_platform_init(void);
 extern int fun_memory_init(void);
 extern int fun_filesystem_init(void);
-extern int fun_config_init(void);
 extern int fun_logging_init(void);
 extern int fun_network_init(void);
 
@@ -61,7 +65,7 @@ static void startup_fatal(const char *message)
  * Phases execute: platform → memory → filesystem → config → logging → network
  * Fail-fast behavior: any phase failure (except config/logging) aborts startup.
  */
-void fun_startup_run(void)
+void fun_startup_run(int argc, const char **argv)
 {
 	int result;
 
@@ -88,8 +92,9 @@ void fun_startup_run(void)
 
 	/* Phase 4: Config initialization */
 	STARTUP_TRACE("Config init");
-	result = fun_config_init();
-	if (result != 0) {
+	AsyncResult config_result = fun_config_init(&g_config, NULL, argc, argv);
+	ErrorResult config_error = fun_async_await_result(config_result, -1);
+	if (fun_error_is_error(config_error)) {
 		/* Config failure is non-fatal - will use defaults */
 		STARTUP_TRACE("Config init failed - using defaults");
 	}
@@ -119,11 +124,11 @@ void fun_startup_run(void)
 
 /*
  * __main() - GCC runtime initialization entry point
- * 
+ *
  * Called automatically by GCC-generated code before main().
  * This is the standard mechanism for freestanding environments.
  */
 void __main(void)
 {
-	fun_startup_run();
+	fun_startup_run(0, NULL);
 }

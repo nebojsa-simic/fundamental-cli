@@ -40,6 +40,11 @@ int _start_c(long *sp)
 	/* No C runtime runs here, so install the main thread's TLS block. */
 	sys_arch_prctl(ARCH_SET_FS, (unsigned long)g_main_tls);
 #endif
+	/* Run implicit startup when the startup unit is linked (weak reference). */
+	extern void fun_startup_run(int argc, const char **argv)
+		__attribute__((weak));
+	if (fun_startup_run)
+		fun_startup_run(argc, argv);
 	return cli_main(argc, argv);
 }
 

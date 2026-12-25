@@ -7,13 +7,14 @@
  * Startup Module - Centralized Initialization Framework
  *
  * Provides ordered initialization phases for library modules.
- * All initialization runs via fun_startup_run() called from __main().
+ * All initialization runs via fun_startup_run() called from the arch entry
+ * points before cli_main()/main(), or from __main() for hosted auto-startup.
  *
  * Initialization Order:
  *   Phase 1: Platform  - CPU detection, basic platform info
  *   Phase 2: Memory    - Allocator initialization
  *   Phase 3: Filesystem - Path handling, separators
- *   Phase 4: Config    - Load fun.ini configuration
+ *   Phase 4: Config    - Initialise the global Config (config.h)
  *   Phase 5: Logging   - Initialize logging (uses config)
  *   Phase 6: Network   - Initialize network (uses config)
  *   Phase 7+: Other modules
@@ -98,14 +99,18 @@
 /*
  * Run all startup initialization phases.
  *
- * Called automatically by __main() at program startup.
- * Executes phases 1-7 in order with fail-fast error handling.
+ * The freestanding arch entry points (_start_c on Linux, mainCRTStartup on
+ * Windows) call this through a weak reference before the program's main, so a
+ * binary that does not link src/startup/startup.c skips it. The hosted
+ * __main() shim calls fun_startup_run(0, NULL). Executes phases 1-7 in order;
+ * argc/argv are forwarded to Phase 4 so command-line configuration and
+ * application identity can be read.
  *
  * Example:
- *   // Normally called automatically, but can be called manually:
- *   fun_startup_run();
+ *   // Normally called automatically by the entry point:
+ *   fun_startup_run(argc, argv);
  */
-void fun_startup_run(void);
+void fun_startup_run(int argc, const char **argv);
 
 /*
  * Platform initialization (Phase 1)
@@ -138,14 +143,9 @@ int fun_memory_init(void);
 int fun_filesystem_init(void);
 
 /*
- * Config initialization (Phase 4)
- *
- * Loads configuration from fun.ini.
- * Silent operation - MUST NOT call logging.
- *
- * @return 0 on success, non-zero on failure
+ * Phase 4 calls fun_config_init(&g_config, NULL, argc, argv) from config.h,
+ * which resolves the application identity and keeps failure non-fatal.
  */
-int fun_config_init(void);
 
 /*
  * Logging initialization (Phase 5)

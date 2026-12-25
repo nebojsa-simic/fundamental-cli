@@ -20,7 +20,8 @@ I provide copy-paste examples for configuration management using the Fundamental
 
 | Task | Function | Example |
 |------|----------|---------|
-| Load config | `fun_config_load()` | See below |
+| Init config | `fun_config_init()` | See below |
+| Destroy config | `fun_config_destroy()` | See below |
 | Get string | `fun_config_get_string()` | See below |
 | Get int | `fun_config_get_int()` | See below |
 | Get bool | `fun_config_get_bool()` | See below |
@@ -35,31 +36,51 @@ I provide copy-paste examples for configuration management using the Fundamental
 
 ---
 
-## Task: Load Configuration
+## Task: Initialize Configuration
 
-Load configuration with cascading sources.
+Initialize a caller-owned `Config` with cascading sources.
 
 ```c
 #include "fundamental/config/config.h"
 #include "fundamental/console/console.h"
 
-int config_load_example(int argc, const char **argv)
+int config_init_example(int argc, const char **argv)
 {
-    // Load config (cascade: CLI → env → INI); pass argc/argv to parse --config:
-    ConfigResult config_result = fun_config_load("myapp", argc, argv);
-    if (fun_error_is_error(config_result.error)) {
+    Config config = { 0 };
+
+    // Initialise config (cascade: CLI -> env -> INI); pass argc/argv to parse
+    // --config: and to resolve identity when app_name is NULL.
+    ErrorResult init_error = fun_async_await_result(
+        fun_config_init(&config, "myapp", argc, argv), -1);
+    if (fun_error_is_error(init_error)) {
         fun_console_error_line("Failed to load configuration");
         return 1;
     }
-    Config *config = &config_result.value;
-    
+
     // Use config...
-    
+
     // Cleanup
-    fun_config_destroy(config);
+    fun_config_destroy(&config);
     return 0;
 }
 ```
+
+**App identity and environment prefix:**
+- A non-NULL, non-empty `app_name` is used directly; an empty app name returns
+  `ERROR_CODE_CONFIG_INVALID_APP_NAME`, and a NULL `Config` returns
+  `ERROR_CODE_NULL_POINTER`.
+- A NULL `app_name` resolves identity as `FUNDAMENTAL_APP_NAME`, else
+  `basename(argv[0])` with directory and trailing `.exe` stripped, else no
+  identity. With no identity there is no INI file, no environment prefix, and
+  only `--config:` values are read.
+- The environment prefix uppercases the app name and turns every character not
+  in `[A-Za-z0-9]` into `_` (`fundamental-cli` -> `FUNDAMENTAL_CLI_`). Keys keep
+  the dot-to-underscore uppercase transform.
+- The INI file is loaded through the handle/stream APIs up to
+  `CONFIG_INI_MAX_BYTES` (2 MiB); entries are bounded by `CONFIG_INI_KEY_MAX`
+  (256) and `CONFIG_INI_VALUE_MAX` (2048), overlong key/value lines are ignored
+  whole, and duplicate keys keep the first value silently. A missing INI file
+  yields zero pairs without error.
 
 **What gets loaded:**
 - CLI: `./myapp --config:database.host=localhost`
@@ -235,8 +256,8 @@ StringResult level = fun_config_get_string(config, "logging.level");
 Visit every key/value pair from the INI source. CLI (`--config:...`) and
 environment values are excluded, and iteration order is unspecified.
 
-Keys and values point into the `Config`'s owned buffer: they stay valid until
-`fun_config_destroy()`, so copy anything that must outlive the config.
+Keys and values are owned per-entry copies in the `Config`: they stay valid
+until `fun_config_destroy()`, so copy anything that must outlive the config.
 
 ```c
 #include "fundamental/config/config.h"
@@ -310,14 +331,17 @@ void bump_dependency_version(Config *config)
 **Key Points:**
 - The write never creates the INI file: a missing or deleted file returns
   `ERROR_CODE_CONFIG_INI_NOT_FOUND` and leaves the directory untouched.
-- The last matching line is updated, because duplicate keys resolve last-wins.
+- The last matching line is updated, because the write path rewrites the last
+  occurrence; the reader keeps the first duplicate, so a written value on a
+  duplicated key may not read back until the earlier duplicate is removed.
 - Writing a value that already reads back identically changes nothing.
 - Rejected input (`ERROR_CODE_CONFIG_PARSE_ERROR`): empty or whitespace-padded
   keys, a key containing `=` or CR/LF or starting with `;`/`#`, and values with
   leading/trailing space or tab or CR/LF.
-- A file or result larger than `CONFIG_INI_BUFFER_SIZE` fails with
-  `ERROR_CODE_BUFFER_TOO_SMALL` and is left byte-identical.
-- The in-memory snapshot is stale after a write: call `fun_config_load()` again
+- A file or result larger than `CONFIG_INI_BUFFER_SIZE` (64 KiB) fails with
+  `ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE` (distinct from
+  `ERROR_CODE_BUFFER_TOO_SMALL`) and is left byte-identical.
+- The in-memory snapshot is stale after a write: call `fun_config_init()` again
   to observe the new value.
 - No fsync: success means the bytes reached the operating system.
 
@@ -333,34 +357,35 @@ void bump_dependency_version(Config *config)
 
 int main(int argc, const char **argv)
 {
-    // Load configuration (CLI args are optional; pass 0/NULL to skip)
-    ConfigResult config_result = fun_config_load("myapp", argc, argv);
-    if (fun_error_is_error(config_result.error)) {
+    // Initialise configuration (CLI args are optional; pass 0/NULL to skip)
+    Config config = { 0 };
+    ErrorResult init_error = fun_async_await_result(
+        fun_config_init(&config, "myapp", argc, argv), -1);
+    if (fun_error_is_error(init_error)) {
         fun_console_error_line("Failed to load configuration");
         return 1;
     }
-    Config *config = &config_result.value;
-    
+
     // Required config - must exist
-    StringResult host_result = fun_config_get_string(config, "database.host");
+    StringResult host_result = fun_config_get_string(&config, "database.host");
     if (fun_error_is_error(host_result.error)) {
         fun_console_error_line("ERROR: database.host is required");
         fun_console_error_line("Set via: --config:database.host=VALUE");
         fun_console_error_line("     or: export MYAPP_DATABASE_HOST=VALUE");
         fun_console_error_line("     or: add database.host=VALUE to myapp.ini");
-        fun_config_destroy(config);
+        fun_config_destroy(&config);
         return 1;
     }
-    
+
     // Optional config with defaults
-    int64_t port = fun_config_get_int_or_default(config, "database.port", 5432);
-    bool debug = fun_config_get_bool_or_default(config, "debug.enabled", false);
-    int64_t timeout = fun_config_get_int_or_default(config, "database.timeout", 30);
-    
+    int64_t port = fun_config_get_int_or_default(&config, "database.port", 5432);
+    bool debug = fun_config_get_bool_or_default(&config, "debug.enabled", false);
+    int64_t timeout = fun_config_get_int_or_default(&config, "database.timeout", 30);
+
     // Build connection string
     MemoryResult mem_result = fun_memory_allocate(256);
     if (fun_error_is_error(mem_result.error)) {
-        fun_config_destroy(config);
+        fun_config_destroy(&config);
         return 1;
     }
     char *connection_string = (char *)mem_result.value;
@@ -388,8 +413,8 @@ int main(int argc, const char **argv)
     
     // Cleanup
     fun_memory_free(&mem_result.value);
-    fun_config_destroy(config);
-    
+    fun_config_destroy(&config);
+
     return 0;
 }
 ```

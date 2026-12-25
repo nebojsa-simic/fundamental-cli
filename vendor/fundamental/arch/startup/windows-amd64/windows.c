@@ -113,6 +113,12 @@ void mainCRTStartup(void)
 
 	g_argv[g_argc] = NULL;
 
+	// Run implicit startup when the startup unit is linked (weak reference)
+	extern void fun_startup_run(int argc, const char **argv)
+		__attribute__((weak));
+	if (fun_startup_run)
+		fun_startup_run(g_argc, (const char **)g_argv);
+
 	// Call user's main with parsed arguments
 	extern int cli_main(int argc, const char **argv);
 	int result = cli_main(g_argc, (const char **)g_argv);

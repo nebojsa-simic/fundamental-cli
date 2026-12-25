@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "../async/async.h"
 #include "../error/error.h"
 #include "../hashmap/hashmap.h"
 #include "../memory/memory.h"
@@ -29,15 +30,16 @@
  *              server.port = 5432
  *
  * Usage example:
- *   ConfigResult cfg = fun_config_load("myapp", argc, argv);
- *   if (fun_error_is_error(cfg.error)) { return 1; }
+ *   Config cfg = { 0 };
+ *   AsyncResult init = fun_config_init(&cfg, "myapp", argc, argv);
+ *   if (fun_error_is_error(fun_async_await_result(init, -1))) { return 1; }
  *
- *   StringResult host = fun_config_get_string(&cfg.value, "database.host");
+ *   StringResult host = fun_config_get_string(&cfg, "database.host");
  *   if (fun_error_is_ok(host.error)) { use(host.value); }
  *
- *   int64_t port = fun_config_get_int_or_default(&cfg.value, "server.port", 8080).value;
+ *   int64_t port = fun_config_get_int_or_default(&cfg, "server.port", 8080).value;
  *
- *   fun_config_destroy(&cfg.value);
+ *   fun_config_destroy(&cfg);
  *
  * Boolean values: "true"/"false", "1"/"0", "yes"/"no" (case-insensitive)
  * Integer values: decimal integers, negative integers supported
@@ -46,6 +48,16 @@
 
 /* Buffer size limits */
 #define CONFIG_APP_NAME_MAX 256
+/* Per-entry INI bounds; an overlong key or value ignores the whole line. */
+#define CONFIG_INI_KEY_MAX 256
+#define CONFIG_INI_VALUE_MAX 2048
+/* Per-line carry buffer: key + value + '=' + CRLF + 64 bytes slack. */
+#define CONFIG_INI_LINE_MAX \
+	(CONFIG_INI_KEY_MAX + CONFIG_INI_VALUE_MAX + 1 + 2 + 64)
+/* Total parsed INI bytes bound (2 MiB). */
+#define CONFIG_INI_MAX_BYTES (2u * 1024u * 1024u)
+/* fun_config_set_ini() rewrite cap (64 KiB); larger files/results report
+ * ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE. */
 #define CONFIG_INI_BUFFER_SIZE 65536
 #define CONFIG_CLI_POOL_SIZE 8192
 #define CONFIG_ENV_POOL_SIZE 8192
@@ -60,24 +72,19 @@ typedef struct {
 	char app_name_buf[CONFIG_APP_NAME_MAX]; /* Owned copy of app name */
 	char ini_path_buf[CONFIG_PATH_MAX]; /* Owned copy of resolved INI path */
 	HashMap cli_map; /* CLI args key→value */
-	HashMap ini_map; /* INI file key→value */
+	HashMap ini_map; /* INI file key→value (owned per-entry copies) */
 	HashMap env_map; /* Env var cache key→value */
 	Memory cli_pool; /* Pool for CLI string copies */
 	size_t cli_pool_used; /* Bytes used in cli_pool */
-	Memory ini_buffer; /* INI file content (owned) */
 	Memory env_pool; /* Pool for env string copies */
 	size_t env_pool_used; /* Bytes used in env_pool */
 	bool cli_map_valid;
 	bool ini_map_valid;
 	bool env_map_valid;
 	bool cli_pool_valid;
-	bool ini_buffer_valid;
-	bool ini_path_valid; /* ini_path_buf was captured at load */
+	bool ini_path_valid; /* ini_path_buf was captured at init */
 	bool env_pool_valid;
 } Config;
-
-/* Result type for Config */
-DEFINE_RESULT_TYPE(Config);
 
 /* Result type for String values */
 #ifndef STRING_RESULT_DEFINED
@@ -86,25 +93,50 @@ DEFINE_RESULT_TYPE(String);
 #endif
 
 /*
- * Load configuration from all sources.
+ * Initialise a caller-owned Config from CLI, environment and INI sources.
  *
- * Loads CLI args, environment variables, and INI file (if it exists).
- * The INI file is located at {exe_dir}/{app_name}.ini.
- * A missing INI file is not an error.
+ * The Config is zero-initialised on entry and any partial state is released on
+ * failure. The caller owns the Config and releases it with
+ * fun_config_destroy(). Sources cascade CLI -> environment -> INI.
  *
- * @param app_name  Application name for env prefix (e.g., "myapp" → MYAPP_).
- *                  Must not be NULL or empty. A name containing '/', '\' or
- *                  ':' is still read as before but is never used as a write
- *                  target by fun_config_set_ini().
+ * Application identity:
+ * - A non-NULL, non-empty app_name is used directly.
+ * - An empty app_name is ERROR_CODE_CONFIG_INVALID_APP_NAME.
+ * - A NULL app_name triggers identity resolution: FUNDAMENTAL_APP_NAME wins,
+ *   else basename(argv[0]) with any directory and a trailing ".exe" stripped,
+ *   else no identity. The basename step is skipped without dereferencing argv
+ *   when argv is NULL, argc is 0, or argv[0] is NULL or empty. With no identity
+ *   no INI file is loaded and no environment prefix is used; only --config:
+ *   command-line values are read.
+ *
+ * The environment prefix is the app name uppercased with every character not
+ * in [A-Za-z0-9] replaced by '_' (e.g. "fundamental-cli" -> FUNDAMENTAL_CLI_);
+ * keys keep the dot-to-underscore uppercase transform.
+ *
+ * The INI file is located at {exe_dir}/{app_name}.ini and is read eagerly and
+ * without a 64 KiB cap through the file-handle/stream APIs (no stat/lseek size
+ * probe), up to CONFIG_INI_MAX_BYTES total payload bytes. Entry bounds are
+ * CONFIG_INI_KEY_MAX and CONFIG_INI_VALUE_MAX; a key or value longer than its
+ * bound makes the whole line ignored, and a line longer than
+ * CONFIG_INI_LINE_MAX is ignored and the lexer resynchronises at the next line
+ * ending. Duplicate keys silently keep the first value. A missing INI file, a
+ * link or a non-regular INI path is treated as absent and yields zero INI pairs;
+ * an open/read failure (for example permission denial or a refused platform I/O
+ * ring) is reported as an initialisation failure.
+ *
+ * @param config    Caller-owned Config to initialise (must not be NULL).
+ * @param app_name  Application name, or NULL to resolve identity (see above).
  * @param argc      Argument count (pass 0 to skip CLI parsing).
  * @param argv      Argument vector (pass NULL to skip CLI parsing).
  *
- * @return ConfigResult.value on success, error on NULL/empty app_name.
- *         Error codes: ERROR_CODE_NULL_POINTER,
- *                      ERROR_CODE_CONFIG_INVALID_APP_NAME
+ * @return AsyncResult reporting completion through its terminal status.
+ *         Error codes: ERROR_CODE_NULL_POINTER (NULL config),
+ *                      ERROR_CODE_CONFIG_INVALID_APP_NAME (empty app_name),
+ *                      file/stream errors on INI open/read failure,
+ *                      memory allocation errors.
  */
-CanReturnError(Config)
-	fun_config_load(String app_name, int argc, const char **argv);
+AsyncResult fun_config_init(Config *config, String app_name, int argc,
+							const char **argv);
 
 /*
  * Get string value by key using cascade: CLI → env → INI.
@@ -196,8 +228,10 @@ boolResult fun_config_has(Config *config, String key);
  *
  * Updates the last line whose key matches exactly, or appends a new
  * "key = value" line when no line matches. Matching is by exact key after
- * trimming, so "fundamental" does not match "fundamental_extra". Duplicate
- * keys follow the reader: the last occurrence wins and is the one rewritten.
+ * trimming, so "fundamental" does not match "fundamental_extra". The last
+ * matching occurrence is the one rewritten; the reader keeps the first
+ * duplicate value, so a value written to a duplicated key may not read back
+ * until the earlier duplicate is removed.
  *
  * Only the value token changes. Leading indentation, spacing around '=', a
  * trailing empty value span, trailing spaces and tabs, whole-line comments,
@@ -212,33 +246,32 @@ boolResult fun_config_has(Config *config, String key);
  * CR/LF, or beginning with ';' or '#'.
  *
  * The INI file is never created. A file that is missing now, was missing at
- * load, was deleted after load, or was deleted before the write fails with
- * ERROR_CODE_CONFIG_INI_NOT_FOUND. A path that is a symbolic link, junction or
- * other reparse point, or that is not a regular file (directory, FIFO, device),
- * is refused the same way, so a file swapped for a link after load is never
- * written through and a non-regular target can never block the call.
- * fun_config_load() applies the same rule to reads: an INI path that is a
- * link or a non-regular file is treated as absent. App names containing '/',
- * '\' or ':' keep the read behaviour but never become a write target: the
- * write reports ERROR_CODE_CONFIG_INI_NOT_FOUND. A file or rewritten result
- * larger than CONFIG_INI_BUFFER_SIZE fails with ERROR_CODE_BUFFER_TOO_SMALL
- * and is left untouched; a file that changes size during the call fails rather
- * than being truncated. Any failure detected before the platform write leaves
- * the file byte-identical; a failure inside the platform write can leave it
- * partially written (no atomic replacement; on Linux the platform write
- * truncates on open, so a failure there can leave the file empty). The write
- * does not fsync.
+ * init, was deleted after init, or was deleted before the write fails with
+ * ERROR_CODE_CONFIG_INI_NOT_FOUND, as does a path that is a symbolic link or
+ * other reparse point, so a file swapped for a link after load is never written
+ * through. A non-regular target (directory, FIFO, device) or any other
+ * open/read/write failure reports ERROR_CODE_CONFIG_INI_WRITE_FAILED and can
+ * never block the call. fun_config_init() treats a link or non-regular INI
+ * path as absent on read. App names containing '/', '\' or ':' are not used as
+ * an INI read or write target: no INI is loaded and the write reports
+ * ERROR_CODE_CONFIG_INI_NOT_FOUND. A file or rewritten result larger than
+ * CONFIG_INI_BUFFER_SIZE (64 KiB) fails with
+ * ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE (distinct from
+ * ERROR_CODE_BUFFER_TOO_SMALL) and is left untouched. Any failure detected
+ * before the write leaves the file byte-identical; a failure during the write
+ * can leave it partially written (no atomic replacement; the file is truncated
+ * on the write open, so a failure there can leave it empty). The write does
+ * not fsync.
  *
- * Value limits are silent: an INI file larger than CONFIG_INI_BUFFER_SIZE is
- * parsed as its first CONFIG_INI_BUFFER_SIZE bytes, an environment value
- * longer than the 1024-byte lookup buffer is truncated on Linux (Windows
- * reports the key as not found), and the Linux /proc/self/environ fallback
- * sees only the first 64 KiB of the process environment block. Callers that
- * must reject over-long values have to validate the returned string length
- * themselves.
+ * Value limits are silent: an environment value longer than the 1024-byte
+ * lookup buffer is truncated on Linux (Windows reports the key as not found),
+ * and the Linux /proc/self/environ fallback sees only the first 64 KiB of the
+ * process environment block. INI entry bounds are documented on
+ * fun_config_init(). Callers that must reject over-long values have to validate
+ * the returned string length themselves.
  *
  * This does not refresh the Config: accessors keep returning the values read by
- * fun_config_load() until the caller loads the configuration again.
+ * fun_config_init() until the caller initialises the configuration again.
  *
  * @param config  Pointer to Config (must not be NULL).
  * @param key     Key to persist (must not be NULL).
@@ -249,7 +282,7 @@ boolResult fun_config_has(Config *config, String key);
  *         Error codes: ERROR_CODE_NULL_POINTER,
  *                      ERROR_CODE_CONFIG_PARSE_ERROR,
  *                      ERROR_CODE_CONFIG_INI_NOT_FOUND,
- *                      ERROR_CODE_BUFFER_TOO_SMALL,
+ *                      ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE,
  *                      ERROR_CODE_CONFIG_INI_WRITE_FAILED,
  *                      memory allocation errors
  */
@@ -304,14 +337,13 @@ voidResult fun_config_destroy(Config *config);
 /*
  * Get the global config instance.
  *
- * Returns a shallow copy of the global Config struct initialized by
- * fun_config_init(). Only valid after fun_config_init() has been called during
- * startup. The copy shares the global maps and buffers: do not modify it and
- * do NOT pass it to fun_config_destroy() (that frees the global's storage).
+ * Returns a pointer to the global Config initialised by startup Phase 4, or
+ * NULL before that initialisation has succeeded. Do not pass the returned
+ * pointer to fun_config_destroy() (that frees the global's storage).
  * Read-only access, including fun_config_for_each_ini(), is safe.
  *
- * @return Config struct copy
+ * @return Pointer to the global Config, or NULL before init
  */
-Config fun_config_get_global(void);
+Config *fun_config_get_global(void);
 
 #endif /* LIBRARY_CONFIG_H */

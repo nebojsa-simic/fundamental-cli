@@ -7,7 +7,7 @@ metadata:
   author: fundamental-library
   version: "1.0"
   category: file-operations
-  related: fundamental-memory, fundamental-directory, fundamental-stream
+  related: fundamental-memory, fundamental-directory
 ---
 
 # Fundamental Library - File I/O Skill
@@ -30,7 +30,8 @@ I provide copy-paste examples for file operations using the Fundamental Library.
 | Flush to storage | `fun_file_flush()` | See below |
 | Close a handle | `fun_file_close()` | See below |
 | Check exists | `fun_file_exists()` | See below |
-| Stream read | `fun_stream_create_file_read()` | See fundamental-stream |
+| Stream read | `fun_stream_from_file()` + `fun_stream_read()` | See below |
+| Memory stream | `fun_stream_from_memory()` | See below |
 
 **See Also:** [fundamental-memory](fundamental-memory.md) for allocation patterns, [fundamental-directory](fundamental-directory.md) for directory operations
 
@@ -335,64 +336,63 @@ int append_file_example(void)
 
 ## Task: Stream-Based File Reading (Large Files)
 
-For files larger than available memory, use streaming.
+For files larger than available memory, wrap a caller-owned `FileHandle` in a
+pull-based `FunStream` and read in chunks.
 
 ```c
-#include "stream/stream.h"
-#include "memory/memory.h"
-#include "console/console.h"
+#include "fundamental/stream/stream.h"
+#include "fundamental/file/file.h"
+#include "fundamental/console/console.h"
 
 int stream_read_example(void)
 {
-    // STEP 1: Allocate buffer for stream
-    MemoryResult mem_result = fun_memory_allocate(4096);
-    if (fun_error_is_error(mem_result.error)) {
-        return 1;
-    }
-    
-    // STEP 2: Create file stream
-    AsyncResult open_result = fun_stream_create_file_read(
-        "large_file.txt",
-        mem_result.value,
-        4096,  // Buffer size
-        FILE_MODE_STANDARD
-    );
-    fun_async_await(&open_result, -1);
-    
-    if (open_result.status == ASYNC_ERROR) {
+    // STEP 1: Open the file into a caller-owned handle
+    FileHandle handle = { 0 };
+    if (fun_error_is_error(fun_async_await_result(
+            fun_file_open(&handle, "large_file.txt", FUN_FILE_READ,
+                          FILE_MODE_AUTO),
+            -1))) {
         fun_console_error_line("Failed to open file");
-        fun_memory_free(&mem_result.value);
         return 1;
     }
-    
-    FileStream *stream = (FileStream *)open_result.state;
-    
-    // STEP 3: Read in chunks
-    while (fun_stream_can_read(stream)) {
-        uint64_t bytes_read;
-        AsyncResult read_result = fun_stream_read(stream, &bytes_read);
-        fun_async_await(&read_result, -1);
-        
-        if (read_result.status == ASYNC_ERROR) {
-            break;
-        }
-        
-        // Process chunk (buffer contains bytes_read bytes)
-        // ... process data ...
+
+    // STEP 2: Wrap the handle in a file stream
+    FunFileStreamState state = { 0 };
+    FunStream stream = { 0 };
+    if (fun_error_is_error(fun_async_await_result(
+            fun_stream_from_file(&state, &handle, &stream), -1))) {
+        (void)fun_async_await_result(fun_file_close(&handle), -1);
+        fun_console_error_line("Failed to create stream");
+        return 1;
     }
-    
-    // STEP 4: Cleanup
-    fun_stream_destroy(stream);
-    fun_memory_free(&mem_result.value);
-    
+
+    // STEP 3: Pull chunks until EOF (got == 0)
+    char chunk[4096];
+    size_t got = 0;
+    for (;;) {
+        if (fun_error_is_error(fun_async_await_result(
+                fun_stream_read(&stream, chunk, sizeof chunk, &got), -1)))
+            break;      // read error
+        if (got == 0)
+            break;      // EOF
+        // Process chunk (got bytes)
+    }
+
+    // STEP 4: Close the handle (the stream owns no resources)
+    (void)fun_async_await_result(fun_file_close(&handle), -1);
     return 0;
 }
 ```
 
 **Key Points:**
-- Use for files too large to fit in memory
-- Process data in chunks (4096 bytes in this example)
-- Must destroy stream AND free buffer
+- The file stream is non-owning: it wraps a caller-owned `FileHandle` and never
+  opens, closes, flushes or sizes it.
+- Pull-based: each `fun_stream_read` fills a caller buffer and advances the
+  stream's own offset. `got == 0` on a completed read is EOF; a short read
+  (`got < capacity`) is not an error.
+- A memory provider is available for buffers: `fun_stream_from_memory(&state,
+  data, length, &stream)` reads synchronously with `fun_memory_copy`.
+- Two streams over one handle at different offsets do not interfere.
 
 ---
 
@@ -494,5 +494,4 @@ fun_memory_free(&r.value);
 
 - **[fundamental-memory.md](fundamental-memory.md)** - Memory allocation patterns
 - **[fundamental-directory.md](fundamental-directory.md)** - Directory operations
-- **[fundamental-stream.md](fundamental-stream.md)** - Stream-based I/O
 - **[file/file.h](../../include/file/file.h)** - Complete API reference

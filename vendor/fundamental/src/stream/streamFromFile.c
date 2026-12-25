@@ -51,7 +51,10 @@ static AsyncStatus file_stream_read(void *state, void *dest, size_t capacity,
 		return ASYNC_ERROR;
 	}
 
-	file_state->offset += (uint64_t)*got;
+	if ((uint64_t)*got > UINT64_MAX - file_state->offset)
+		file_state->offset = UINT64_MAX;
+	else
+		file_state->offset += (uint64_t)*got;
 	return ASYNC_COMPLETED;
 }
 
