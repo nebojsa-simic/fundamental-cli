@@ -368,19 +368,38 @@ void bump_dependency_version(Config *config)
 **Key Points:**
 - The write never creates the INI file: a missing or deleted file returns
   `ERROR_CODE_CONFIG_INI_NOT_FOUND` and leaves the directory untouched.
-- The last matching line is updated, because the write path rewrites the last
-  occurrence; the reader keeps the first duplicate, so a written value on a
-  duplicated key may not read back until the earlier duplicate is removed.
-- Writing a value that already reads back identically changes nothing.
+- Writes are streamed and atomic: the source is transformed in 4 KiB chunks
+  into an exclusively created same-directory temporary file
+  (`.funi-<pid>-<attempt>.tmp`, up to 64 attempts), flushed, and atomically
+  substituted for the target. There is no 64 KiB write cap; files and results
+  larger than `CONFIG_INI_MAX_BYTES` (2 MiB, the read/parse cap) can still be
+  written.
+- Every matching line is updated when a key is duplicated, so the written value
+  reads back through the reader's first-wins semantics. Only differing raw
+  value tokens change; formatting, comments, line endings and bytes after a
+  NUL are preserved. Writing a value that already reads back identically is a
+  no-op (no temporary file, no directory write permission needed).
+- Write matching uses raw line rules, not the reader's key/value/line bounds:
+  overlong-key lines stay reader-invisible but can still be rewritten; an
+  overlong value/line shortened within bounds may become readable.
+- A changed write requires write permission on the target's directory. A
+  temporary path whose directory prefix plus the attempt's actual basename
+  reaches `CONFIG_INI_PATH_MAX` (260) is rejected with
+  `ERROR_CODE_CONFIG_INI_WRITE_FAILED` on every platform.
 - Rejected input (`ERROR_CODE_CONFIG_PARSE_ERROR`): empty or whitespace-padded
   keys, a key containing `=` or CR/LF or starting with `;`/`#`, and values with
   leading/trailing space or tab or CR/LF.
-- A file or result larger than `CONFIG_INI_BUFFER_SIZE` (64 KiB) fails with
-  `ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE` (distinct from
-  `ERROR_CODE_BUFFER_TOO_SMALL`) and is left byte-identical.
+- Failures before replacement leave the target byte-identical and remove the
+  temporary file. Windows uses `ReplaceFileW` (preserving attributes and ACLs).
+  Linux preserves the target's `st_mode & 07777` bits and best-effort `fchown`
+  (an unprivileged replacement changes owner to the caller), fsyncs the
+  temporary file before rename and the target directory after rename.
+  Unsupported directory-sync errors (`EINVAL`, `ENOTSUP`/`EOPNOTSUPP`,
+  `ENOSYS`) are tolerated; other sync errors report
+  `ERROR_CODE_CONFIG_INI_WRITE_FAILED` even though the target already holds the
+  complete rewritten file, and retrying is a no-op that does not sync again.
 - The in-memory snapshot is stale after a write: call `fun_config_init()` again
   to observe the new value.
-- No fsync: success means the bytes reached the operating system.
 
 ---
 

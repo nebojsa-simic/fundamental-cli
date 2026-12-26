@@ -191,6 +191,67 @@ bool file_size_known(FileHandle *h, uint64_t *size)
 	return true;
 }
 
+ErrorResult file_handle_identity(FileHandle *h, FileHandleIdentity *out)
+{
+	if (!h || !out)
+		return ERROR_RESULT_NULL_POINTER;
+	if (!h->is_open)
+		return ERROR_RESULT_FILE_NOT_OPEN;
+
+	HANDLE native = (HANDLE)h->native_handle;
+	if (GetFileType(native) != FILE_TYPE_DISK)
+		return ERROR_RESULT_FILE_NOT_REGULAR;
+
+	BY_HANDLE_FILE_INFORMATION info;
+	if (!GetFileInformationByHandle(native, &info))
+		return file_io_error_from_win32(GetLastError(),
+										"Failed to query file information");
+	if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+		return ERROR_RESULT_FILE_NOT_REGULAR;
+
+	*out = (FileHandleIdentity){ 0 };
+	out->volume_serial = (uint32_t)info.dwVolumeSerialNumber;
+	out->file_index = ((uint64_t)info.nFileIndexHigh << 32) |
+					  (uint64_t)info.nFileIndexLow;
+	out->has_posix_metadata = false;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+ErrorResult file_handle_native(FileHandle *h, intptr_t *out)
+{
+	if (!h || !out)
+		return ERROR_RESULT_NULL_POINTER;
+	if (!h->is_open)
+		return ERROR_RESULT_FILE_NOT_OPEN;
+	*out = h->native_handle;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+#ifdef FUN_INI_TEST_SEAMS
+ErrorResult file_handle_directory_identity(const char *path,
+										   FileHandleIdentity *out)
+{
+	if (!path || !out)
+		return ERROR_RESULT_NULL_POINTER;
+	wchar_t wide_path[MAX_PATH];
+	if (!file_handle_wide_path(path, wide_path, MAX_PATH))
+		return file_error_from_win32(GetLastError(), "Path conversion failed");
+	HANDLE native =
+		CreateFileW(wide_path, FILE_READ_ATTRIBUTES,
+					FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+					NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (native == INVALID_HANDLE_VALUE)
+		return file_open_error_win32_code(GetLastError(), path,
+										  "Failed to open directory handle");
+	FileHandle handle = { 0 };
+	handle.is_open = true;
+	handle.native_handle = (intptr_t)native;
+	ErrorResult err = file_handle_identity(&handle, out);
+	CloseHandle(native);
+	return err;
+}
+#endif
+
 ErrorResult file_close_handle(FileHandle *h)
 {
 	if (!h)

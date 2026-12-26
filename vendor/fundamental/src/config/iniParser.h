@@ -46,12 +46,6 @@ bool ini_lexer_next(IniLexer *lexer, const char **key, const char **value);
 ErrorResult fun_ini_parse(char *content, size_t content_len,
 						  HashMap *out_pairs);
 
-/* Replace or append one key in pristine INI text (write path). */
-ErrorResult fun_ini_set_line(char *content, size_t content_len, size_t capacity,
-							 const char *key, const char *value,
-							 size_t *out_len, bool *out_changed,
-							 bool *out_updated);
-
 /* Hash/equals for char** string keys (defined in config.c). */
 uint64_t config_map_hash_string(const void *key);
 bool config_map_equals_string(const void *k1, const void *k2);

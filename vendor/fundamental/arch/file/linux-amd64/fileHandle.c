@@ -190,6 +190,31 @@ bool file_size_known(FileHandle *h, uint64_t *size)
 	return true;
 }
 
+ErrorResult file_handle_identity(FileHandle *h, FileHandleIdentity *out)
+{
+	if (!h || !out)
+		return ERROR_RESULT_NULL_POINTER;
+	if (!h->is_open)
+		return ERROR_RESULT_FILE_NOT_OPEN;
+
+	struct stat file_stat;
+	long stat_result =
+		syscall2(SYS_fstat, (long)h->native_handle, (long)&file_stat);
+	if (stat_result < 0)
+		return file_io_error_from_errno(-stat_result, "Failed to stat file");
+	if (!ARCH_IS_REGULAR(file_stat.st_mode))
+		return ERROR_RESULT_FILE_NOT_REGULAR;
+
+	*out = (FileHandleIdentity){ 0 };
+	out->dev = (uint64_t)file_stat.st_dev;
+	out->ino = (uint64_t)file_stat.st_ino;
+	out->mode = (uint32_t)(file_stat.st_mode & 07777u);
+	out->uid = (uint32_t)file_stat.st_uid;
+	out->gid = (uint32_t)file_stat.st_gid;
+	out->has_posix_metadata = true;
+	return ERROR_RESULT_NO_ERROR;
+}
+
 ErrorResult file_close_handle(FileHandle *h)
 {
 	if (!h)

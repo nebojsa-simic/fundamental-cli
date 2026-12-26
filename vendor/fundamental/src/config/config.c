@@ -22,6 +22,7 @@
 #include "configInternal.h"
 #include "configPlatformEnv.h"
 #include "iniParser.h"
+#include "iniWriter.h"
 
 /* Global config instance for startup Phase 4 */
 Config g_config;
@@ -1068,45 +1069,6 @@ boolResult fun_config_has(Config *config, String key)
  * fun_config_set_ini
  * ------------------------------------------------------------------ */
 
-static bool cfg_is_blank(char c)
-{
-	/* Keep in sync with set_is_blank() in iniParser.c */
-	return c == ' ' || c == '\t';
-}
-
-/* Can the dialect represent this key on a line it would parse back? */
-static bool cfg_key_is_writable(const char *key)
-{
-	size_t len = cfg_strlen(key);
-	if (len == 0 || cfg_is_blank(key[0]) || cfg_is_blank(key[len - 1]))
-		return false;
-
-	/* A key starting with a comment marker would be read as a comment */
-	if (key[0] == ';' || key[0] == '#')
-		return false;
-
-	for (size_t i = 0; i < len; i++) {
-		char c = key[i];
-		if (c == '=' || c == '\r' || c == '\n')
-			return false;
-	}
-	return true;
-}
-
-/* The reader trims surrounding blanks, so they cannot round-trip */
-static bool cfg_value_is_writable(const char *value)
-{
-	size_t len = cfg_strlen(value);
-	if (len > 0 && (cfg_is_blank(value[0]) || cfg_is_blank(value[len - 1])))
-		return false;
-
-	for (size_t i = 0; i < len; i++) {
-		if (value[i] == '\r' || value[i] == '\n')
-			return false;
-	}
-	return true;
-}
-
 /* The INI file is one path component next to the executable. A name carrying
  * a separator or a drive/stream marker must never become a read or write
  * target. */
@@ -1125,127 +1087,8 @@ static bool cfg_app_name_is_single_component(const char *app_name)
 
 boolResult fun_config_set_ini(Config *config, String key, String value)
 {
-	boolResult result;
-	result.value = false;
-	result.error = ERROR_RESULT_NO_ERROR;
-
-	if (!config || !key || !value) {
-		result.error = ERROR_RESULT_NULL_POINTER;
-		return result;
-	}
-
-	if (!cfg_key_is_writable(key) || !cfg_value_is_writable(value)) {
-		result.error = ERROR_RESULT_CONFIG_PARSE_ERROR;
-		return result;
-	}
-
-	/* Never guess a path: a Config loaded without one has no file to write */
-	if (!config->ini_path_valid) {
-		result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
-		return result;
-	}
-
-	MemoryResult buffer_alloc = fun_memory_allocate(CONFIG_INI_BUFFER_SIZE + 1);
-	if (fun_error_is_error(buffer_alloc.error)) {
-		result.error = buffer_alloc.error;
-		return result;
-	}
-	Memory buffer = buffer_alloc.value;
-
-	FileHandle read_handle = { 0 };
-	ErrorResult open_err =
-		fun_async_await_result(fun_file_open(&read_handle, config->ini_path_buf,
-											 FUN_FILE_READ, FILE_MODE_AUTO),
-							   -1);
-	if (fun_error_is_error(open_err)) {
-		result.error = (open_err.code == ERROR_CODE_FILE_NOT_FOUND ||
-						open_err.code == ERROR_CODE_PATH_INVALID) ?
-						   ERROR_RESULT_CONFIG_INI_NOT_FOUND :
-						   ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
-		fun_memory_free(&buffer);
-		return result;
-	}
-
-	size_t bytes_read = 0;
-	ErrorResult read_err = fun_async_await_result(
-		fun_file_read_whole(&read_handle, buffer, &bytes_read), -1);
-	ErrorResult close_read =
-		fun_async_await_result(fun_file_close(&read_handle), -1);
-	if (fun_error_is_ok(read_err) && fun_error_is_error(close_read))
-		read_err = close_read;
-
-	if (fun_error_is_error(read_err)) {
-		if (read_err.code == ERROR_CODE_BUFFER_TOO_SMALL)
-			result.error = ERROR_RESULT_CONFIG_INI_WRITE_TOO_LARGE;
-		else if (read_err.code == ERROR_CODE_FILE_NOT_FOUND ||
-				 read_err.code == ERROR_CODE_PATH_INVALID)
-			result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
-		else
-			result.error = ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
-		fun_memory_free(&buffer);
-		return result;
-	}
-	if (bytes_read > CONFIG_INI_BUFFER_SIZE) {
-		result.error = ERROR_RESULT_CONFIG_INI_WRITE_TOO_LARGE;
-		fun_memory_free(&buffer);
-		return result;
-	}
-
-	size_t out_len = 0;
-	bool changed = false;
-	bool updated = false;
-	ErrorResult set_err = fun_ini_set_line((char *)buffer, bytes_read,
-										   CONFIG_INI_BUFFER_SIZE, key, value,
-										   &out_len, &changed, &updated);
-	if (fun_error_is_error(set_err)) {
-		result.error = set_err.code == ERROR_CODE_BUFFER_TOO_SMALL ?
-						   ERROR_RESULT_CONFIG_INI_WRITE_TOO_LARGE :
-						   set_err;
-		fun_memory_free(&buffer);
-		return result;
-	}
-	if (!changed) {
-		result.value = updated;
-		fun_memory_free(&buffer);
-		return result;
-	}
-
-	FileHandle write_handle = { 0 };
-	ErrorResult wopen_err = fun_async_await_result(
-		fun_file_open(&write_handle, config->ini_path_buf,
-					  (FunFileFlags)(FUN_FILE_WRITE |
-									 FUN_FILE_REQUIRE_EXISTING |
-									 FUN_FILE_TRUNCATE),
-					  FILE_MODE_AUTO),
-		-1);
-	if (fun_error_is_error(wopen_err)) {
-		result.error = (wopen_err.code == ERROR_CODE_FILE_NOT_FOUND ||
-						wopen_err.code == ERROR_CODE_PATH_INVALID) ?
-						   ERROR_RESULT_CONFIG_INI_NOT_FOUND :
-						   ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
-		fun_memory_free(&buffer);
-		return result;
-	}
-
-	ErrorResult write_err = fun_async_await_result(
-		fun_file_write_at(&write_handle, 0, buffer, out_len), -1);
-	ErrorResult close_write =
-		fun_async_await_result(fun_file_close(&write_handle), -1);
-	if (fun_error_is_ok(write_err) && fun_error_is_error(close_write))
-		write_err = close_write;
-
-	if (fun_error_is_error(write_err)) {
-		if (write_err.code == ERROR_CODE_FILE_NOT_FOUND ||
-			write_err.code == ERROR_CODE_PATH_INVALID)
-			result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
-		else
-			result.error = ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
-	} else {
-		result.value = updated;
-	}
-
-	fun_memory_free(&buffer);
-	return result;
+	return fun_config_set_ini_with_ops(config, key, value,
+									   fun_ini_platform_default_ops());
 }
 
 /* ------------------------------------------------------------------

@@ -55,7 +55,7 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 		ptr = build_append(ptr, " ", buf_end);
 	}
 
-	ptr = build_append(ptr, "-lkernel32 -lws2_32 -o build/", buf_end);
+	ptr = build_append(ptr, "-lkernel32 -lws2_32 -ladvapi32 -o build/", buf_end);
 
 	ptr = build_append(ptr, name, buf_end);
 	ptr = build_append(ptr, "-windows-amd64.exe\r\n\r\n", buf_end);

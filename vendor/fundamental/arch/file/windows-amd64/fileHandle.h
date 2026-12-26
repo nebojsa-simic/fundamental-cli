@@ -35,3 +35,34 @@ ErrorResult file_flush_handle(FileHandle *h, FileDurabilityMode mode);
  * capacity instead of clamping to a length it does not know.
  */
 bool file_size_known(FileHandle *h, uint64_t *size);
+
+/*
+ * Internal (arch/file only) handle identity/metadata accessor. The config
+ * writer uses it through an ops wrapper so FileHandle.native_handle is never
+ * touched outside arch/file.
+ */
+typedef struct {
+	uint64_t dev;
+	uint64_t ino;
+	uint32_t volume_serial;
+	uint64_t file_index;
+	uint32_t mode;
+	uint32_t uid;
+	uint32_t gid;
+	bool has_posix_metadata;
+} FileHandleIdentity;
+
+ErrorResult file_handle_identity(FileHandle *h, FileHandleIdentity *out);
+
+/*
+ * Internal (arch/file only) native-handle accessor for config-only platform
+ * units that need handle-based platform calls without dereferencing
+ * FileHandle.native_handle directly. It adds no library dependency.
+ */
+ErrorResult file_handle_native(FileHandle *h, intptr_t *out);
+
+#ifdef FUN_INI_TEST_SEAMS
+/* Test-only helper for directory handle identity classification. */
+ErrorResult file_handle_directory_identity(const char *path,
+										   FileHandleIdentity *out);
+#endif

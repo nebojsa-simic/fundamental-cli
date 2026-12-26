@@ -44,7 +44,7 @@
 #define O_NONBLOCK 04000
 #define O_DSYNC 010000
 #define O_DIRECT 040000
-#define O_DIRECTORY 0400000
+#define O_DIRECTORY 00200000
 #define O_NOFOLLOW 0400000
 /* Close-on-exec: a caller-owned handle must not be inherited by a child the
    program spawns. x86_64 Linux value. */

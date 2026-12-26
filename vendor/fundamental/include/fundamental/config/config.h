@@ -73,9 +73,6 @@
  */
 #define CONFIG_INI_FILENAME_MAX 255
 #define CONFIG_INI_PATH_MAX 260
-/* fun_config_set_ini() rewrite cap (64 KiB); larger files/results report
- * ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE. */
-#define CONFIG_INI_BUFFER_SIZE 65536
 #define CONFIG_PATH_MAX 512
 
 /*
@@ -288,17 +285,33 @@ boolResult fun_config_has(Config *config, String key);
 /*
  * Persist one key/value pair to the INI file this Config was loaded from.
  *
- * Updates the last line whose key matches exactly, or appends a new
- * "key = value" line when no line matches. Matching is by exact key after
- * trimming, so "fundamental" does not match "fundamental_extra". The last
- * matching occurrence is the one rewritten; the reader keeps the first
- * duplicate value, so a value written to a duplicated key may not read back
- * until the earlier duplicate is removed.
+ * Writes are streamed and atomic. The source is scanned and transformed in
+ * 4 KiB chunks into an exclusively created temporary file in the target's
+ * directory, flushed and atomically substituted for the target. There is no
+ * whole-file write cap: files and rewritten results larger than the former
+ * 64 KiB limit are supported, and the write path is not bounded by the
+ * read/parse CONFIG_INI_MAX_BYTES cap (that cap still bounds fun_config_init()
+ * parsing only). No whole INI file is loaded into one memory buffer.
  *
- * Only the value token changes. Leading indentation, spacing around '=', a
- * trailing empty value span, trailing spaces and tabs, whole-line comments,
- * duplicate earlier lines, unrelated lines and every line ending are preserved.
- * A value that already reads back identically is not written at all.
+ * Every matching line is updated (so a duplicated key reads back through the
+ * reader's first-wins semantics), or a new "key = value" line is appended when
+ * no line matches. Matching is by exact key after trimming leading whitespace
+ * and key-trailing whitespace, so "fundamental" does not match
+ * "fundamental_extra". Write matching uses raw line rules rather than reader
+ * entry bounds: lines whose key exceeds CONFIG_INI_KEY_MAX, value exceeds
+ * CONFIG_INI_VALUE_MAX or length exceeds CONFIG_INI_LINE_MAX still match and
+ * rewrite on a key match. An overlong-key line stays reader-invisible; a
+ * value/line shortened within bounds may become readable after rewriting.
+ *
+ * Only the value token of a differing matching line changes. Leading
+ * indentation, spacing around '=', a trailing empty value span, trailing
+ * spaces and tabs, whole-line comments, unrelated lines and every line ending
+ * (including the dominant EOL choice when appending and bytes after a NUL
+ * byte) are preserved. Matching lines whose raw value token already equals the
+ * requested value under trim/unquote comparison are copied byte-identical.
+ * When every matching line already reads back identically the call succeeds as
+ * a no-op without creating a temporary file or needing directory write
+ * permission.
  *
  * Values are written verbatim, except that a value whose first and last
  * characters are both '"' is wrapped in one extra quote pair so it round-trips
@@ -308,25 +321,45 @@ boolResult fun_config_has(Config *config, String key);
  * CR/LF, or beginning with ';' or '#'.
  *
  * The INI file is never created. A file that is missing now, was missing at
- * init, was deleted after init, or was deleted before the write fails with
- * ERROR_CODE_CONFIG_INI_NOT_FOUND, as does a path that is a symbolic link or
- * other reparse point, so a file swapped for a link after load is never written
+ * init, was deleted after init, or disappears before the replacement fails
+ * with ERROR_CODE_CONFIG_INI_NOT_FOUND, as does a path that is a symbolic link
+ * or other reparse point, so a file swapped for a link is never written
  * through. The same ERROR_CODE_CONFIG_INI_NOT_FOUND is returned when
  * fun_config_init() skipped INI path capture under the portable
  * CONFIG_INI_FILENAME_MAX / CONFIG_INI_PATH_MAX limits (see fun_config_init()).
  * A non-regular target (directory, FIFO, device) or any other
- * open/read/write failure reports ERROR_CODE_CONFIG_INI_WRITE_FAILED and can
- * never block the call. fun_config_init() treats a link or non-regular INI
- * path as absent on read. App names containing '/', '\' or ':' are not used as
- * an INI read or write target: no INI is loaded and the write reports
- * ERROR_CODE_CONFIG_INI_NOT_FOUND. A file or rewritten result larger than
- * CONFIG_INI_BUFFER_SIZE (64 KiB) fails with
- * ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE (distinct from
- * ERROR_CODE_BUFFER_TOO_SMALL) and is left untouched. Any failure detected
- * before the write leaves the file byte-identical; a failure during the write
- * can leave it partially written (no atomic replacement; the file is truncated
- * on the write open, so a failure there can leave it empty). The write does
- * not fsync.
+ * open/read/stream/flush/replace failure reports ERROR_CODE_CONFIG_INI_WRITE_FAILED
+ * and can never block the call. fun_config_init() treats a link or non-regular
+ * INI path as absent on read. App names containing '/', '\' or ':' are not used
+ * as an INI read or write target: no INI is loaded and the write reports
+ * ERROR_CODE_CONFIG_INI_NOT_FOUND.
+ *
+ * A changed write requires write permission on the target's directory (to
+ * create the temporary file) even when the target file itself is writable.
+ * The temporary name is deterministic: ".funi-<pid>-<attempt>.tmp" with
+ * decimal pid and attempt 0..63. An attempt whose directory prefix plus that
+ * attempt's actual basename length reaches CONFIG_INI_PATH_MAX (260) excluding
+ * NUL is rejected with ERROR_CODE_CONFIG_INI_WRITE_FAILED before creation on
+ * every platform (including Linux, independent of PATH_MAX). Only an
+ * exclusive-create collision advances to the next attempt; 64 collisions fail.
+ * A pre-existing candidate file or symbolic link is never followed, overwritten
+ * or unlinked, and stale temp files from other pids are ignored by config
+ * reads.
+ *
+ * Every failure before replacement leaves the target byte-identical and
+ * removes the temporary file on every failure path; a crash may leave a stale
+ * temporary file. On Windows replacement uses ReplaceFileW, which preserves
+ * target attributes and ACLs (including hidden); directory sync is a no-op.
+ * On Linux the temporary file receives the target's full mode bits
+ * (st_mode & 07777) and a best-effort fchown to the target's uid/gid before
+ * fsync; an unprivileged caller's replacement is owned by the caller while a
+ * successful privileged fchown preserves the owner. Extended attributes and
+ * POSIX ACLs are not preserved. After rename the target directory is fsynced;
+ * EINVAL, ENOTSUP/EOPNOTSUPP and ENOSYS are tolerated as unsupported, while
+ * other directory-sync errors report ERROR_CODE_CONFIG_INI_WRITE_FAILED even
+ * though the target already holds the complete rewritten file. Retrying the
+ * same write after such a failure is a successful no-op and does not sync the
+ * directory again.
  *
  * CLI and environment lookups are lossless up to platform environment limits:
  * there is no fixed 1024-byte environment lookup buffer and no 64 KiB Linux
@@ -340,12 +373,11 @@ boolResult fun_config_has(Config *config, String key);
  * @param key     Key to persist (must not be NULL).
  * @param value   Value to write (must not be NULL; the empty string is valid).
  *
- * @return boolResult.value = true when an existing line was updated (including
- *         an already-equal value), false when a line was appended.
+ * @return boolResult.value = true when one or more existing lines matched
+ *         (including an all-equal no-op), false when a line was appended.
  *         Error codes: ERROR_CODE_NULL_POINTER,
  *                      ERROR_CODE_CONFIG_PARSE_ERROR,
  *                      ERROR_CODE_CONFIG_INI_NOT_FOUND,
- *                      ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE,
  *                      ERROR_CODE_CONFIG_INI_WRITE_FAILED,
  *                      memory allocation errors
  */
