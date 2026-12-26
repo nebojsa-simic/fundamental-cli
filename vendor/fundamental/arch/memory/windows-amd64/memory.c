@@ -2,6 +2,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "memory_error.h"
 
 CanReturnError(Memory) fun_memory_allocate(size_t size)
 {
@@ -9,8 +10,9 @@ CanReturnError(Memory) fun_memory_allocate(size_t size)
 	HANDLE hHeap = GetProcessHeap();
 	result.value = HeapAlloc(hHeap, 0, size);
 	if (result.value == NULL) {
+		DWORD error = GetLastError();
 		result.error =
-			fun_error_result(GetLastError(), "Failed to allocate memory");
+			memory_error_from_win32(error, "Failed to allocate memory");
 	} else {
 		result.error = ERROR_RESULT_NO_ERROR;
 	}
@@ -20,11 +22,17 @@ CanReturnError(Memory) fun_memory_allocate(size_t size)
 CanReturnError(Memory) fun_memory_reallocate(Memory memory, size_t newSize)
 {
 	MemoryResult result;
+	if (memory == NULL) {
+		result.value = NULL;
+		result.error = ERROR_RESULT_NO_ERROR;
+		return result;
+	}
 	HANDLE hHeap = GetProcessHeap();
 	result.value = HeapReAlloc(hHeap, 0, memory, newSize);
 	if (result.value == NULL) {
+		DWORD error = GetLastError();
 		result.error =
-			fun_error_result(GetLastError(), "Failed to reallocate memory");
+			memory_error_from_win32(error, "Failed to reallocate memory");
 	} else {
 		result.error = ERROR_RESULT_NO_ERROR;
 	}
@@ -39,8 +47,8 @@ CanReturnError(void) fun_memory_free(Memory *memory)
 		result.error = ERROR_RESULT_NO_ERROR;
 		*memory = NULL;
 	} else {
-		result.error =
-			fun_error_result(GetLastError(), "Failed to free memory");
+		DWORD error = GetLastError();
+		result.error = memory_error_from_win32(error, "Failed to free memory");
 	}
 	return result;
 }
@@ -51,14 +59,15 @@ CanReturnError(void) fun_memory_fill(Memory memory, size_t size, uint64_t value)
 	// Validate the memory pointer
 	if (memory == NULL) {
 		result.error =
-			fun_error_result(ERROR_INVALID_PARAMETER, "Invalid memory pointer");
+			fun_error_result(ERROR_CODE_NULL_POINTER, "Invalid memory pointer");
 		return result;
 	}
 
 	HANDLE hHeap = GetProcessHeap();
 	// Check if the memory block is valid using HeapValidate
 	if (!HeapValidate(hHeap, 0, memory)) {
-		result.error = fun_error_result(GetLastError(), "Invalid memory block");
+		result.error = fun_error_result(ERROR_CODE_INVALID_ARGUMENT,
+										"Invalid memory block");
 		return result;
 	}
 
@@ -93,7 +102,7 @@ CanReturnError(size_t) fun_memory_size(Memory memory)
 
 	if (memory == NULL) {
 		result.value = 0;
-		result.error = fun_error_result(ERROR_INVALID_PARAMETER,
+		result.error = fun_error_result(ERROR_CODE_NULL_POINTER,
 										"Cannot get size of NULL pointer");
 		return result;
 	}
@@ -102,7 +111,8 @@ CanReturnError(size_t) fun_memory_size(Memory memory)
 	size_t size = HeapSize(hHeap, 0, memory);
 	if (size == (size_t)-1) {
 		result.value = 0;
-		result.error = fun_error_result(1, "Failed to get memory size");
+		result.error = fun_error_result(ERROR_CODE_INVALID_ARGUMENT,
+										"Failed to get memory size");
 	} else {
 		result.value = size;
 		result.error = ERROR_RESULT_NO_ERROR;
@@ -117,7 +127,8 @@ CanReturnError(void)
 	voidResult result;
 
 	if (destination == NULL || source == NULL) {
-		result.error = fun_error_result(22, "Invalid argument: NULL pointer");
+		result.error = fun_error_result(ERROR_CODE_NULL_POINTER,
+										"Invalid argument: NULL pointer");
 		return result;
 	}
 

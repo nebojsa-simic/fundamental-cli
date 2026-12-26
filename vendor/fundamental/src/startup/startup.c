@@ -67,7 +67,16 @@ static void startup_fatal(const char *message)
  */
 void fun_startup_run(int argc, const char **argv)
 {
+	static bool started = false;
 	int result;
+
+	/* Run the phases exactly once per process. A hosted build can reach
+	 * __main() more than once and the arch entry point also calls here;
+	 * later calls are no-ops so the phase initializers - and the global
+	 * config's maps/pools - are not re-created and leaked. */
+	if (started)
+		return;
+	started = true;
 
 	/* Phase 1: Platform initialization */
 	STARTUP_TRACE("Platform init");

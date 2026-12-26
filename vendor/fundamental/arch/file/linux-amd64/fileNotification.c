@@ -2,6 +2,7 @@
 #include "fundamental/memory/memory.h"
 #include "fundamental/error/error.h"
 #include "fundamental/async/async.h"
+#include "file_error.h"
 #include "syscall_nums.h"
 
 #include <stdint.h>
@@ -70,21 +71,19 @@ static void strlen_local(const char *s, size_t *len)
 	}
 }
 
-static void strcpy_local(char *dest, const char *src)
+static bool get_parent_dir(const char *path, char *dir_buf, size_t capacity)
 {
-	size_t i = 0;
-	while (src[i] != '\0') {
-		dest[i] = src[i];
-		i++;
-	}
-	dest[i] = '\0';
-}
+	if (path == NULL || dir_buf == NULL || capacity == 0)
+		return false;
 
-static void get_parent_dir(const char *path, char *dir_buf)
-{
-	strcpy_local(dir_buf, path);
-	size_t len;
-	strlen_local(dir_buf, &len);
+	size_t len = 0;
+	while (path[len] != '\0') {
+		if (len + 1 >= capacity)
+			return false;
+		dir_buf[len] = path[len];
+		len++;
+	}
+	dir_buf[len] = '\0';
 
 	while (len > 0 && dir_buf[len - 1] != '/') {
 		len--;
@@ -92,9 +91,12 @@ static void get_parent_dir(const char *path, char *dir_buf)
 	if (len > 0) {
 		dir_buf[len - 1] = '\0';
 	} else {
+		if (capacity < 2)
+			return false;
 		dir_buf[0] = '.';
 		dir_buf[1] = '\0';
 	}
+	return true;
 }
 
 static void get_filename(const char *path, const char **filename)
@@ -118,6 +120,15 @@ AsyncResult fun_register_file_change_notification(String filePath,
 							  .error = ERROR_RESULT_NULL_POINTER };
 	}
 
+	size_t pathLength = 0;
+	while (pathLength < 512 && filePath[pathLength] != '\0') {
+		pathLength++;
+	}
+	if (pathLength >= 512) {
+		return (AsyncResult){ .status = ASYNC_ERROR,
+							  .error = ERROR_RESULT_PATH_TOO_LONG };
+	}
+
 	MemoryResult stateResult =
 		fun_memory_allocate(sizeof(FileNotificationState));
 	if (fun_error_is_error(stateResult.error)) {
@@ -136,14 +147,19 @@ AsyncResult fun_register_file_change_notification(String filePath,
 	if (inotify_fd < 0) {
 		fun_memory_free((Memory *)&state);
 		return (AsyncResult){ .status = ASYNC_ERROR,
-							  .error = fun_error_result(
+							  .error = file_io_error_from_errno(
 								  -inotify_fd, "Failed to init inotify") };
 	}
 	state->inotify_fd = inotify_fd;
 	state->inotify_fd_valid = true;
 
 	char dir_path[512];
-	get_parent_dir(filePath, dir_path);
+	if (!get_parent_dir(filePath, dir_path, sizeof(dir_path))) {
+		syscall1(SYS_close, inotify_fd);
+		fun_memory_free((Memory *)&state);
+		return (AsyncResult){ .status = ASYNC_ERROR,
+							  .error = ERROR_RESULT_PATH_TOO_LONG };
+	}
 
 	uint32_t mask = IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM |
 					IN_MOVED_TO;
@@ -153,7 +169,7 @@ AsyncResult fun_register_file_change_notification(String filePath,
 		syscall1(SYS_close, inotify_fd);
 		fun_memory_free((Memory *)&state);
 		return (AsyncResult){ .status = ASYNC_ERROR,
-							  .error = fun_error_result(
+							  .error = file_error_from_errno(
 								  -watch_fd, "Failed to add inotify watch") };
 	}
 	state->watch_fd = watch_fd;

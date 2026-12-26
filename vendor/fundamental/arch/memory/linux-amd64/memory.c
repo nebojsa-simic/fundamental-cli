@@ -1,4 +1,5 @@
 #include "fundamental/memory/memory.h"
+#include "memory_error.h"
 
 // System call numbers
 #define SYS_mmap 9
@@ -76,7 +77,8 @@ CanReturnError(Memory) fun_memory_allocate(size_t size)
 
 	if (size > (size_t)-1 - sizeof(MemoryBlockHeader) - PAGE_SIZE) {
 		result.value = NULL;
-		result.error = fun_error_result(12, "Cannot allocate memory");
+		result.error = fun_error_result(ERROR_CODE_MEMORY_ALLOCATION_FAILED,
+										"Cannot allocate memory");
 		return result;
 	}
 
@@ -87,7 +89,8 @@ CanReturnError(Memory) fun_memory_allocate(size_t size)
 						MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (ret < 0 && ret > -4096) {
 		result.value = NULL;
-		result.error = fun_error_result(-ret, "Failed to allocate memory");
+		result.error =
+			memory_error_from_errno(-ret, "Failed to allocate memory");
 	} else {
 		MemoryBlockHeader *hdr = (MemoryBlockHeader *)ret;
 		hdr->size = size;
@@ -104,6 +107,13 @@ CanReturnError(Memory) fun_memory_reallocate(Memory memory, size_t newSize)
 	if (memory == NULL) {
 		result.value = NULL;
 		result.error = ERROR_RESULT_NO_ERROR;
+		return result;
+	}
+
+	if (newSize > (size_t)-1 - sizeof(MemoryBlockHeader) - PAGE_SIZE) {
+		result.value = NULL;
+		result.error = fun_error_result(ERROR_CODE_MEMORY_ALLOCATION_FAILED,
+										"Failed to reallocate memory");
 		return result;
 	}
 
@@ -124,7 +134,8 @@ CanReturnError(Memory) fun_memory_reallocate(Memory memory, size_t newSize)
 		syscall5(SYS_mremap, (long)hdr, oldPages, newPages, MREMAP_MAYMOVE, 0);
 	if (ret < 0 && ret > -4096) {
 		result.value = NULL;
-		result.error = fun_error_result(-ret, "Failed to reallocate memory");
+		result.error =
+			memory_error_from_errno(-ret, "Failed to reallocate memory");
 		return result;
 	}
 
@@ -149,7 +160,7 @@ CanReturnError(void) fun_memory_free(Memory *memory)
 
 	long ret = syscall2(SYS_munmap, (long)hdr, pageSize);
 	if (ret < 0 && ret > -4096) {
-		result.error = fun_error_result(-ret, "Failed to free memory");
+		result.error = memory_error_from_errno(-ret, "Failed to free memory");
 	} else {
 		*memory = NULL;
 		result.error = ERROR_RESULT_NO_ERROR;
@@ -162,7 +173,8 @@ CanReturnError(void)
 {
 	voidResult result;
 	if (memory == NULL) {
-		result.error = fun_error_result(22, "Invalid argument");
+		result.error =
+			fun_error_result(ERROR_CODE_NULL_POINTER, "Invalid argument");
 		return result;
 	}
 
@@ -191,7 +203,8 @@ CanReturnError(size_t) fun_memory_size(Memory memory)
 	size_tResult result;
 	if (memory == NULL) {
 		result.value = 0;
-		result.error = fun_error_result(22, "Invalid argument");
+		result.error =
+			fun_error_result(ERROR_CODE_NULL_POINTER, "Invalid argument");
 		return result;
 	}
 
@@ -208,7 +221,8 @@ CanReturnError(void)
 	voidResult result;
 
 	if (destination == NULL || source == NULL) {
-		result.error = fun_error_result(22, "Invalid argument: NULL pointer");
+		result.error = fun_error_result(ERROR_CODE_NULL_POINTER,
+										"Invalid argument: NULL pointer");
 		return result;
 	}
 

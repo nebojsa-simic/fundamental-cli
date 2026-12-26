@@ -4,6 +4,7 @@
 #include "fundamental/memory/memory.h"
 #include "fundamental/error/error.h"
 #include "fundamental/async/async.h"
+#include "file_error.h"
 
 // Structure to hold state for file change monitoring
 typedef struct {
@@ -84,10 +85,15 @@ DWORD WINAPI file_monitor_thread(LPVOID param)
 
 // Extract the parent directory of a path using the platform separator.
 // Mirrors the Linux inotify implementation's get_parent_dir helper.
-static void get_parent_dir(const char *path, char *dir_buf)
+static bool get_parent_dir(const char *path, char *dir_buf, size_t capacity)
 {
+	if (path == NULL || dir_buf == NULL || capacity == 0)
+		return false;
+
 	size_t len = 0;
 	while (path[len] != '\0') {
+		if (len + 1 >= capacity)
+			return false;
 		dir_buf[len] = path[len];
 		len++;
 	}
@@ -101,9 +107,12 @@ static void get_parent_dir(const char *path, char *dir_buf)
 	if (len > 0) {
 		dir_buf[len - 1] = '\0';
 	} else {
+		if (capacity < 2)
+			return false;
 		dir_buf[0] = '.';
 		dir_buf[1] = '\0';
 	}
+	return true;
 }
 
 AsyncResult fun_register_file_change_notification(String filePath,
@@ -112,6 +121,15 @@ AsyncResult fun_register_file_change_notification(String filePath,
 	if (!filePath || !callback) {
 		return (AsyncResult){ .status = ASYNC_ERROR,
 							  .error = ERROR_RESULT_NULL_POINTER };
+	}
+
+	size_t path_length = 0;
+	while (path_length < 512 && filePath[path_length] != '\0') {
+		path_length++;
+	}
+	if (path_length >= 512) {
+		return (AsyncResult){ .status = ASYNC_ERROR,
+							  .error = ERROR_RESULT_PATH_TOO_LONG };
 	}
 
 	// Allocate our state variable
@@ -128,27 +146,32 @@ AsyncResult fun_register_file_change_notification(String filePath,
 	// Initialize event for overlapped operations
 	state->overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
 	if (state->overlapped.hEvent == NULL) {
+		DWORD error = GetLastError();
 		fun_memory_free((Memory *)&state);
 		return (AsyncResult){ .status = ASYNC_ERROR,
-							  .error = fun_error_result(
-								  GetLastError(),
-								  "Failed to create event handle") };
+							  .error = file_error_from_win32(
+								  error, "Failed to create event handle") };
 	}
 
 	// Prepare the path - extract directory path from file path
 	char dir_path_utf8[512];
-	get_parent_dir(filePath, dir_path_utf8);
+	if (!get_parent_dir(filePath, dir_path_utf8, sizeof(dir_path_utf8))) {
+		CloseHandle(state->overlapped.hEvent);
+		fun_memory_free((Memory *)&state);
+		return (AsyncResult){ .status = ASYNC_ERROR,
+							  .error = ERROR_RESULT_PATH_TOO_LONG };
+	}
 
 	wchar_t dir_path[512];
 	int dir_converted =
 		MultiByteToWideChar(CP_UTF8, 0, dir_path_utf8, -1, dir_path, 512);
 	if (dir_converted == 0) {
+		DWORD error = GetLastError();
 		CloseHandle(state->overlapped.hEvent);
 		fun_memory_free((Memory *)&state);
 		return (AsyncResult){ .status = ASYNC_ERROR,
-							  .error = fun_error_result(
-								  GetLastError(),
-								  "Failed to convert directory path") };
+							  .error = file_error_from_win32(
+								  error, "Failed to convert directory path") };
 	}
 
 	// Store file details
@@ -166,7 +189,7 @@ AsyncResult fun_register_file_change_notification(String filePath,
 		CloseHandle(state->overlapped.hEvent);
 		fun_memory_free((Memory *)&state);
 		return (AsyncResult){ .status = ASYNC_ERROR,
-							  .error = fun_error_result(
+							  .error = file_error_from_win32(
 								  error,
 								  "Failed to open directory for monitoring") };
 	}
@@ -197,7 +220,7 @@ AsyncResult fun_register_file_change_notification(String filePath,
 		fun_memory_free((Memory *)&state);
 		return (
 			AsyncResult){ .status = ASYNC_ERROR,
-						  .error = fun_error_result(
+						  .error = file_error_from_win32(
 							  error, "Failed to create monitoring thread") };
 	}
 
