@@ -2,8 +2,8 @@
  * CLI argument parser for the config module.
  *
  * Scans argv for arguments matching --config:key=value format.
- * Keys and values are copied into a caller-provided pool buffer
- * since argv strings cannot be null-terminated at arbitrary positions.
+ * Keys and values are stored as owned exact-size heap copies in the output
+ * HashMap (released by fun_config_destroy()).
  *
  * Format:
  *   --config:key=value           (simple value)
@@ -14,42 +14,41 @@
  *   - Only arguments starting with "--config:" are processed.
  *   - Non-config arguments are silently skipped.
  *   - Malformed --config arguments (no '=') are silently skipped.
- *   - Later arguments override earlier arguments for the same key.
+ *   - Later arguments override earlier arguments for the same key, freeing
+ *     the replaced value.
  */
 
-#include "fundamental/config/config.h"
 #include "fundamental/error/error.h"
 #include "fundamental/hashmap/hashmap.h"
+#include "fundamental/memory/memory.h"
 #include "fundamental/string/string.h"
+
+#include "cliParser.h"
 
 #define CLI_PREFIX "--config:"
 #define CLI_PREFIX_LEN 9
 
-/* Copy at most max_len chars from src into pool, null-terminate, return pointer */
-static char *cli_pool_copy(Memory pool, size_t pool_size, size_t *pool_used,
-						   const char *src, size_t src_len)
+/* Copy len bytes of src into an exact-size owned allocation. */
+static ErrorResult cli_copy_span(const char *src, size_t len, char **out_copy)
 {
-	if (*pool_used + src_len + 1 > pool_size)
-		return NULL;
-	char *dst = (char *)pool + *pool_used;
-	for (size_t i = 0; i < src_len; i++)
+	MemoryResult alloc = fun_memory_allocate(len + 1);
+	if (fun_error_is_error(alloc.error))
+		return alloc.error;
+
+	char *dst = (char *)alloc.value;
+	for (size_t i = 0; i < len; i++)
 		dst[i] = src[i];
-	dst[src_len] = '\0';
-	*pool_used += src_len + 1;
-	return dst;
+	dst[len] = '\0';
+	*out_copy = dst;
+	return ERROR_RESULT_NO_ERROR;
 }
 
-/* Strip surrounding double quotes from value (in pool, modifiable) */
-static void cli_strip_quotes(char *s)
+static void cli_free_copy(char *copy)
 {
-	if (!s || !*s)
+	if (!copy)
 		return;
-	size_t len = fun_string_length(s);
-	if (len >= 2 && s[0] == '"' && s[len - 1] == '"') {
-		for (size_t i = 0; i < len - 2; i++)
-			s[i] = s[i + 1];
-		s[len - 2] = '\0';
-	}
+	Memory mem = copy;
+	(void)fun_memory_free(&mem);
 }
 
 /*
@@ -58,14 +57,10 @@ static void cli_strip_quotes(char *s)
  * @param argc        Argument count.
  * @param argv        Argument vector.
  * @param out_pairs   Initialized HashMap to receive key→value pairs.
- * @param pool        Memory pool for key/value string copies.
- * @param pool_size   Size of pool in bytes.
- * @param pool_used   In/out: bytes currently used in pool.
  */
-ErrorResult fun_cli_parse_args(int argc, const char **argv, HashMap *out_pairs,
-							   Memory pool, size_t pool_size, size_t *pool_used)
+ErrorResult fun_cli_parse_args(int argc, const char **argv, HashMap *out_pairs)
 {
-	if (!out_pairs || !pool || !pool_used)
+	if (!out_pairs)
 		return ERROR_RESULT_NULL_POINTER;
 	if (argc <= 0 || !argv)
 		return ERROR_RESULT_NO_ERROR;
@@ -100,29 +95,55 @@ ErrorResult fun_cli_parse_args(int argc, const char **argv, HashMap *out_pairs,
 		}
 
 		size_t key_len = (size_t)(eq - key_start);
-		const char *val_start = eq + 1;
-		size_t val_len = fun_string_length(val_start);
-
-		/* Skip args with empty key */
 		if (key_len == 0)
 			continue;
 
-		/* Copy key and value into pool */
-		char *key_copy =
-			cli_pool_copy(pool, pool_size, pool_used, key_start, key_len);
-		if (!key_copy)
-			continue; /* Pool full - skip this arg */
+		const char *val_start = eq + 1;
+		size_t val_len = fun_string_length(val_start);
+		size_t effective_len = val_len;
+		const char *value_src = val_start;
+		if (val_len >= 2 && val_start[0] == '"' &&
+			val_start[val_len - 1] == '"') {
+			value_src = val_start + 1;
+			effective_len = val_len - 2;
+		}
 
-		char *val_copy =
-			cli_pool_copy(pool, pool_size, pool_used, val_start, val_len);
-		if (!val_copy)
-			continue; /* Pool full - skip this arg */
+		char *key_copy = NULL;
+		ErrorResult error = cli_copy_span(key_start, key_len, &key_copy);
+		if (fun_error_is_error(error))
+			return error;
 
-		/* Strip quotes from value */
-		cli_strip_quotes(val_copy);
+		char *val_copy = NULL;
+		error = cli_copy_span(value_src, effective_len, &val_copy);
+		if (fun_error_is_error(error)) {
+			cli_free_copy(key_copy);
+			return error;
+		}
 
-		/* Store in map (later args override earlier for same key) */
-		fun_hashmap_put(out_pairs, &key_copy, &val_copy);
+		char *old_val = NULL;
+		error = fun_hashmap_get(out_pairs, &key_copy, &old_val);
+		if (fun_error_is_ok(error)) {
+			/* Duplicate key: replace the stored value pointer. */
+			error = fun_hashmap_put(out_pairs, &key_copy, &val_copy);
+			if (fun_error_is_error(error)) {
+				cli_free_copy(key_copy);
+				cli_free_copy(val_copy);
+				return error;
+			}
+			cli_free_copy(old_val);
+			cli_free_copy(key_copy);
+		} else if (error.code == ERROR_CODE_KEY_NOT_FOUND) {
+			error = fun_hashmap_put(out_pairs, &key_copy, &val_copy);
+			if (fun_error_is_error(error)) {
+				cli_free_copy(key_copy);
+				cli_free_copy(val_copy);
+				return error;
+			}
+		} else {
+			cli_free_copy(key_copy);
+			cli_free_copy(val_copy);
+			return error;
+		}
 	}
 
 	return ERROR_RESULT_NO_ERROR;

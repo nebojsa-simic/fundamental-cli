@@ -1,5 +1,9 @@
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "../../../src/config/configEnvStream.h"
+#include "../../../src/config/configPlatformEnv.h"
 
 /* Saved environment from startup - NULL by default for tests */
 static const char **fun_arch_envp_local = NULL;
@@ -26,13 +30,7 @@ extern char **__environ __attribute__((weak));
 
 #define O_RDONLY 0
 
-/*
- * Bytes requested from /proc/self/environ when no startup environment was
- * captured. The fallback buffer is one byte larger, because the direct
- * syscall read terminates what it read with buffer[bytes_read] and needs
- * room for that byte.
- */
-#define ENV_FALLBACK_CAPACITY 65536
+#define ENV_FALLBACK_CHUNK_SIZE 4096
 
 /* ---- Syscall helpers ---- */
 static inline long syscall1(long n, long a1)
@@ -65,129 +63,183 @@ static inline long syscall3(long n, long a1, long a2, long a3)
 	return ret;
 }
 
-/*
- * Read the process environment block directly from /proc/self/environ with
- * the raw syscalls this unit already uses.
- *
- * The read terminates with buffer[bytes_read], so the read limit is
- * capacity - 1. Keeping that rule here means a caller cannot pass the whole
- * buffer size as the limit (issue #9).
- */
-static int read_environ_block(char *buffer, size_t capacity, size_t *out_len)
-{
-	size_t limit;
-	size_t total = 0;
-	long fd;
-
-	if (capacity < 2)
-		return -1;
-	limit = capacity - 1;
-
-	fd = syscall2(SYS_open, (long)"/proc/self/environ", O_RDONLY);
-	if (fd < 0)
-		return -1;
-
-	while (total < limit) {
-		long n = syscall3(SYS_read, fd, (long)(buffer + total),
-						  (long)(limit - total));
-		if (n < 0) {
-			syscall1(SYS_close, fd);
-			return -2;
-		}
-		if (n == 0)
-			break;
-		total += (size_t)n;
-	}
-
-	syscall1(SYS_close, fd);
-	buffer[total] = '\0';
-	*out_len = total;
-	return 0;
-}
+typedef enum {
+	ENV_STATE_ENTRY_START,
+	ENV_STATE_MATCH_NAME,
+	ENV_STATE_EXPECT_EQUAL,
+	ENV_STATE_SKIP_ENTRY,
+	ENV_STATE_IN_VALUE
+} EnvParseState;
 
 /*
- * Look up an environment variable by name.
- * Searches fun_arch_envp directly — no getenv().
- * Falls back to /proc/self/environ if fun_arch_envp is NULL.
+ * Parse a NUL-separated environment stream for `name` with a persistent
+ * byte-wise state machine. Reads chunks through read_fn until the matched
+ * value terminates or EOF; carries state across chunk boundaries. No libc.
  */
-static int lookup_in_env_buffer(const char *env_var_name, const char *env_buf,
-								size_t env_size, char *out_buf, size_t buf_size)
+FunPlatformEnvStatus
+fun_config_env_stream_lookup(const char *name, FunConfigEnvReadFn read_fn,
+							 void *reader_context, char *out_buf,
+							 size_t buf_size, size_t *out_len)
 {
+	if (out_len)
+		*out_len = 0;
+	if (!name || name[0] == '\0' || !read_fn || !out_buf || buf_size == 0 ||
+		!out_len)
+		return FUN_PLATFORM_ENV_ERROR;
+
 	size_t name_len = 0;
-	while (env_var_name[name_len])
+	while (name[name_len])
 		name_len++;
 
-	size_t i = 0;
-	while (i < env_size) {
-		const char *e = env_buf + i;
-		size_t j;
-		for (j = 0; j < name_len; j++) {
-			if (e[j] != env_var_name[j])
+	char chunk[ENV_FALLBACK_CHUNK_SIZE];
+	EnvParseState state = ENV_STATE_ENTRY_START;
+	size_t match_index = 0;
+	size_t value_len = 0;
+	bool value_complete = false;
+
+	for (;;) {
+		long n = read_fn(reader_context, chunk, sizeof(chunk));
+		if (n < 0)
+			return FUN_PLATFORM_ENV_ERROR;
+		if (n == 0) {
+			if (state == ENV_STATE_IN_VALUE)
+				value_complete = true;
+			break;
+		}
+		for (long i = 0; i < n; i++) {
+			char c = chunk[i];
+			switch (state) {
+			case ENV_STATE_ENTRY_START:
+				if (c == '\0')
+					break;
+				if (c == name[0]) {
+					match_index = 1;
+					if (name_len == 1)
+						state = ENV_STATE_EXPECT_EQUAL;
+					else
+						state = ENV_STATE_MATCH_NAME;
+				} else {
+					state = ENV_STATE_SKIP_ENTRY;
+				}
+				break;
+			case ENV_STATE_MATCH_NAME:
+				if (c == name[match_index]) {
+					match_index++;
+					if (match_index == name_len)
+						state = ENV_STATE_EXPECT_EQUAL;
+				} else if (c == '\0') {
+					state = ENV_STATE_ENTRY_START;
+				} else {
+					state = ENV_STATE_SKIP_ENTRY;
+				}
+				break;
+			case ENV_STATE_EXPECT_EQUAL:
+				if (c == '=') {
+					state = ENV_STATE_IN_VALUE;
+					value_len = 0;
+				} else if (c == '\0') {
+					state = ENV_STATE_ENTRY_START;
+				} else {
+					state = ENV_STATE_SKIP_ENTRY;
+				}
+				break;
+			case ENV_STATE_SKIP_ENTRY:
+				if (c == '\0')
+					state = ENV_STATE_ENTRY_START;
+				break;
+			case ENV_STATE_IN_VALUE:
+				if (c == '\0') {
+					value_complete = true;
+				} else {
+					if (value_len == SIZE_MAX)
+						return FUN_PLATFORM_ENV_ERROR;
+					value_len++;
+					if (value_len <= buf_size - 1)
+						out_buf[value_len - 1] = c;
+				}
+				break;
+			}
+			if (value_complete)
 				break;
 		}
-		if (j == name_len && e[j] == '=') {
-			const char *val = e + j + 1;
-			size_t k = 0;
-			while (val[k] && k < buf_size - 1) {
-				out_buf[k] = val[k];
-				k++;
-			}
-			out_buf[k] = '\0';
-			return 0;
-		}
-		while (i < env_size && env_buf[i] != '\0')
-			i++;
-		i++;
+		if (value_complete)
+			break;
 	}
-	return -1;
+
+	if (value_complete) {
+		if (value_len < buf_size) {
+			out_buf[value_len] = '\0';
+			*out_len = value_len;
+			return FUN_PLATFORM_ENV_FOUND;
+		}
+		if (value_len == SIZE_MAX)
+			return FUN_PLATFORM_ENV_ERROR;
+		*out_len = value_len + 1;
+		return FUN_PLATFORM_ENV_TOO_SMALL;
+	}
+	return FUN_PLATFORM_ENV_NOT_FOUND;
 }
 
-int fun_platform_env_lookup(const char *env_var_name, char *out_buf,
-							size_t buf_size)
+static long env_fd_reader(void *context, char *buffer, size_t size)
 {
+	long fd = (long)(intptr_t)context;
+	return syscall3(SYS_read, fd, (long)buffer, (long)size);
+}
+
+/*
+ * Look up an environment variable by name. Searches fun_arch_envp directly
+ * (no getenv()), falling back to streaming /proc/self/environ when
+ * fun_arch_envp is NULL.
+ */
+FunPlatformEnvStatus fun_platform_env_lookup(const char *name, char *out_buf,
+											 size_t buf_size, size_t *out_len)
+{
+	if (out_len)
+		*out_len = 0;
+	if (!name || name[0] == '\0' || !out_buf || buf_size == 0 || !out_len)
+		return FUN_PLATFORM_ENV_ERROR;
+
 	const char **envp = fun_arch_get_envp();
-
-	if (!env_var_name || !out_buf || buf_size == 0)
-		return -1;
-
 	if (envp) {
 		size_t name_len = 0;
-		while (env_var_name[name_len])
+		while (name[name_len])
 			name_len++;
 
 		for (int i = 0; envp[i] != NULL; i++) {
 			const char *e = envp[i];
 			size_t j;
 			for (j = 0; j < name_len; j++) {
-				if (e[j] != env_var_name[j])
+				if (e[j] != name[j])
 					break;
 			}
 			if (j == name_len && e[j] == '=') {
 				const char *val = e + j + 1;
-				size_t k = 0;
-				while (val[k] && k < buf_size - 1) {
-					out_buf[k] = val[k];
-					k++;
+				size_t len = 0;
+				while (val[len])
+					len++;
+				if (len + 1u > buf_size) {
+					*out_len = len + 1u;
+					return FUN_PLATFORM_ENV_TOO_SMALL;
 				}
-				out_buf[k] = '\0';
-				return 0;
+				for (size_t k = 0; k < len; k++)
+					out_buf[k] = val[k];
+				out_buf[len] = '\0';
+				*out_len = len;
+				return FUN_PLATFORM_ENV_FOUND;
 			}
 		}
-		return -1;
+		return FUN_PLATFORM_ENV_NOT_FOUND;
 	}
 
-	/* read_environ_block() writes buffer[bytes_read] and derives the read
-	 * limit from this array's size. */
-	char env_buf[ENV_FALLBACK_CAPACITY + 1];
-	_Static_assert(sizeof(env_buf) == ENV_FALLBACK_CAPACITY + 1,
-				   "env fallback buffer must be ENV_FALLBACK_CAPACITY + 1");
-	size_t bytes_read = 0;
-	int ret = read_environ_block(env_buf, sizeof(env_buf), &bytes_read);
-	if (ret != 0)
-		return -1;
-
-	return lookup_in_env_buffer(env_var_name, env_buf, bytes_read, out_buf,
-								buf_size);
+	long fd = syscall2(SYS_open, (long)"/proc/self/environ", O_RDONLY);
+	if (fd < 0) {
+		*out_len = 0;
+		return FUN_PLATFORM_ENV_ERROR;
+	}
+	FunPlatformEnvStatus status = fun_config_env_stream_lookup(
+		name, env_fd_reader, (void *)(intptr_t)fd, out_buf, buf_size, out_len);
+	syscall1(SYS_close, fd);
+	return status;
 }
 
 /*

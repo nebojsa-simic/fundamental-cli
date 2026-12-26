@@ -66,21 +66,43 @@ int config_init_example(int argc, const char **argv)
 ```
 
 **App identity and environment prefix:**
-- A non-NULL, non-empty `app_name` is used directly; an empty app name returns
-  `ERROR_CODE_CONFIG_INVALID_APP_NAME`, and a NULL `Config` returns
-  `ERROR_CODE_NULL_POINTER`.
-- A NULL `app_name` resolves identity as `FUNDAMENTAL_APP_NAME`, else
-  `basename(argv[0])` with directory and trailing `.exe` stripped, else no
-  identity. With no identity there is no INI file, no environment prefix, and
-  only `--config:` values are read.
+- A non-NULL, non-empty `app_name` shorter than `CONFIG_APP_NAME_MAX` is used
+  directly. Empty or overlong names (length `>= CONFIG_APP_NAME_MAX`) return
+  `ERROR_CODE_CONFIG_INVALID_APP_NAME`; names are never truncated. A NULL
+  `Config` returns `ERROR_CODE_NULL_POINTER`.
+- A NULL `app_name` resolves identity as `FUNDAMENTAL_APP_NAME` (read in full;
+  overlong values are rejected with `ERROR_CODE_CONFIG_INVALID_APP_NAME`, empty
+  ones fall through to argv), else `basename(argv[0])` with directory and
+  trailing `.exe` stripped (length judged after stripping; overlong basenames
+  are rejected), else no identity. With no identity there is no INI file, no
+  environment prefix, and only `--config:` values are read.
 - The environment prefix uppercases the app name and turns every character not
   in `[A-Za-z0-9]` into `_` (`fundamental-cli` -> `FUNDAMENTAL_CLI_`). Keys keep
-  the dot-to-underscore uppercase transform.
+  the dot-to-underscore uppercase transform. The transformed name is built at
+  full length (no 512-byte truncation); allocation failure propagates.
 - The INI file is loaded through the handle/stream APIs up to
   `CONFIG_INI_MAX_BYTES` (2 MiB); entries are bounded by `CONFIG_INI_KEY_MAX`
   (256) and `CONFIG_INI_VALUE_MAX` (2048), overlong key/value lines are ignored
   whole, and duplicate keys keep the first value silently. A missing INI file
   yields zero pairs without error.
+- Portable INI path limits apply on all platforms: when the `{app_name}.ini`
+  filename component exceeds 255 bytes (`CONFIG_INI_FILENAME_MAX`) or the raw
+  concatenated full path `strlen(exe_dir) + separator + strlen(app_name) + 4`
+  (where separator is omitted when `exe_dir` already ends in `/` or `\`) is at
+  least 260 bytes (`CONFIG_INI_PATH_MAX`), computed before `Path` parsing,
+  rendering or normalization, INI loading and path capture are skipped. Init
+  still succeeds, the full app name is used for environment-prefix lookups,
+  `ini_path_valid` stays false with an empty path buffer, and
+  `fun_config_set_ini()` returns `ERROR_CODE_CONFIG_INI_NOT_FOUND`.
+- CLI and environment values are stored as owned per-entry copies and are
+  lossless up to platform environment limits: there is no 1024-byte lookup
+  buffer truncation and no Linux 64 KiB `/proc/self/environ` cap. Environment
+  lookup failures propagate as `ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED` (or the
+  allocation error) from initialization and from getters; they are never
+  hidden by falling back to INI.
+- Initialization propagates errors: invalid app name, environment identity
+  lookup failures, CLI parse errors, INI open/read failures and allocation
+  errors. On failure the `Config` is zeroed and partial state is released.
 
 **What gets loaded:**
 - CLI: `./myapp --config:database.host=localhost`
@@ -117,6 +139,11 @@ void required_string_example(Config *config)
 - Required values should have explicit error handling
 - Inform user which required value is missing
 - Consider exiting if required config is absent
+- Only `ERROR_CODE_CONFIG_KEY_NOT_FOUND` means "absent"; environment lookup
+  errors (`ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED`), allocation/hash-map errors
+  and `ERROR_CODE_NULL_POINTER` are returned as-is with `value == NULL`
+- `fun_config_has()` reports a missing key as `false` with no error, and every
+  other lookup error as `false` with that error propagated
 
 ---
 
@@ -150,6 +177,16 @@ int64_t timeout = fun_config_get_int_or_default(config, "timeout", 30);
 bool ssl = fun_config_get_bool_or_default(config, "ssl.enabled", true);
 int64_t max_connections = fun_config_get_int_or_default(config, "pool.max", 10);
 ```
+
+**Key Points:**
+- The `*_or_default()` wrappers substitute the default **only** when the key
+  is absent (`ERROR_CODE_CONFIG_KEY_NOT_FOUND`).
+- Parse errors (`ERROR_CODE_CONFIG_PARSE_ERROR`), environment lookup failures
+  (`ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED`), allocation/hash-map errors and
+  `ERROR_CODE_NULL_POINTER` are returned unchanged; the default is not returned.
+- Note that `fun_config_get_int_or_default()` / `fun_config_get_bool_or_default()`
+  return the result struct (`int64_tResult` / `boolResult`), not a bare value;
+  check `.error` if you need to distinguish errors from a real value.
 
 ---
 

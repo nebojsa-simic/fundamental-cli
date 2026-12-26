@@ -12,6 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../../src/config/configPlatformEnv.h"
+
 /* Saved environment from startup - NULL by default for tests */
 static const char **fun_arch_envp_local = NULL;
 
@@ -30,64 +32,102 @@ void fun_arch_set_envp(const char **envp)
  * Look up an environment variable by its fully-transformed name.
  *
  * Checks fun_arch_envp_local first (for tests), then falls back to
- * GetEnvironmentVariableA().
- *
- * @param env_var_name  Null-terminated env var name (e.g., "MYAPP_DATABASE_HOST")
- * @param out_buf       Buffer to receive the value
- * @param buf_size      Size of out_buf in bytes
- * @return 0 on success, -1 if not found or buf_size too small
+ * GetEnvironmentVariableA(). Empty, absent, long and too-small values follow
+ * the unified platform contract in configPlatformEnv.h (no truncation).
  */
-int fun_platform_env_lookup(const char *env_var_name, char *out_buf,
-							size_t buf_size)
+FunPlatformEnvStatus fun_platform_env_lookup(const char *name, char *out_buf,
+											 size_t buf_size, size_t *out_len)
 {
-	if (!env_var_name || !out_buf || buf_size == 0)
-		return -1;
+	if (out_len)
+		*out_len = 0;
+	if (!name || name[0] == '\0' || !out_buf || buf_size == 0 || !out_len)
+		return FUN_PLATFORM_ENV_ERROR;
 
 	/* Check mock environment first (for tests) */
 	const char **envp = fun_arch_get_envp();
 	if (envp) {
 		size_t name_len = 0;
-		while (env_var_name[name_len])
+		while (name[name_len])
 			name_len++;
 
 		for (int i = 0; envp[i] != NULL; i++) {
 			const char *e = envp[i];
 			size_t j;
 			for (j = 0; j < name_len; j++) {
-				if (e[j] != env_var_name[j])
+				if (e[j] != name[j])
 					break;
 			}
 			if (j == name_len && e[j] == '=') {
 				const char *val = e + j + 1;
-				size_t k = 0;
-				while (val[k] && k < buf_size - 1) {
-					out_buf[k] = val[k];
-					k++;
+				size_t len = 0;
+				while (val[len])
+					len++;
+				if (len + 1 > buf_size) {
+					*out_len = len + 1;
+					return FUN_PLATFORM_ENV_TOO_SMALL;
 				}
-				out_buf[k] = '\0';
-				return 0;
+				for (size_t k = 0; k < len; k++)
+					out_buf[k] = val[k];
+				out_buf[len] = '\0';
+				*out_len = len;
+				return FUN_PLATFORM_ENV_FOUND;
 			}
 		}
-		return -1;
+		return FUN_PLATFORM_ENV_NOT_FOUND;
 	}
 
-	/* No mock environment - use real Windows environment */
+	/* No mock environment - use real Windows environment. */
 	SetLastError(ERROR_SUCCESS);
-	DWORD result =
-		GetEnvironmentVariableA(env_var_name, out_buf, (DWORD)buf_size);
-	if (result == 0) {
-		/* 0 is "not found" or "present with an empty value"; only the
-		 * former carries ERROR_ENVVAR_NOT_FOUND. An empty value must win
-		 * over lower-priority sources like it does on Linux. */
-		if (GetLastError() == ERROR_ENVVAR_NOT_FOUND)
-			return -1;
-		out_buf[0] = '\0';
-		return 0;
+	DWORD needed = GetEnvironmentVariableA(name, NULL, 0);
+	if (needed == 0) {
+		DWORD last_error = GetLastError();
+		if (last_error == ERROR_ENVVAR_NOT_FOUND)
+			return FUN_PLATFORM_ENV_NOT_FOUND;
+		if (last_error == ERROR_SUCCESS) {
+			/* Present with an empty value (legacy empty-query case). */
+			out_buf[0] = '\0';
+			*out_len = 0;
+			return FUN_PLATFORM_ENV_FOUND;
+		}
+		return FUN_PLATFORM_ENV_ERROR;
 	}
-	if (result >= (DWORD)buf_size)
-		return -1;
+	if (needed == 1) {
+		/* Present with an empty value: required size includes NUL. */
+		out_buf[0] = '\0';
+		*out_len = 0;
+		return FUN_PLATFORM_ENV_FOUND;
+	}
+	if ((size_t)needed > buf_size) {
+		*out_len = (size_t)needed;
+		return FUN_PLATFORM_ENV_TOO_SMALL;
+	}
 
-	return 0;
+	DWORD capacity = buf_size > (size_t)0xFFFFFFFFu ? (DWORD)0xFFFFFFFFu :
+													  (DWORD)buf_size;
+	SetLastError(ERROR_SUCCESS);
+	DWORD got = GetEnvironmentVariableA(name, out_buf, capacity);
+	if (got == 0) {
+		DWORD last_error = GetLastError();
+		if (last_error == ERROR_ENVVAR_NOT_FOUND)
+			return FUN_PLATFORM_ENV_NOT_FOUND;
+		if (last_error == ERROR_SUCCESS) {
+			out_buf[0] = '\0';
+			*out_len = 0;
+			return FUN_PLATFORM_ENV_FOUND;
+		}
+		return FUN_PLATFORM_ENV_ERROR;
+	}
+	if (got >= capacity) {
+		/* The value grew between the size query and the copy. */
+		if ((size_t)got > buf_size) {
+			*out_len = (size_t)got;
+			return FUN_PLATFORM_ENV_TOO_SMALL;
+		}
+		return FUN_PLATFORM_ENV_ERROR;
+	}
+	out_buf[got] = '\0';
+	*out_len = (size_t)got;
+	return FUN_PLATFORM_ENV_FOUND;
 }
 
 /*

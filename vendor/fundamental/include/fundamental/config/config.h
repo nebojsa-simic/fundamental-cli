@@ -56,34 +56,47 @@
 	(CONFIG_INI_KEY_MAX + CONFIG_INI_VALUE_MAX + 1 + 2 + 64)
 /* Total parsed INI bytes bound (2 MiB). */
 #define CONFIG_INI_MAX_BYTES (2u * 1024u * 1024u)
+/*
+ * Portable INI path limits applied on every platform:
+ * - CONFIG_INI_FILENAME_MAX (255): the "{app_name}.ini" filename component
+ *   may not exceed 255 bytes.
+ * - CONFIG_INI_PATH_MAX (260): the raw concatenated full path
+ *   strlen(exe_dir) + separator (0 when exe_dir ends in '/' or '\', else 1)
+ *   + strlen(app_name) + 4 may not reach 260 bytes.
+ * The raw length is computed from the raw executable-directory string before
+ * Path parsing/rendering/normalization; it is explicitly NOT derived from the
+ * rendered Path string (Windows Path rendering can strip drive/UNC prefixes).
+ * When either limit is exceeded (or exe_dir is empty or the app name is not a
+ * single component), INI loading and path capture are skipped: initialization
+ * succeeds with ini_path_valid false and an empty ini_path_buf, INI is treated
+ * as absent, and fun_config_set_ini() returns ERROR_CODE_CONFIG_INI_NOT_FOUND.
+ */
+#define CONFIG_INI_FILENAME_MAX 255
+#define CONFIG_INI_PATH_MAX 260
 /* fun_config_set_ini() rewrite cap (64 KiB); larger files/results report
  * ERROR_CODE_CONFIG_INI_WRITE_TOO_LARGE. */
 #define CONFIG_INI_BUFFER_SIZE 65536
-#define CONFIG_CLI_POOL_SIZE 8192
-#define CONFIG_ENV_POOL_SIZE 8192
 #define CONFIG_PATH_MAX 512
 
 /*
- * Config struct - treat as opaque, always use API functions.
- * Do not copy this struct; pass pointers to all API functions.
- * Call fun_config_destroy() when done to release all memory.
+ * Config struct - OPAQUE. Always use the API functions.
+ *
+ * Its layout changed when the fixed CLI/environment pools were removed: every
+ * CLI, environment and INI entry is now an owned per-entry heap copy freed by
+ * fun_config_destroy(). Callers that were compiled against an older header
+ * must be recompiled. Do not copy this struct; pass pointers to all API
+ * functions. Call fun_config_destroy() when done to release all memory.
  */
 typedef struct {
 	char app_name_buf[CONFIG_APP_NAME_MAX]; /* Owned copy of app name */
 	char ini_path_buf[CONFIG_PATH_MAX]; /* Owned copy of resolved INI path */
-	HashMap cli_map; /* CLI args key→value */
+	HashMap cli_map; /* CLI args key→value (owned per-entry copies) */
 	HashMap ini_map; /* INI file key→value (owned per-entry copies) */
-	HashMap env_map; /* Env var cache key→value */
-	Memory cli_pool; /* Pool for CLI string copies */
-	size_t cli_pool_used; /* Bytes used in cli_pool */
-	Memory env_pool; /* Pool for env string copies */
-	size_t env_pool_used; /* Bytes used in env_pool */
+	HashMap env_map; /* Env var cache key→value (owned per-entry copies) */
 	bool cli_map_valid;
 	bool ini_map_valid;
 	bool env_map_valid;
-	bool cli_pool_valid;
 	bool ini_path_valid; /* ini_path_buf was captured at init */
-	bool env_pool_valid;
 } Config;
 
 /* Result type for String values */
@@ -100,18 +113,32 @@ DEFINE_RESULT_TYPE(String);
  * fun_config_destroy(). Sources cascade CLI -> environment -> INI.
  *
  * Application identity:
- * - A non-NULL, non-empty app_name is used directly.
- * - An empty app_name is ERROR_CODE_CONFIG_INVALID_APP_NAME.
- * - A NULL app_name triggers identity resolution: FUNDAMENTAL_APP_NAME wins,
- *   else basename(argv[0]) with any directory and a trailing ".exe" stripped,
- *   else no identity. The basename step is skipped without dereferencing argv
- *   when argv is NULL, argc is 0, or argv[0] is NULL or empty. With no identity
- *   no INI file is loaded and no environment prefix is used; only --config:
- *   command-line values are read.
+ * - A non-NULL, non-empty app_name shorter than CONFIG_APP_NAME_MAX is used
+ *   directly. An empty app_name or one with length >= CONFIG_APP_NAME_MAX is
+ *   ERROR_CODE_CONFIG_INVALID_APP_NAME (never truncated).
+ * - A NULL app_name triggers identity resolution: FUNDAMENTAL_APP_NAME wins
+ *   (read in full, length >= CONFIG_APP_NAME_MAX rejected with
+ *   ERROR_CODE_CONFIG_INVALID_APP_NAME; an empty value falls through to argv),
+ *   else basename(argv[0]) with any directory and a trailing ".exe" stripped
+ *   (length judged after stripping; stripped length >= CONFIG_APP_NAME_MAX is
+ *   rejected, never truncated), else no identity. The basename step is skipped
+ *   without dereferencing argv when argv is NULL, argc is 0, or argv[0] is NULL
+ *   or empty. With no identity no INI file is loaded and no environment prefix
+ *   is used; only --config: command-line values are read.
  *
  * The environment prefix is the app name uppercased with every character not
  * in [A-Za-z0-9] replaced by '_' (e.g. "fundamental-cli" -> FUNDAMENTAL_CLI_);
- * keys keep the dot-to-underscore uppercase transform.
+ * keys keep the dot-to-underscore uppercase transform. The transformed name is
+ * built at full length (no 512-byte truncation); an allocation failure
+ * propagates without looking up a partial name.
+ *
+ * CLI and environment values are stored as per-entry exact-size heap copies
+ * owned by the Config and released by fun_config_destroy(); they are lossless
+ * up to platform environment limits regardless of how many or how large other
+ * values are. Environment lookup sizes the value and retries when needed, so
+ * values are never truncated at 1024 bytes; the Linux /proc/self/environ
+ * fallback streams the whole block with no 64 KiB cap. Lookup errors surface as
+ * ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED; allocation errors propagate unchanged.
  *
  * The INI file is located at {exe_dir}/{app_name}.ini and is read eagerly and
  * without a 64 KiB cap through the file-handle/stream APIs (no stat/lseek size
@@ -124,6 +151,19 @@ DEFINE_RESULT_TYPE(String);
  * an open/read failure (for example permission denial or a refused platform I/O
  * ring) is reported as an initialisation failure.
  *
+ * Portable INI path limits apply on every platform: if the {app_name}.ini
+ * filename component exceeds CONFIG_INI_FILENAME_MAX (255) bytes or the raw
+ * concatenated path length (strlen(exe_dir) + one separator unless exe_dir
+ * ends in '/' or '\' + strlen(app_name) + 4), computed before Path
+ * parsing/rendering/normalization from the raw executable-directory string
+ * rather than from any rendered Path, reaches CONFIG_INI_PATH_MAX (260) bytes,
+ * or exe_dir is empty or the app name is not a single component, INI loading
+ * and path capture are skipped: initialization succeeds with ini_path_valid
+ * false and an empty ini_path_buf, INI is treated as absent, and
+ * fun_config_set_ini() returns ERROR_CODE_CONFIG_INI_NOT_FOUND. Initialization
+ * does not return PATH_TOO_LONG or FILE_IO_FAILED for this case. The full app
+ * name is still used for environment-prefix lookups.
+ *
  * @param config    Caller-owned Config to initialise (must not be NULL).
  * @param app_name  Application name, or NULL to resolve identity (see above).
  * @param argc      Argument count (pass 0 to skip CLI parsing).
@@ -131,7 +171,11 @@ DEFINE_RESULT_TYPE(String);
  *
  * @return AsyncResult reporting completion through its terminal status.
  *         Error codes: ERROR_CODE_NULL_POINTER (NULL config),
- *                      ERROR_CODE_CONFIG_INVALID_APP_NAME (empty app_name),
+ *                      ERROR_CODE_CONFIG_INVALID_APP_NAME (empty or overlong
+ *                      app_name / FUNDAMENTAL_APP_NAME / argv basename),
+ *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED (environment
+ *                      identity lookup failure),
+ *                      CLI parser errors (allocation, hash-map errors),
  *                      file/stream errors on INI open/read failure,
  *                      memory allocation errors.
  */
@@ -144,8 +188,10 @@ AsyncResult fun_config_init(Config *config, String app_name, int argc,
  * @param config  Pointer to Config (must not be NULL).
  * @param key     Configuration key in dotted notation (e.g., "database.host").
  *
- * @return StringResult.value contains the string on success.
+ * @return StringResult.value contains the string on success (NULL on error).
  *         Error codes: ERROR_CODE_CONFIG_KEY_NOT_FOUND,
+ *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED,
+ *                      memory allocation and hash-map errors,
  *                      ERROR_CODE_NULL_POINTER
  */
 CanReturnError(String) fun_config_get_string(Config *config, String key);
@@ -156,9 +202,11 @@ CanReturnError(String) fun_config_get_string(Config *config, String key);
  * @param config  Pointer to Config (must not be NULL).
  * @param key     Configuration key.
  *
- * @return int64_tResult.value contains the integer on success.
+ * @return int64_tResult.value contains the integer on success (0 on error).
  *         Error codes: ERROR_CODE_CONFIG_KEY_NOT_FOUND,
  *                      ERROR_CODE_CONFIG_PARSE_ERROR,
+ *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED,
+ *                      memory allocation and hash-map errors,
  *                      ERROR_CODE_NULL_POINTER
  */
 CanReturnError(int64_t) fun_config_get_int(Config *config, String key);
@@ -172,16 +220,21 @@ CanReturnError(int64_t) fun_config_get_int(Config *config, String key);
  * @param config  Pointer to Config (must not be NULL).
  * @param key     Configuration key.
  *
- * @return boolResult.value contains the boolean on success.
+ * @return boolResult.value contains the boolean on success (false on error).
  *         Error codes: ERROR_CODE_CONFIG_KEY_NOT_FOUND,
  *                      ERROR_CODE_CONFIG_PARSE_ERROR,
+ *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED,
+ *                      memory allocation and hash-map errors,
  *                      ERROR_CODE_NULL_POINTER
  */
 CanReturnError(bool) fun_config_get_bool(Config *config, String key);
 
 /*
  * Get string value or default if key not found.
- * Never returns a KEY_NOT_FOUND error.
+ * Never returns a KEY_NOT_FOUND error: the default is substituted only when
+ * the lookup reports KEY_NOT_FOUND. Every other error (environment lookup,
+ * allocation, hash-map, NULL pointer) is returned unchanged and the default is
+ * ignored.
  *
  * @param config         Pointer to Config.
  * @param key            Configuration key.
@@ -192,7 +245,10 @@ StringResult fun_config_get_string_or_default(Config *config, String key,
 
 /*
  * Get integer value or default if key not found.
- * Never returns a KEY_NOT_FOUND error.
+ * Never returns a KEY_NOT_FOUND error: the default is substituted only when
+ * the lookup reports KEY_NOT_FOUND. Parse errors, environment lookup errors,
+ * allocation/hash-map errors and NULL pointer errors are returned with the
+ * default ignored.
  *
  * @param config         Pointer to Config.
  * @param key            Configuration key.
@@ -203,7 +259,10 @@ int64_tResult fun_config_get_int_or_default(Config *config, String key,
 
 /*
  * Get boolean value or default if key not found.
- * Never returns a KEY_NOT_FOUND error.
+ * Never returns a KEY_NOT_FOUND error: the default is substituted only when
+ * the lookup reports KEY_NOT_FOUND. Parse errors, environment lookup errors,
+ * allocation/hash-map errors and NULL pointer errors are returned with the
+ * default ignored.
  *
  * @param config         Pointer to Config.
  * @param key            Configuration key.
@@ -218,8 +277,11 @@ boolResult fun_config_get_bool_or_default(Config *config, String key,
  * @param config  Pointer to Config.
  * @param key     Configuration key to check.
  *
- * @return boolResult.value = true if key found, false if not.
- *         No KEY_NOT_FOUND error is returned.
+ * @return boolResult.value = true if key found, false if not or on error.
+ *         No KEY_NOT_FOUND error is returned (missing key -> false with no
+ *         error). Every other lookup error (for example
+ *         ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED, allocation or hash-map errors)
+ *         is returned with value false and is not hidden.
  */
 boolResult fun_config_has(Config *config, String key);
 
@@ -249,7 +311,10 @@ boolResult fun_config_has(Config *config, String key);
  * init, was deleted after init, or was deleted before the write fails with
  * ERROR_CODE_CONFIG_INI_NOT_FOUND, as does a path that is a symbolic link or
  * other reparse point, so a file swapped for a link after load is never written
- * through. A non-regular target (directory, FIFO, device) or any other
+ * through. The same ERROR_CODE_CONFIG_INI_NOT_FOUND is returned when
+ * fun_config_init() skipped INI path capture under the portable
+ * CONFIG_INI_FILENAME_MAX / CONFIG_INI_PATH_MAX limits (see fun_config_init()).
+ * A non-regular target (directory, FIFO, device) or any other
  * open/read/write failure reports ERROR_CODE_CONFIG_INI_WRITE_FAILED and can
  * never block the call. fun_config_init() treats a link or non-regular INI
  * path as absent on read. App names containing '/', '\' or ':' are not used as
@@ -263,12 +328,10 @@ boolResult fun_config_has(Config *config, String key);
  * on the write open, so a failure there can leave it empty). The write does
  * not fsync.
  *
- * Value limits are silent: an environment value longer than the 1024-byte
- * lookup buffer is truncated on Linux (Windows reports the key as not found),
- * and the Linux /proc/self/environ fallback sees only the first 64 KiB of the
- * process environment block. INI entry bounds are documented on
- * fun_config_init(). Callers that must reject over-long values have to validate
- * the returned string length themselves.
+ * CLI and environment lookups are lossless up to platform environment limits:
+ * there is no fixed 1024-byte environment lookup buffer and no 64 KiB Linux
+ * /proc/self/environ fallback cap, and values are returned complete. INI entry
+ * bounds are documented on fun_config_init().
  *
  * This does not refresh the Config: accessors keep returning the values read by
  * fun_config_init() until the caller initialises the configuration again.

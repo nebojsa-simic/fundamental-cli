@@ -16,6 +16,11 @@
 #include "fundamental/stream/stream.h"
 #include "fundamental/string/string.h"
 #include "fundamental/filesystem/filesystem.h"
+
+#include "cliParser.h"
+#include "configEnvLookup.h"
+#include "configInternal.h"
+#include "configPlatformEnv.h"
 #include "iniParser.h"
 
 /* Global config instance for startup Phase 4 */
@@ -37,22 +42,9 @@ Config *fun_config_get_global(void)
  * Platform functions (implemented in arch/config/{platform}/env.c)
  * ------------------------------------------------------------------ */
 
-/* Look up a fully-transformed env var name (e.g., "MYAPP_DATABASE_HOST").
- * Returns 0 on success, -1 if not found. */
-int fun_platform_env_lookup(const char *env_var_name, char *out_buf,
-							size_t buf_size);
-
 /* Get the directory of the running executable.
  * Returns 0 on success, -1 on error. */
 int fun_platform_get_executable_dir(char *out_dir, size_t buf_size);
-
-/* ------------------------------------------------------------------
- * Internal function declarations (implemented in cliParser.c)
- * ------------------------------------------------------------------ */
-
-ErrorResult fun_cli_parse_args(int argc, const char **argv, HashMap *out_pairs,
-							   Memory pool, size_t pool_size,
-							   size_t *pool_used);
 
 /* True when app_name can be joined as a single path component */
 static bool cfg_app_name_is_single_component(const char *app_name);
@@ -96,16 +88,6 @@ static HashMapResult config_create_map(void)
 							  config_map_hash_string, config_map_equals_string);
 }
 
-/* Look up a string key in a HashMap. Returns pointer to value or NULL. */
-static const char *config_map_get(const HashMap *map, const char *key)
-{
-	char *out_val = NULL;
-	ErrorResult err = fun_hashmap_get(map, &key, &out_val);
-	if (fun_error_is_error(err))
-		return NULL;
-	return out_val;
-}
-
 /* ------------------------------------------------------------------
  * String helpers (no stdlib)
  * ------------------------------------------------------------------ */
@@ -133,57 +115,180 @@ static void cfg_strncpy(char *dst, const char *src, size_t dst_size)
 	dst[i] = '\0';
 }
 
-/* Build env var name: "{APPNAME}_{KEY}" with dots→underscores, uppercase.
- * Every app-name character outside [A-Za-z0-9] becomes '_' before upper. */
-static void config_build_env_name(const char *app_name, const char *key,
-								  char *out_buf, size_t buf_size)
+/* ------------------------------------------------------------------
+ * Environment lookup helper and transformed-name builder (D4)
+ * ------------------------------------------------------------------ */
+
+#define CONFIG_ENV_INITIAL_BUFFER 1024u
+#define CONFIG_ENV_LOOKUP_MAX_ATTEMPTS 4u
+
+static FunPlatformEnvStatus config_platform_env_lookup_adapter(const char *name,
+															   char *out_buf,
+															   size_t buf_size,
+															   size_t *out_len,
+															   void *context)
 {
-	if (!app_name || !key || !out_buf || buf_size == 0)
-		return;
-
-	size_t i = 0;
-
-	/* Sanitise and uppercase app_name */
-	for (size_t j = 0; app_name[j] && i < buf_size - 1; j++) {
-		char c = app_name[j];
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			  (c >= '0' && c <= '9'))) {
-			c = '_';
-		} else if (c >= 'a' && c <= 'z') {
-			c = (char)(c - 32);
-		}
-		out_buf[i++] = c;
-	}
-
-	/* Append '_' separator */
-	if (i < buf_size - 1)
-		out_buf[i++] = '_';
-
-	/* Uppercase key, replacing dots with underscores */
-	for (size_t j = 0; key[j] && i < buf_size - 1; j++) {
-		char c = key[j];
-		if (c >= 'a' && c <= 'z')
-			c = (char)(c - 32);
-		if (c == '.')
-			c = '_';
-		out_buf[i++] = c;
-	}
-
-	out_buf[i] = '\0';
+	(void)context;
+	return fun_platform_env_lookup(name, out_buf, buf_size, out_len);
 }
 
-/* Write a string into a pool buffer. Returns pointer to copy or NULL. */
-static char *pool_write(Memory pool, size_t pool_size, size_t *used,
-						const char *src, size_t len)
+static FunConfigEnvLookup config_production_env_lookup(void)
 {
-	if (*used + len + 1 > pool_size)
-		return NULL;
-	char *dst = (char *)pool + *used;
-	for (size_t i = 0; i < len; i++)
-		dst[i] = src[i];
-	dst[len] = '\0';
-	*used += len + 1;
-	return dst;
+	FunConfigEnvLookup lookup;
+	lookup.lookup = config_platform_env_lookup_adapter;
+	lookup.context = NULL;
+	return lookup;
+}
+
+static MemoryResult config_memory_allocate_adapter(size_t size, void *context)
+{
+	(void)context;
+	return fun_memory_allocate(size);
+}
+
+static void config_free_buffer(char *buffer)
+{
+	if (!buffer)
+		return;
+	Memory memory = buffer;
+	(void)fun_memory_free(&memory);
+}
+
+ErrorResult fun_config_env_lookup_value_with_alloc(
+	FunConfigEnvLookup lookup, const char *env_name, char **out_value,
+	bool *out_found, FunConfigAllocFn alloc, void *context)
+{
+	if (out_value)
+		*out_value = NULL;
+	if (out_found)
+		*out_found = false;
+	if (!alloc || !out_value || !out_found)
+		return ERROR_RESULT_NULL_POINTER;
+	if (!lookup.lookup || !env_name)
+		return ERROR_RESULT_NULL_POINTER;
+
+	char stack_buf[CONFIG_ENV_INITIAL_BUFFER];
+	char *buf = stack_buf;
+	char *heap_buf = NULL;
+	size_t capacity = CONFIG_ENV_INITIAL_BUFFER;
+
+	for (unsigned attempt = 0; attempt < CONFIG_ENV_LOOKUP_MAX_ATTEMPTS;
+		 attempt++) {
+		size_t len = 0;
+		FunPlatformEnvStatus status =
+			lookup.lookup(env_name, buf, capacity, &len, lookup.context);
+
+		if (status == FUN_PLATFORM_ENV_FOUND) {
+			if (len >= capacity || buf[len] != '\0') {
+				config_free_buffer(heap_buf);
+				return ERROR_RESULT_CONFIG_ENV_LOOKUP_FAILED;
+			}
+			MemoryResult copy_alloc = alloc(len + 1, context);
+			if (fun_error_is_error(copy_alloc.error)) {
+				config_free_buffer(heap_buf);
+				return copy_alloc.error;
+			}
+			char *copy = (char *)copy_alloc.value;
+			for (size_t i = 0; i < len; i++)
+				copy[i] = buf[i];
+			copy[len] = '\0';
+			config_free_buffer(heap_buf);
+			*out_value = copy;
+			*out_found = true;
+			return ERROR_RESULT_NO_ERROR;
+		}
+		if (status == FUN_PLATFORM_ENV_NOT_FOUND) {
+			config_free_buffer(heap_buf);
+			return ERROR_RESULT_NO_ERROR;
+		}
+		if (status == FUN_PLATFORM_ENV_TOO_SMALL) {
+			if (len == 0 || len <= capacity || len > SIZE_MAX - 1) {
+				config_free_buffer(heap_buf);
+				return ERROR_RESULT_CONFIG_ENV_LOOKUP_FAILED;
+			}
+			if (attempt + 1 >= CONFIG_ENV_LOOKUP_MAX_ATTEMPTS) {
+				config_free_buffer(heap_buf);
+				return ERROR_RESULT_CONFIG_ENV_LOOKUP_FAILED;
+			}
+			MemoryResult new_alloc = alloc(len, context);
+			if (fun_error_is_error(new_alloc.error)) {
+				config_free_buffer(heap_buf);
+				return new_alloc.error;
+			}
+			config_free_buffer(heap_buf);
+			heap_buf = (char *)new_alloc.value;
+			buf = heap_buf;
+			capacity = len;
+			continue;
+		}
+		/* FUN_PLATFORM_ENV_ERROR or an unknown status */
+		config_free_buffer(heap_buf);
+		return ERROR_RESULT_CONFIG_ENV_LOOKUP_FAILED;
+	}
+
+	config_free_buffer(heap_buf);
+	return ERROR_RESULT_CONFIG_ENV_LOOKUP_FAILED;
+}
+
+ErrorResult fun_config_env_lookup_value(FunConfigEnvLookup lookup,
+										const char *env_name, char **out_value,
+										bool *out_found)
+{
+	return fun_config_env_lookup_value_with_alloc(
+		lookup, env_name, out_value, out_found, config_memory_allocate_adapter,
+		NULL);
+}
+
+static char config_env_app_char(char c)
+{
+	if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		  (c >= '0' && c <= '9')))
+		return '_';
+	if (c >= 'a' && c <= 'z')
+		return (char)(c - 32);
+	return c;
+}
+
+static char config_env_key_char(char c)
+{
+	if (c >= 'a' && c <= 'z')
+		c = (char)(c - 32);
+	if (c == '.')
+		c = '_';
+	return c;
+}
+
+ErrorResult fun_config_build_env_name(const char *app_name, const char *key,
+									  FunConfigAllocFn alloc, void *context,
+									  char **out_name)
+{
+	if (!out_name)
+		return ERROR_RESULT_NULL_POINTER;
+	*out_name = NULL;
+	if (!app_name || !key || !alloc)
+		return ERROR_RESULT_NULL_POINTER;
+
+	size_t app_len = cfg_strlen(app_name);
+	size_t key_len = cfg_strlen(key);
+	if (key_len > SIZE_MAX - 2 || app_len > SIZE_MAX - 2 - key_len)
+		return ERROR_RESULT_INTEGER_OVERFLOW;
+	size_t size = app_len + key_len + 2;
+
+	MemoryResult alloc_result = alloc(size, context);
+	if (fun_error_is_error(alloc_result.error)) {
+		*out_name = NULL;
+		return alloc_result.error;
+	}
+	char *name = (char *)alloc_result.value;
+	size_t i = 0;
+	for (size_t j = 0; j < app_len; j++)
+		name[i++] = config_env_app_char(app_name[j]);
+	name[i++] = '_';
+	for (size_t j = 0; j < key_len; j++)
+		name[i++] = config_env_key_char(key[j]);
+	name[i] = '\0';
+	*out_name = name;
+	return ERROR_RESULT_NO_ERROR;
 }
 
 /* ------------------------------------------------------------------
@@ -268,66 +373,129 @@ static ErrorResult fun_parse_int(const char *value, int64_t *out_result)
 
 /* ------------------------------------------------------------------
  * Cascade lookup: CLI → env → INI
- * Returns pointer to value string, or NULL if not found.
- * For env hits, copies value into env_pool and caches in env_map.
+ * Returns the lookup error and stores an owned value pointer in *out_value.
+ * For env hits, copies key and value into env_map (owned exact-size copies).
  * ------------------------------------------------------------------ */
-static const char *config_cascade_lookup(Config *config, const char *key)
+static ErrorResult config_cascade_lookup(Config *config, const char *key,
+										 const char **out_value)
 {
-	/* 1. Check CLI map */
-	const char *val = config_map_get(&config->cli_map, key);
-	if (val)
-		return val;
+	*out_value = NULL;
 
-	/* 2. Check env var (no identity means no environment prefix) */
-	if (config->env_pool_valid && config->app_name_buf[0] != '\0') {
-		/* Check env cache first */
-		val = config_map_get(&config->env_map, key);
-		if (val)
-			return val;
+	/* 1. CLI map */
+	if (config->cli_map_valid) {
+		char *val = NULL;
+		ErrorResult err = fun_hashmap_get(&config->cli_map, &key, &val);
+		if (fun_error_is_ok(err)) {
+			*out_value = val;
+			return ERROR_RESULT_NO_ERROR;
+		}
+		if (err.code != ERROR_CODE_KEY_NOT_FOUND)
+			return err;
+	}
 
-		/* Transform key to env var name and look up */
-		char env_name[512];
-		config_build_env_name(config->app_name_buf, key, env_name,
-							  sizeof(env_name));
+	/* 2. Environment (no identity means no environment prefix) */
+	if (config->env_map_valid && config->app_name_buf[0] != '\0') {
+		char *val = NULL;
+		ErrorResult err = fun_hashmap_get(&config->env_map, &key, &val);
+		if (fun_error_is_ok(err)) {
+			*out_value = val;
+			return ERROR_RESULT_NO_ERROR;
+		}
+		if (err.code != ERROR_CODE_KEY_NOT_FOUND)
+			return err;
 
-		char env_buf[1024];
-		if (fun_platform_env_lookup(env_name, env_buf, sizeof(env_buf)) == 0) {
-			/* Cache the result: copy key and value into env_pool */
+		char *env_name = NULL;
+		err = fun_config_build_env_name(config->app_name_buf, key,
+										config_memory_allocate_adapter, NULL,
+										&env_name);
+		if (fun_error_is_error(err))
+			return err;
+
+		char *env_value = NULL;
+		bool found = false;
+		err = fun_config_env_lookup_value(config_production_env_lookup(),
+										  env_name, &env_value, &found);
+		Memory env_name_mem = env_name;
+		(void)fun_memory_free(&env_name_mem);
+		if (fun_error_is_error(err))
+			return err;
+
+		if (found) {
 			size_t key_len = cfg_strlen(key);
-			size_t val_len = cfg_strlen(env_buf);
-
-			char *key_copy = pool_write(config->env_pool, CONFIG_ENV_POOL_SIZE,
-										&config->env_pool_used, key, key_len);
-			char *val_copy = pool_write(config->env_pool, CONFIG_ENV_POOL_SIZE,
-										&config->env_pool_used, env_buf,
-										val_len);
-
-			if (key_copy && val_copy) {
-				fun_hashmap_put(&config->env_map, &key_copy, &val_copy);
-				return val_copy;
+			MemoryResult key_alloc = fun_memory_allocate(key_len + 1);
+			if (fun_error_is_error(key_alloc.error)) {
+				Memory val_mem = env_value;
+				(void)fun_memory_free(&val_mem);
+				return key_alloc.error;
 			}
+			char *key_copy = (char *)key_alloc.value;
+			for (size_t i = 0; i <= key_len; i++)
+				key_copy[i] = key[i];
+			char *val_copy = env_value;
+
+			boolResult inserted = fun_hashmap_put_if_absent(
+				&config->env_map, &key_copy, &val_copy);
+			if (fun_error_is_error(inserted.error)) {
+				Memory key_mem = key_copy;
+				Memory val_mem = val_copy;
+				(void)fun_memory_free(&key_mem);
+				(void)fun_memory_free(&val_mem);
+				return inserted.error;
+			}
+			if (!inserted.value) {
+				Memory key_mem = key_copy;
+				Memory val_mem = val_copy;
+				(void)fun_memory_free(&key_mem);
+				(void)fun_memory_free(&val_mem);
+				char *existing = NULL;
+				ErrorResult existing_err =
+					fun_hashmap_get(&config->env_map, &key, &existing);
+				if (fun_error_is_ok(existing_err)) {
+					*out_value = existing;
+					return ERROR_RESULT_NO_ERROR;
+				}
+				return ERROR_RESULT_CONFIG_ENV_LOOKUP_FAILED;
+			}
+			*out_value = val_copy;
+			return ERROR_RESULT_NO_ERROR;
 		}
 	}
 
-	/* 3. Check INI map */
+	/* 3. INI map */
 	if (config->ini_map_valid) {
-		val = config_map_get(&config->ini_map, key);
-		if (val)
-			return val;
+		char *val = NULL;
+		ErrorResult err = fun_hashmap_get(&config->ini_map, &key, &val);
+		if (fun_error_is_ok(err)) {
+			*out_value = val;
+			return ERROR_RESULT_NO_ERROR;
+		}
+		if (err.code == ERROR_CODE_KEY_NOT_FOUND)
+			return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+		return err;
 	}
 
-	return NULL;
+	return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
 }
 
 /* ------------------------------------------------------------------
  * Application identity resolution (D2)
  * ------------------------------------------------------------------ */
 
-/* Strip directory and a trailing ".exe" (case-insensitive) from argv[0]. */
-static bool config_identity_from_argv(String arg0, char *out, size_t out_size)
+/*
+ * Strip directory and a trailing ".exe" (case-insensitive) from argv[0].
+ * The length is judged after stripping; the unstripped basename is never
+ * clamped to out_size - 1. An empty result means no identity; a stripped
+ * basename of at least CONFIG_APP_NAME_MAX bytes is invalid.
+ */
+static ErrorResult config_identity_from_argv(String arg0, char *out,
+											 size_t out_size)
 {
-	if (!arg0 || arg0[0] == '\0' || !out || out_size < 2)
-		return false;
+	if (!out)
+		return ERROR_RESULT_NO_ERROR;
+	if (out_size > 0)
+		out[0] = '\0';
+	if (!arg0 || arg0[0] == '\0' || out_size < 2)
+		return ERROR_RESULT_NO_ERROR;
 
 	const char *base = arg0;
 	for (const char *p = arg0; *p; p++) {
@@ -336,8 +504,6 @@ static bool config_identity_from_argv(String arg0, char *out, size_t out_size)
 	}
 
 	size_t len = cfg_strlen(base);
-	if (len + 1 > out_size)
-		len = out_size - 1;
 	if (len >= 4) {
 		char c0 = base[len - 4];
 		char c1 = base[len - 3];
@@ -348,37 +514,66 @@ static bool config_identity_from_argv(String arg0, char *out, size_t out_size)
 			len -= 4;
 	}
 	if (len == 0)
-		return false;
+		return ERROR_RESULT_NO_ERROR;
+	if (len >= CONFIG_APP_NAME_MAX)
+		return ERROR_RESULT_CONFIG_INVALID_APP_NAME;
+	if (len + 1 > out_size)
+		return ERROR_RESULT_CONFIG_INVALID_APP_NAME;
 	for (size_t i = 0; i < len; i++)
 		out[i] = base[i];
 	out[len] = '\0';
-	return true;
+	return ERROR_RESULT_NO_ERROR;
 }
 
 /*
  * Resolve the app name when app_name is NULL:
  * FUNDAMENTAL_APP_NAME -> basename(argv[0]) -> no identity.
- * Returns false when there is no identity (out left empty).
+ * Lookup/allocation errors and overlong names propagate; *out_found is false
+ * when there is no identity (out left empty).
  */
-static bool config_resolve_identity(int argc, const char **argv, char *out,
-									size_t out_size)
+static ErrorResult config_resolve_identity(FunConfigEnvLookup env_lookup,
+										   int argc, const char **argv,
+										   char *out, size_t out_size,
+										   bool *out_found)
 {
-	out[0] = '\0';
-	if (out_size < 2)
-		return false;
+	*out_found = false;
+	if (out_size > 0)
+		out[0] = '\0';
 
-	char env_value[CONFIG_APP_NAME_MAX];
-	if (fun_platform_env_lookup("FUNDAMENTAL_APP_NAME", env_value,
-								sizeof(env_value)) == 0 &&
-		env_value[0] != '\0') {
-		cfg_strncpy(out, env_value, out_size);
-		return true;
+	char *env_value = NULL;
+	bool found = false;
+	ErrorResult err = fun_config_env_lookup_value(
+		env_lookup, "FUNDAMENTAL_APP_NAME", &env_value, &found);
+	if (fun_error_is_error(err))
+		return err;
+	if (found) {
+		size_t len = cfg_strlen(env_value);
+		if (len >= CONFIG_APP_NAME_MAX || len + 1 > out_size) {
+			Memory mem = env_value;
+			(void)fun_memory_free(&mem);
+			return ERROR_RESULT_CONFIG_INVALID_APP_NAME;
+		}
+		if (len > 0) {
+			for (size_t i = 0; i <= len; i++)
+				out[i] = env_value[i];
+			Memory mem = env_value;
+			(void)fun_memory_free(&mem);
+			*out_found = true;
+			return ERROR_RESULT_NO_ERROR;
+		}
+		/* Empty FUNDAMENTAL_APP_NAME falls through to argv. */
+		Memory mem = env_value;
+		(void)fun_memory_free(&mem);
 	}
 
-	if (argc > 0 && argv && argv[0] && argv[0][0] != '\0')
-		return config_identity_from_argv(argv[0], out, out_size);
-
-	return false;
+	if (argc > 0 && argv && argv[0] && argv[0][0] != '\0') {
+		err = config_identity_from_argv(argv[0], out, out_size);
+		if (fun_error_is_error(err))
+			return err;
+		if (out[0] != '\0')
+			*out_found = true;
+	}
+	return ERROR_RESULT_NO_ERROR;
 }
 
 /* ------------------------------------------------------------------
@@ -531,11 +726,26 @@ static ErrorResult config_load_ini_file(Config *cfg, const char *ini_path)
 }
 
 /* ------------------------------------------------------------------
- * fun_config_init
+ * fun_config_init / fun_config_init_with_ops
  * ------------------------------------------------------------------ */
 
-AsyncResult fun_config_init(Config *config, String app_name, int argc,
-							const char **argv)
+static bool config_production_get_exe_dir(char *out_dir, size_t buf_size,
+										  void *context)
+{
+	(void)context;
+	return fun_platform_get_executable_dir(out_dir, buf_size) == 0;
+}
+
+static ErrorResult config_production_cli_parse(int argc, const char **argv,
+											   HashMap *out_pairs,
+											   void *context)
+{
+	(void)context;
+	return fun_cli_parse_args(argc, argv, out_pairs);
+}
+
+AsyncResult fun_config_init_with_ops(Config *config, String app_name, int argc,
+									 const char **argv, FunConfigInitOps ops)
 {
 	if (!config)
 		return config_result_error(ERROR_RESULT_NULL_POINTER);
@@ -544,8 +754,11 @@ AsyncResult fun_config_init(Config *config, String app_name, int argc,
 	if (config == &g_config)
 		g_config_initialized = false;
 
-	if (app_name && app_name[0] == '\0')
-		return config_result_error(ERROR_RESULT_CONFIG_INVALID_APP_NAME);
+	if (app_name) {
+		size_t app_name_len = cfg_strlen(app_name);
+		if (app_name_len == 0 || app_name_len >= CONFIG_APP_NAME_MAX)
+			return config_result_error(ERROR_RESULT_CONFIG_INVALID_APP_NAME);
+	}
 
 	/* Resolve identity only when app_name is NULL. */
 	char resolved_name[CONFIG_APP_NAME_MAX];
@@ -553,8 +766,11 @@ AsyncResult fun_config_init(Config *config, String app_name, int argc,
 	bool has_identity = false;
 	const char *effective_name = app_name;
 	if (!app_name) {
-		has_identity = config_resolve_identity(argc, argv, resolved_name,
-											   sizeof(resolved_name));
+		ErrorResult identity_error =
+			config_resolve_identity(ops.env_lookup, argc, argv, resolved_name,
+									sizeof(resolved_name), &has_identity);
+		if (fun_error_is_error(identity_error))
+			return config_result_error(identity_error);
 		effective_name = resolved_name;
 	} else {
 		has_identity = true;
@@ -593,39 +809,49 @@ AsyncResult fun_config_init(Config *config, String app_name, int argc,
 	cfg->env_map = env_hm.value;
 	cfg->env_map_valid = true;
 
-	/* Allocate CLI pool */
-	MemoryResult cli_pool = fun_memory_allocate(CONFIG_CLI_POOL_SIZE);
-	if (fun_error_is_error(cli_pool.error)) {
-		error = cli_pool.error;
-		goto fail;
-	}
-	cfg->cli_pool = cli_pool.value;
-	cfg->cli_pool_valid = true;
-
-	/* Allocate env pool */
-	MemoryResult env_pool = fun_memory_allocate(CONFIG_ENV_POOL_SIZE);
-	if (fun_error_is_error(env_pool.error)) {
-		error = env_pool.error;
-		goto fail;
-	}
-	cfg->env_pool = env_pool.value;
-	cfg->env_pool_valid = true;
-
 	/* Parse CLI arguments. CLI values live only in cli_map: INI enumeration
 	 * deliberately reads ini_map, so --config: overrides are never visited. */
 	if (argc > 0 && argv) {
-		(void)fun_cli_parse_args(argc, argv, &cfg->cli_map, cfg->cli_pool,
-								 CONFIG_CLI_POOL_SIZE, &cfg->cli_pool_used);
+		if (!ops.cli_parse) {
+			error = ERROR_RESULT_NULL_POINTER;
+			goto fail;
+		}
+		error = ops.cli_parse(argc, argv, &cfg->cli_map, ops.cli_context);
+		if (fun_error_is_error(error))
+			goto fail;
 	}
 
-	/* Load the INI file only when an identity was resolved. */
+	/* Load the INI file only when an identity was resolved and the portable
+	 * path limits allow it. */
 	if (has_identity) {
 		char exe_dir[CONFIG_PATH_MAX];
-		if (fun_platform_get_executable_dir(exe_dir, sizeof(exe_dir)) == 0) {
-			/* Build INI filename: {app_name}.ini (single Path component) */
-			char ini_filename[CONFIG_PATH_MAX];
+		bool have_exe_dir = false;
+		if (ops.get_exe_dir) {
+			have_exe_dir =
+				ops.get_exe_dir(exe_dir, sizeof(exe_dir), ops.exe_dir_context);
+		} else {
+			have_exe_dir =
+				config_production_get_exe_dir(exe_dir, sizeof(exe_dir), NULL);
+		}
+
+		if (have_exe_dir) {
+			size_t dir_len = cfg_strlen(exe_dir);
 			size_t app_len = cfg_strlen(effective_name);
-			if (app_len + 4 < CONFIG_PATH_MAX) {
+			size_t filename_len = app_len + 4;
+			size_t sep = 0;
+			if (dir_len > 0 && exe_dir[dir_len - 1] != '/' &&
+				exe_dir[dir_len - 1] != '\\')
+				sep = 1;
+			size_t raw_len = dir_len + sep + filename_len;
+
+			bool ini_path_allowed =
+				dir_len > 0 && filename_len <= CONFIG_INI_FILENAME_MAX &&
+				raw_len < CONFIG_INI_PATH_MAX &&
+				cfg_app_name_is_single_component(effective_name);
+
+			if (ini_path_allowed) {
+				/* Build INI filename: {app_name}.ini */
+				char ini_filename[CONFIG_INI_FILENAME_MAX + 1];
 				for (size_t i = 0; i < app_len; i++)
 					ini_filename[i] = effective_name[i];
 				ini_filename[app_len] = '.';
@@ -633,61 +859,55 @@ AsyncResult fun_config_init(Config *config, String app_name, int argc,
 				ini_filename[app_len + 2] = 'n';
 				ini_filename[app_len + 3] = 'i';
 				ini_filename[app_len + 4] = '\0';
-			} else {
-				ini_filename[0] = '\0';
-			}
 
-			/* Build exe_dir Path. Every conversion is bounded by the Path's
-			 * capacity, so the array size is the true limit and the assertion
-			 * keeps the field and the array from drifting apart. */
-			char exe_dir_buf[CONFIG_PATH_MAX];
-			const char *exe_dir_comps[FUN_PATH_MAX_COMPONENTS];
-			_Static_assert(sizeof(exe_dir_comps) / sizeof(exe_dir_comps[0]) ==
-							   FUN_PATH_MAX_COMPONENTS,
-						   "exe_dir_comps must match FUN_PATH_MAX_COMPONENTS");
-			Path exe_dir_path = { exe_dir_comps, 0, false,
-								  FUN_PATH_MAX_COMPONENTS };
-			ErrorResult exe_dir_err = fun_path_from_cstr(
-				exe_dir, exe_dir_buf, sizeof(exe_dir_buf), &exe_dir_path);
+				/* Build exe_dir Path. Every conversion is bounded by the
+				 * Path's capacity, so the array size is the true limit and the
+				 * assertion keeps the field and the array from drifting
+				 * apart. */
+				char exe_dir_buf[CONFIG_PATH_MAX];
+				const char *exe_dir_comps[FUN_PATH_MAX_COMPONENTS];
+				_Static_assert(
+					sizeof(exe_dir_comps) / sizeof(exe_dir_comps[0]) ==
+						FUN_PATH_MAX_COMPONENTS,
+					"exe_dir_comps must match FUN_PATH_MAX_COMPONENTS");
+				Path exe_dir_path = { exe_dir_comps, 0, false,
+									  FUN_PATH_MAX_COMPONENTS };
+				ErrorResult exe_dir_err = fun_path_from_cstr(
+					exe_dir, exe_dir_buf, sizeof(exe_dir_buf), &exe_dir_path);
 
-			/* Join exe_dir + ini_filename -> full ini Path */
-			const char *ini_comp[] = { ini_filename };
-			Path ini_file_path = { ini_comp, 1, false, 1 };
-			const char *joined_comps[FUN_PATH_MAX_COMPONENTS + 1];
-			_Static_assert(
-				sizeof(joined_comps) / sizeof(joined_comps[0]) ==
-					FUN_PATH_MAX_COMPONENTS + 1,
-				"joined_comps must match FUN_PATH_MAX_COMPONENTS + 1");
-			Path joined_path = { joined_comps, 0, false,
-								 FUN_PATH_MAX_COMPONENTS + 1 };
-			ErrorResult join_err =
-				fun_path_join(exe_dir_path, ini_file_path, &joined_path);
+				/* Join exe_dir + ini_filename -> full ini Path */
+				const char *ini_comp[] = { ini_filename };
+				Path ini_file_path = { ini_comp, 1, false, 1 };
+				const char *joined_comps[FUN_PATH_MAX_COMPONENTS + 1];
+				_Static_assert(
+					sizeof(joined_comps) / sizeof(joined_comps[0]) ==
+						FUN_PATH_MAX_COMPONENTS + 1,
+					"joined_comps must match FUN_PATH_MAX_COMPONENTS + 1");
+				Path joined_path = { joined_comps, 0, false,
+									 FUN_PATH_MAX_COMPONENTS + 1 };
+				ErrorResult join_err =
+					fun_path_join(exe_dir_path, ini_file_path, &joined_path);
 
-			/* Convert to string for the handle open. A path that could not be
-			 * built is treated as "no INI source" rather than truncated. */
-			char ini_path[CONFIG_PATH_MAX];
-			ini_path[0] = '\0';
-			ErrorResult path_err = ERROR_RESULT_NO_ERROR;
-			if (fun_error_is_ok(exe_dir_err) && fun_error_is_ok(join_err))
-				path_err =
-					fun_path_to_string(joined_path, ini_path, sizeof(ini_path));
+				/* Convert to string for the handle open. A path that could
+				 * not be built is treated as "no INI source" rather than
+				 * truncated. */
+				char ini_path[CONFIG_PATH_MAX];
+				ini_path[0] = '\0';
+				ErrorResult path_err = ERROR_RESULT_NO_ERROR;
+				if (fun_error_is_ok(exe_dir_err) && fun_error_is_ok(join_err))
+					path_err = fun_path_to_string(joined_path, ini_path,
+												  sizeof(ini_path));
 
-			/* Remember the path so fun_config_set_ini() can persist to it,
-			 * even when the file does not exist yet. Only a fully built path
-			 * qualifies: the empty-filename branch above leaves it invalid so
-			 * a write can never open the executable directory. */
-			if (ini_filename[0] != '\0' && fun_error_is_ok(path_err) &&
-				ini_path[0] != '\0' &&
-				cfg_app_name_is_single_component(effective_name)) {
-				cfg_strncpy(cfg->ini_path_buf, ini_path, CONFIG_PATH_MAX);
-				cfg->ini_path_valid = true;
-			}
+				if (fun_error_is_ok(path_err) && ini_path[0] != '\0') {
+					cfg_strncpy(cfg->ini_path_buf, ini_path, CONFIG_PATH_MAX);
+					cfg->ini_path_valid = true;
+				}
 
-			if (ini_filename[0] != '\0' && fun_error_is_ok(path_err) &&
-				cfg_app_name_is_single_component(effective_name)) {
-				error = config_load_ini_file(cfg, ini_path);
-				if (fun_error_is_error(error))
-					goto fail;
+				if (fun_error_is_ok(path_err)) {
+					error = config_load_ini_file(cfg, ini_path);
+					if (fun_error_is_error(error))
+						goto fail;
+				}
 			}
 		}
 	}
@@ -700,6 +920,15 @@ fail:
 	fun_config_destroy(config);
 	*config = (Config){ 0 };
 	return config_result_error(error);
+}
+
+AsyncResult fun_config_init(Config *config, String app_name, int argc,
+							const char **argv)
+{
+	FunConfigInitOps ops = { 0 };
+	ops.env_lookup = config_production_env_lookup();
+	ops.cli_parse = config_production_cli_parse;
+	return fun_config_init_with_ops(config, app_name, argc, argv, ops);
 }
 
 /* ------------------------------------------------------------------
@@ -715,14 +944,12 @@ StringResult fun_config_get_string(Config *config, String key)
 		return result;
 	}
 
-	const char *val = config_cascade_lookup(config, key);
-	if (!val) {
-		result.error = ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+	const char *val = NULL;
+	result.error = config_cascade_lookup(config, key, &val);
+	if (fun_error_is_error(result.error))
 		return result;
-	}
 
 	result.value = val;
-	result.error = ERROR_RESULT_NO_ERROR;
 	return result;
 }
 
@@ -739,15 +966,15 @@ int64_tResult fun_config_get_int(Config *config, String key)
 		return result;
 	}
 
-	const char *val = config_cascade_lookup(config, key);
-	if (!val) {
-		result.error = ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+	const char *val = NULL;
+	result.error = config_cascade_lookup(config, key, &val);
+	if (fun_error_is_error(result.error))
 		return result;
-	}
 
 	int64_t parsed = 0;
 	result.error = fun_parse_int(val, &parsed);
-	result.value = parsed;
+	if (fun_error_is_ok(result.error))
+		result.value = parsed;
 	return result;
 }
 
@@ -764,15 +991,15 @@ boolResult fun_config_get_bool(Config *config, String key)
 		return result;
 	}
 
-	const char *val = config_cascade_lookup(config, key);
-	if (!val) {
-		result.error = ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+	const char *val = NULL;
+	result.error = config_cascade_lookup(config, key, &val);
+	if (fun_error_is_error(result.error))
 		return result;
-	}
 
 	bool parsed = false;
 	result.error = fun_parse_bool(val, &parsed);
-	result.value = parsed;
+	if (fun_error_is_ok(result.error))
+		result.value = parsed;
 	return result;
 }
 
@@ -826,7 +1053,14 @@ boolResult fun_config_has(Config *config, String key)
 		return result;
 	}
 
-	result.value = (config_cascade_lookup(config, key) != NULL);
+	const char *val = NULL;
+	ErrorResult err = config_cascade_lookup(config, key, &val);
+	if (fun_error_is_ok(err)) {
+		result.value = true;
+		return result;
+	}
+	if (err.code != ERROR_CODE_CONFIG_KEY_NOT_FOUND)
+		result.error = err;
 	return result;
 }
 
@@ -1079,9 +1313,9 @@ size_tResult fun_config_for_each_ini(Config *config, FunConfigIniEachFn each,
  * fun_config_destroy (tasks 26, 2.13, 81-86)
  * ------------------------------------------------------------------ */
 
-/* Free the exact-sized per-entry INI copies owned by the INI map. */
-static bool config_ini_entry_free(const void *key_slot, const void *value_slot,
-								  void *context)
+/* Free the exact-sized per-entry string copies owned by a string map. */
+static bool config_string_entry_free(const void *key_slot,
+									 const void *value_slot, void *context)
 {
 	(void)context;
 	char *key = *(char *const *)key_slot;
@@ -1097,6 +1331,11 @@ static bool config_ini_entry_free(const void *key_slot, const void *value_slot,
 	return true;
 }
 
+static bool config_map_has_string_layout(const HashMap *map)
+{
+	return map->key_size == sizeof(char *) && map->value_size == sizeof(char *);
+}
+
 voidResult fun_config_destroy(Config *config)
 {
 	voidResult result;
@@ -1108,32 +1347,27 @@ voidResult fun_config_destroy(Config *config)
 	if (config == &g_config)
 		g_config_initialized = false;
 
-	/* Destroy hashmaps (frees bucket allocations) */
+	/* Destroy hashmaps (free owned string copies, then bucket allocations) */
 	if (config->cli_map_valid) {
+		if (config_map_has_string_layout(&config->cli_map))
+			(void)fun_hashmap_for_each(&config->cli_map,
+									   config_string_entry_free, NULL);
 		fun_hashmap_destroy(&config->cli_map);
 		config->cli_map_valid = false;
 	}
 	if (config->ini_map_valid) {
-		if (config->ini_map.key_size == sizeof(char *) &&
-			config->ini_map.value_size == sizeof(char *))
-			(void)fun_hashmap_for_each(&config->ini_map, config_ini_entry_free,
-									   NULL);
+		if (config_map_has_string_layout(&config->ini_map))
+			(void)fun_hashmap_for_each(&config->ini_map,
+									   config_string_entry_free, NULL);
 		fun_hashmap_destroy(&config->ini_map);
 		config->ini_map_valid = false;
 	}
 	if (config->env_map_valid) {
+		if (config_map_has_string_layout(&config->env_map))
+			(void)fun_hashmap_for_each(&config->env_map,
+									   config_string_entry_free, NULL);
 		fun_hashmap_destroy(&config->env_map);
 		config->env_map_valid = false;
-	}
-
-	/* Free memory pools */
-	if (config->cli_pool_valid) {
-		fun_memory_free(&config->cli_pool);
-		config->cli_pool_valid = false;
-	}
-	if (config->env_pool_valid) {
-		fun_memory_free(&config->env_pool);
-		config->env_pool_valid = false;
 	}
 
 	/* A destroyed Config must not retain a writable file path */
