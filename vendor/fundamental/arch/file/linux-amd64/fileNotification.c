@@ -63,14 +63,6 @@ struct inotify_event {
 	char name[];
 };
 
-static void strlen_local(const char *s, size_t *len)
-{
-	*len = 0;
-	while (s[*len] != '\0') {
-		(*len)++;
-	}
-}
-
 static bool get_parent_dir(const char *path, char *dir_buf, size_t capacity)
 {
 	if (path == NULL || dir_buf == NULL || capacity == 0)
@@ -97,19 +89,6 @@ static bool get_parent_dir(const char *path, char *dir_buf, size_t capacity)
 		dir_buf[1] = '\0';
 	}
 	return true;
-}
-
-static void get_filename(const char *path, const char **filename)
-{
-	size_t len;
-	strlen_local(path, &len);
-
-	*filename = path;
-	for (size_t i = 0; i < len; i++) {
-		if (path[i] == '/') {
-			*filename = &path[i + 1];
-		}
-	}
 }
 
 AsyncResult fun_register_file_change_notification(String filePath,

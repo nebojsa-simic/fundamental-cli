@@ -67,12 +67,14 @@ DWORD WINAPI file_monitor_thread(LPVOID param)
 				fileName[len] = L'\0';
 
 				// Convert back to UTF-8 if needed and call the callback
-				char utf8_filename[512];
-				WideCharToMultiByte(CP_UTF8, 0, fileName, -1, utf8_filename,
-									512, NULL, NULL);
+				char utf8_filename[768];
+				int utf8_len =
+					WideCharToMultiByte(CP_UTF8, 0, fileName, -1, utf8_filename,
+										(int)sizeof(utf8_filename), NULL, NULL);
 
 				// Call the user-provided callback
-				state->callback(utf8_filename);
+				if (utf8_len > 0)
+					state->callback(utf8_filename);
 			}
 		} else {
 			// On error, sleep briefly and continue
