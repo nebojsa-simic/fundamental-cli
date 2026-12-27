@@ -1,0 +1,7 @@
+# Shell scripts must run under bash on every platform, so they are stored and
+# checked out with LF regardless of the developer's core.autocrlf setting.
+*.sh text eol=lf
+
+# Batch scripts run under cmd.exe, which expects CRLF in the worktree. Git
+# still stores the normalized LF form in the index.
+*.bat text eol=crlf
