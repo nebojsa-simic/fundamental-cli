@@ -20,6 +20,7 @@
 #include "cliParser.h"
 #include "configEnvLookup.h"
 #include "configInternal.h"
+#include "configIniPlatform.h"
 #include "configPlatformEnv.h"
 #include "iniParser.h"
 #include "iniWriter.h"
@@ -372,13 +373,17 @@ static ErrorResult fun_parse_int(const char *value, int64_t *out_result)
 	return ERROR_RESULT_NO_ERROR;
 }
 
+static ErrorResult config_ini_lookup_key(Config *config, const char *key,
+										 const char **out_value);
+
 /* ------------------------------------------------------------------
  * Cascade lookup: CLI → env → INI
  * Returns the lookup error and stores an owned value pointer in *out_value.
  * For env hits, copies key and value into env_map (owned exact-size copies).
  * ------------------------------------------------------------------ */
-static ErrorResult config_cascade_lookup(Config *config, const char *key,
-										 const char **out_value)
+static ErrorResult config_cascade_lookup_cli_env(Config *config,
+												 const char *key,
+												 const char **out_value)
 {
 	*out_value = NULL;
 
@@ -462,20 +467,17 @@ static ErrorResult config_cascade_lookup(Config *config, const char *key,
 		}
 	}
 
-	/* 3. INI map */
-	if (config->ini_map_valid) {
-		char *val = NULL;
-		ErrorResult err = fun_hashmap_get(&config->ini_map, &key, &val);
-		if (fun_error_is_ok(err)) {
-			*out_value = val;
-			return ERROR_RESULT_NO_ERROR;
-		}
-		if (err.code == ERROR_CODE_KEY_NOT_FOUND)
-			return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
-		return err;
-	}
-
 	return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+}
+
+static ErrorResult config_cascade_lookup(Config *config, const char *key,
+										 const char **out_value)
+{
+	*out_value = NULL;
+	ErrorResult err = config_cascade_lookup_cli_env(config, key, out_value);
+	if (err.code != ERROR_CODE_CONFIG_KEY_NOT_FOUND)
+		return err;
+	return config_ini_lookup_key(config, key, out_value);
 }
 
 /* ------------------------------------------------------------------
@@ -605,9 +607,229 @@ static AsyncResult config_result_error(ErrorResult error)
  * INI store (per-entry exact allocations, first-wins duplicates)
  * ------------------------------------------------------------------ */
 
+#ifdef FUN_INI_TEST_SEAMS
+static int g_ini_seam_stream_alloc_fail = 0;
+static ErrorResult g_ini_seam_stream_alloc_error = { 0 };
+static int g_ini_seam_open_fail = 0;
+static ErrorResult g_ini_seam_open_error = { 0 };
+static int g_ini_seam_stream_read_fail = 0;
+static ErrorResult g_ini_seam_stream_read_error = { 0 };
+static int g_ini_seam_entry_fail = 0;
+static ErrorResult g_ini_seam_entry_error = { 0 };
+static int g_ini_seam_retired_fail = 0;
+static ErrorResult g_ini_seam_retired_error = { 0 };
+static int g_ini_seam_retired_pairs_fail = 0;
+static ErrorResult g_ini_seam_retired_pairs_error = { 0 };
+static int g_ini_seam_snapshot_alloc_fail = 0;
+static ErrorResult g_ini_seam_snapshot_alloc_error = { 0 };
+static int g_ini_seam_snapshot_overflow = 0;
+static int g_ini_seam_replacement_fail = 0;
+static ErrorResult g_ini_seam_replacement_error = { 0 };
+static int g_ini_seam_close_fail = 0;
+static int g_ini_seam_close_mode = 0;
+static ErrorResult g_ini_seam_close_error = { 0 };
+static int g_ini_seam_stamp_fail = 0;
+static ErrorResult g_ini_seam_stamp_error = { 0 };
+static bool g_ini_stamp_override_active = false;
+static ConfigIniChangeStamp g_ini_stamp_seq[64];
+static size_t g_ini_stamp_seq_count = 0;
+static size_t g_ini_stamp_seq_index = 0;
+static ConfigIniChangeStamp g_ini_stamp_seq_final = { 0 };
+#endif
+
+#define CONFIG_INI_CHUNK_SIZE 4096u
+#define CONFIG_INI_GUARD_MAX_RESTARTS 3u
+
+typedef struct {
+	char *key;
+	char *value;
+} ConfigIniRetiredPair;
+
+typedef struct ConfigIniRetired {
+	struct ConfigIniRetired *next;
+	size_t count;
+	ConfigIniRetiredPair *pairs;
+} ConfigIniRetired;
+
+struct ConfigIniStream {
+	FileHandle handle;
+	bool handle_open;
+	FunFileStreamState file_state;
+	FunStream stream;
+	IniLexer lexer;
+	char read_buf[CONFIG_INI_CHUNK_SIZE];
+	size_t parsed_bytes;
+	bool complete;
+	bool absent;
+	bool input_end;
+	ErrorResult failure;
+	ConfigIniChangeStamp stamp;
+	bool has_stamp;
+	ConfigIniRetired *retired;
+};
+
+typedef struct ConfigIniStream ConfigIniStream;
+
+typedef struct {
+	unsigned restarts;
+} ConfigIniAccess;
+
+#ifdef FUN_INI_TEST_SEAMS
+void fun_config_test_reset_ini_seams(void)
+{
+	g_ini_seam_stream_alloc_fail = 0;
+	g_ini_seam_stream_alloc_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_open_fail = 0;
+	g_ini_seam_open_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_stream_read_fail = 0;
+	g_ini_seam_stream_read_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_entry_fail = 0;
+	g_ini_seam_entry_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_retired_fail = 0;
+	g_ini_seam_retired_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_retired_pairs_fail = 0;
+	g_ini_seam_retired_pairs_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_snapshot_alloc_fail = 0;
+	g_ini_seam_snapshot_alloc_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_snapshot_overflow = 0;
+	g_ini_seam_replacement_fail = 0;
+	g_ini_seam_replacement_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_close_fail = 0;
+	g_ini_seam_close_mode = 0;
+	g_ini_seam_close_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_stamp_fail = 0;
+	g_ini_seam_stamp_error = ERROR_RESULT_NO_ERROR;
+	g_ini_stamp_override_active = false;
+	g_ini_stamp_seq_count = 0;
+	g_ini_stamp_seq_index = 0;
+	g_ini_stamp_seq_final = (ConfigIniChangeStamp){ 0 };
+}
+
+void fun_config_test_fail_stream_alloc(int fail_count, ErrorResult error)
+{
+	g_ini_seam_stream_alloc_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_stream_alloc_error = error;
+}
+
+void fun_config_test_fail_open(int fail_count, ErrorResult error)
+{
+	g_ini_seam_open_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_open_error = error;
+}
+
+void fun_config_test_fail_stream_read(int fail_count, ErrorResult error)
+{
+	g_ini_seam_stream_read_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_stream_read_error = error;
+}
+
+void fun_config_test_fail_entry_alloc(int fail_count, ErrorResult error)
+{
+	g_ini_seam_entry_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_entry_error = error;
+}
+
+void fun_config_test_fail_retired_alloc(int fail_count, ErrorResult error)
+{
+	g_ini_seam_retired_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_retired_error = error;
+}
+
+void fun_config_test_fail_retired_pairs_alloc(int fail_count, ErrorResult error)
+{
+	g_ini_seam_retired_pairs_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_retired_pairs_error = error;
+}
+
+void fun_config_test_fail_snapshot_alloc(int fail_count, ErrorResult error)
+{
+	g_ini_seam_snapshot_alloc_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_snapshot_alloc_error = error;
+}
+
+void fun_config_test_force_snapshot_overflow(int fail_count)
+{
+	g_ini_seam_snapshot_overflow = fail_count > 0 ? fail_count : 0;
+}
+
+void fun_config_test_fail_replacement_map(int fail_count, ErrorResult error)
+{
+	g_ini_seam_replacement_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_replacement_error = error;
+}
+
+void fun_config_test_set_close_failure(int mode, int fail_count,
+									   ErrorResult error)
+{
+	g_ini_seam_close_mode = mode;
+	g_ini_seam_close_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_close_error = error;
+}
+
+void fun_config_test_set_stamp_sequence(const ConfigIniChangeStamp *stamps,
+										size_t count,
+										ConfigIniChangeStamp final_stamp)
+{
+	if (!stamps || count == 0) {
+		g_ini_stamp_override_active = false;
+		g_ini_stamp_seq_count = 0;
+		g_ini_stamp_seq_index = 0;
+		return;
+	}
+	if (count > sizeof(g_ini_stamp_seq) / sizeof(g_ini_stamp_seq[0]))
+		count = sizeof(g_ini_stamp_seq) / sizeof(g_ini_stamp_seq[0]);
+	for (size_t i = 0; i < count; i++)
+		g_ini_stamp_seq[i] = stamps[i];
+	g_ini_stamp_seq_count = count;
+	g_ini_stamp_seq_index = 0;
+	g_ini_stamp_seq_final = final_stamp;
+	g_ini_stamp_override_active = true;
+}
+
+void fun_config_test_clear_stamp_override(void)
+{
+	g_ini_stamp_override_active = false;
+	g_ini_stamp_seq_count = 0;
+	g_ini_stamp_seq_index = 0;
+}
+
+void fun_config_test_fail_stamp_query(int fail_count, ErrorResult error)
+{
+	g_ini_seam_stamp_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_stamp_error = error;
+}
+
+bool fun_config_test_get_ini_state(const Config *config,
+								   ConfigIniTestState *out)
+{
+	if (!config || !out)
+		return false;
+	*out = (ConfigIniTestState){ 0 };
+	const struct ConfigIniStream *s = config->ini_stream;
+	if (!s)
+		return true;
+	out->has_stream = true;
+	out->handle_open = s->handle_open;
+	out->has_stamp = s->has_stamp;
+	out->stamp = s->stamp;
+	out->complete = s->complete;
+	out->absent = s->absent;
+	out->input_end = s->input_end;
+	out->parsed_bytes = s->parsed_bytes;
+	out->failure_code = s->failure.code;
+	return true;
+}
+#endif
+
 static ErrorResult config_store_ini_pair(Config *cfg, const char *key,
 										 const char *value)
 {
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_entry_fail > 0) {
+		g_ini_seam_entry_fail--;
+		return g_ini_seam_entry_error;
+	}
+#endif
 	size_t key_len = cfg_strlen(key);
 	size_t value_len = cfg_strlen(value);
 
@@ -642,88 +864,521 @@ static ErrorResult config_store_ini_pair(Config *cfg, const char *key,
 	return ERROR_RESULT_NO_ERROR;
 }
 
-/*
- * Read the INI file eagerly through the handle/stream APIs and feed it to the
- * incremental lexer. Returns an error on open/read/close failure; a missing or
- * absent (link/non-regular) INI path yields no pairs and no error.
- */
-static ErrorResult config_load_ini_file(Config *cfg, const char *ini_path)
+static bool config_ini_key_in_map(Config *cfg, const char *key)
 {
-	FileHandle handle = { 0 };
-	ErrorResult open_err = fun_async_await_result(
-		fun_file_open(&handle, ini_path, FUN_FILE_READ, FILE_MODE_AUTO), -1);
+	char *val = NULL;
+	return fun_error_is_ok(fun_hashmap_get(&cfg->ini_map, &key, &val));
+}
+
+static bool config_ini_stamp_equal(const ConfigIniChangeStamp *a,
+								   const ConfigIniChangeStamp *b)
+{
+	return a->size == b->size && a->mtime_sec == b->mtime_sec &&
+		   a->mtime_nsec == b->mtime_nsec && a->ctime_sec == b->ctime_sec &&
+		   a->ctime_nsec == b->ctime_nsec;
+}
+
+static ErrorResult config_ini_query_stamp(ConfigIniStream *s,
+										  ConfigIniChangeStamp *out)
+{
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_stamp_fail > 0) {
+		g_ini_seam_stamp_fail--;
+		return g_ini_seam_stamp_error;
+	}
+	if (g_ini_stamp_override_active) {
+		if (g_ini_stamp_seq_index < g_ini_stamp_seq_count) {
+			*out = g_ini_stamp_seq[g_ini_stamp_seq_index++];
+		} else {
+			*out = g_ini_stamp_seq_final;
+		}
+		return ERROR_RESULT_NO_ERROR;
+	}
+#endif
+	return fun_platform_ini_change_stamp(&s->handle, out);
+}
+
+static void config_ini_free_retired(ConfigIniStream *s)
+{
+	if (!s)
+		return;
+	while (s->retired) {
+		ConfigIniRetired *rec = s->retired;
+		s->retired = rec->next;
+		if (rec->pairs) {
+			for (size_t i = 0; i < rec->count; i++) {
+				config_free_buffer(rec->pairs[i].key);
+				config_free_buffer(rec->pairs[i].value);
+			}
+			config_free_buffer((char *)rec->pairs);
+		}
+		config_free_buffer((char *)rec);
+	}
+}
+
+static void config_ini_free_stream(ConfigIniStream *s)
+{
+	if (!s)
+		return;
+	config_ini_free_retired(s);
+	config_free_buffer((char *)s);
+}
+
+static ErrorResult config_ini_stream_alloc(Config *cfg, ConfigIniStream **out)
+{
+	if (out)
+		*out = NULL;
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_stream_alloc_fail > 0) {
+		g_ini_seam_stream_alloc_fail--;
+		return g_ini_seam_stream_alloc_error;
+	}
+#endif
+	MemoryResult mem = fun_memory_allocate(sizeof(ConfigIniStream));
+	if (fun_error_is_error(mem.error))
+		return mem.error;
+	ConfigIniStream *s = (ConfigIniStream *)mem.value;
+	*s = (ConfigIniStream){ 0 };
+	s->handle.native_handle = -1;
+	fun_ini_lexer_init(&s->lexer);
+	cfg->ini_stream = s;
+	if (out)
+		*out = s;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+typedef struct {
+	ConfigIniRetired *rec;
+	size_t index;
+} ConfigIniRetireWalk;
+
+static bool config_ini_retire_collect(const void *key_slot,
+									  const void *value_slot, void *context)
+{
+	ConfigIniRetireWalk *walk = (ConfigIniRetireWalk *)context;
+	if (walk->index < walk->rec->count) {
+		walk->rec->pairs[walk->index].key = *(char *const *)key_slot;
+		walk->rec->pairs[walk->index].value = *(char *const *)value_slot;
+		walk->index++;
+	}
+	return true;
+}
+
+/*
+ * Reset the INI cache and parser state for an in-place change. Allocates the
+ * retirement record (sized for the old map entry count) and the replacement
+ * empty map before detaching or mutating anything; on allocation failure the
+ * old cache/handle/stream/stamp state is left intact and the error is not
+ * stored sticky.
+ */
+static ErrorResult
+config_ini_perform_reset(Config *cfg, ConfigIniStream *s,
+						 const ConfigIniChangeStamp *observed)
+{
+	size_t count = 0;
+	if (cfg->ini_map_valid)
+		count = fun_hashmap_size(&cfg->ini_map);
+
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_retired_fail > 0) {
+		g_ini_seam_retired_fail--;
+		return g_ini_seam_retired_error;
+	}
+#endif
+	MemoryResult rec_mem = fun_memory_allocate(sizeof(ConfigIniRetired));
+	if (fun_error_is_error(rec_mem.error))
+		return rec_mem.error;
+	ConfigIniRetired *rec = (ConfigIniRetired *)rec_mem.value;
+	*rec = (ConfigIniRetired){ 0 };
+	rec->count = count;
+	if (count > 0) {
+		if (count > SIZE_MAX / sizeof(ConfigIniRetiredPair)) {
+			config_free_buffer((char *)rec);
+			return ERROR_RESULT_MEMORY_ALLOCATION_FAILED;
+		}
+#ifdef FUN_INI_TEST_SEAMS
+		if (g_ini_seam_retired_pairs_fail > 0) {
+			g_ini_seam_retired_pairs_fail--;
+			config_free_buffer((char *)rec);
+			return g_ini_seam_retired_pairs_error;
+		}
+#endif
+		MemoryResult pairs_mem =
+			fun_memory_allocate(count * sizeof(ConfigIniRetiredPair));
+		if (fun_error_is_error(pairs_mem.error)) {
+			config_free_buffer((char *)rec);
+			return pairs_mem.error;
+		}
+		rec->pairs = (ConfigIniRetiredPair *)pairs_mem.value;
+		for (size_t i = 0; i < count; i++) {
+			rec->pairs[i].key = NULL;
+			rec->pairs[i].value = NULL;
+		}
+	}
+
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_replacement_fail > 0) {
+		g_ini_seam_replacement_fail--;
+		config_free_buffer((char *)rec->pairs);
+		config_free_buffer((char *)rec);
+		return g_ini_seam_replacement_error;
+	}
+#endif
+	HashMapResult replacement = config_create_map();
+	if (fun_error_is_error(replacement.error)) {
+		config_free_buffer((char *)rec->pairs);
+		config_free_buffer((char *)rec);
+		return replacement.error;
+	}
+
+	if (count > 0) {
+		ConfigIniRetireWalk walk = { rec, 0 };
+		(void)fun_hashmap_for_each(&cfg->ini_map, config_ini_retire_collect,
+								   &walk);
+	}
+	rec->next = s->retired;
+	s->retired = rec;
+
+	HashMap old_map = cfg->ini_map;
+	cfg->ini_map = replacement.value;
+	cfg->ini_map_valid = true;
+	(void)fun_hashmap_destroy(&old_map);
+
+	fun_ini_lexer_init(&s->lexer);
+	s->parsed_bytes = 0;
+	s->complete = false;
+	s->absent = false;
+	s->input_end = false;
+	s->failure = ERROR_RESULT_NO_ERROR;
+	s->file_state.offset = 0;
+	s->stamp = *observed;
+	s->has_stamp = true;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+static ErrorResult config_ini_guard_verify(Config *cfg, ConfigIniStream *s,
+										   ConfigIniAccess *access,
+										   bool *out_reset)
+{
+	*out_reset = false;
+	if (!s->handle_open || !s->has_stamp)
+		return ERROR_RESULT_NO_ERROR;
+
+	ConfigIniChangeStamp observed;
+	ErrorResult query_err = config_ini_query_stamp(s, &observed);
+	if (fun_error_is_error(query_err)) {
+		s->failure = query_err;
+		return query_err;
+	}
+	if (config_ini_stamp_equal(&s->stamp, &observed)) {
+		s->stamp = observed;
+		return ERROR_RESULT_NO_ERROR;
+	}
+	if (access->restarts >= CONFIG_INI_GUARD_MAX_RESTARTS) {
+		s->stamp = observed;
+		s->has_stamp = true;
+		s->failure = ERROR_RESULT_FILE_IO_FAILED;
+		return s->failure;
+	}
+	ErrorResult reset_err = config_ini_perform_reset(cfg, s, &observed);
+	if (fun_error_is_error(reset_err))
+		return reset_err; /* not sticky; old state intact */
+	access->restarts++;
+	*out_reset = true;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+static ErrorResult config_ini_open_if_needed(Config *cfg, ConfigIniStream *s)
+{
+	if (s->handle_open || s->complete)
+		return ERROR_RESULT_NO_ERROR;
+	if (!cfg->ini_path_valid) {
+		s->complete = true;
+		s->absent = true;
+		return ERROR_RESULT_NO_ERROR;
+	}
+
+	ErrorResult open_err = ERROR_RESULT_NO_ERROR;
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_open_fail > 0) {
+		g_ini_seam_open_fail--;
+		open_err = g_ini_seam_open_error;
+	} else
+#endif
+	{
+		open_err =
+			fun_async_await_result(fun_file_open(&s->handle, cfg->ini_path_buf,
+												 FUN_FILE_READ, FILE_MODE_AUTO),
+								   -1);
+	}
 	if (fun_error_is_error(open_err)) {
 		if (open_err.code == ERROR_CODE_FILE_NOT_FOUND ||
 			open_err.code == ERROR_CODE_PATH_INVALID ||
-			open_err.code == ERROR_CODE_FILE_NOT_REGULAR)
+			open_err.code == ERROR_CODE_FILE_NOT_REGULAR) {
+			s->complete = true;
+			s->absent = true;
+			s->handle_open = false;
 			return ERROR_RESULT_NO_ERROR;
+		}
+		s->failure = open_err;
 		return open_err;
 	}
 
-	FunFileStreamState file_state;
-	FunStream stream;
+	s->handle_open = s->handle.is_open;
 	ErrorResult stream_err = fun_async_await_result(
-		fun_stream_from_file(&file_state, &handle, &stream), -1);
+		fun_stream_from_file(&s->file_state, &s->handle, &s->stream), -1);
 	if (fun_error_is_error(stream_err)) {
-		(void)fun_async_await_result(fun_file_close(&handle), -1);
+		(void)fun_async_await_result(fun_file_close(&s->handle), -1);
+		s->handle_open = s->handle.is_open;
+		s->failure = stream_err;
 		return stream_err;
 	}
 
-	IniLexer lexer;
-	fun_ini_lexer_init(&lexer);
+	ConfigIniChangeStamp observed;
+	ErrorResult stamp_err = config_ini_query_stamp(s, &observed);
+	if (fun_error_is_error(stamp_err)) {
+		s->has_stamp = false;
+		s->failure = stamp_err;
+		return stamp_err;
+	}
+	s->stamp = observed;
+	s->has_stamp = true;
+	return ERROR_RESULT_NO_ERROR;
+}
 
-	char chunk[4096];
-	size_t total = 0;
-	ErrorResult failure = ERROR_RESULT_NO_ERROR;
+static ErrorResult config_ini_stream_read(ConfigIniStream *s, size_t *got)
+{
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_stream_read_fail > 0) {
+		g_ini_seam_stream_read_fail--;
+		*got = 0;
+		return g_ini_seam_stream_read_error;
+	}
+#endif
+	return fun_async_await_result(
+		fun_stream_read(&s->stream, s->read_buf, sizeof(s->read_buf), got), -1);
+}
 
+/*
+ * Pump the incremental lexer through resumable 4 KiB chunks. wait_key == NULL
+ * drains to complete; otherwise pumping stops as soon as wait_key is stored.
+ * A sticky failure is stored on stream->failure (except guard-reset
+ * allocation failures, which return without mutating state).
+ */
+static ErrorResult config_ini_pump(Config *cfg, ConfigIniStream *s,
+								   ConfigIniAccess *access,
+								   const char *wait_key)
+{
 	for (;;) {
+		const char *key = NULL;
+		const char *value = NULL;
+		while (ini_lexer_next(&s->lexer, &key, &value)) {
+			ErrorResult store_err = config_store_ini_pair(cfg, key, value);
+			if (fun_error_is_error(store_err)) {
+				s->failure = store_err;
+				return store_err;
+			}
+			if (wait_key && config_ini_key_in_map(cfg, wait_key))
+				return ERROR_RESULT_NO_ERROR;
+		}
+
+		if (s->complete)
+			return ERROR_RESULT_NO_ERROR;
+
+		if (s->input_end) {
+			/* Final flush yields at most the unterminated last line.
+			 * Only mark the stream complete after every flushed pair is
+			 * stored, so a failed final store leaves complete false and a
+			 * later write/reset can reopen and retry. */
+			fun_ini_lexer_finish(&s->lexer);
+			while (ini_lexer_next(&s->lexer, &key, &value)) {
+				ErrorResult store_err = config_store_ini_pair(cfg, key, value);
+				if (fun_error_is_error(store_err)) {
+					s->failure = store_err;
+					return store_err;
+				}
+			}
+			s->complete = true;
+			return ERROR_RESULT_NO_ERROR;
+		}
+
+		bool reset = false;
+		ErrorResult guard_err = config_ini_guard_verify(cfg, s, access, &reset);
+		if (fun_error_is_error(guard_err))
+			return guard_err;
+		if (reset)
+			continue;
+
 		size_t got = 0;
-		ErrorResult read_err = fun_async_await_result(
-			fun_stream_read(&stream, chunk, sizeof(chunk), &got), -1);
+		ErrorResult read_err = config_ini_stream_read(s, &got);
 		if (fun_error_is_error(read_err)) {
-			failure = read_err;
-			break;
+			s->failure = read_err;
+			return read_err;
 		}
-		if (got == 0)
-			break;
+		if (got == 0) {
+			s->input_end = true;
+			continue;
+		}
 
-		size_t remaining = CONFIG_INI_MAX_BYTES - total;
+		guard_err = config_ini_guard_verify(cfg, s, access, &reset);
+		if (fun_error_is_error(guard_err))
+			return guard_err;
+		if (reset)
+			continue;
+
+		size_t remaining = CONFIG_INI_MAX_BYTES - s->parsed_bytes;
 		size_t take = got < remaining ? got : remaining;
-		total += take;
+		s->parsed_bytes += take;
+		if (take < got || s->parsed_bytes >= CONFIG_INI_MAX_BYTES)
+			s->input_end = true;
+		fun_ini_lexer_begin_chunk(&s->lexer, s->read_buf, take);
+	}
+}
 
-		fun_ini_lexer_begin_chunk(&lexer, chunk, take);
-		const char *key = NULL;
-		const char *value = NULL;
-		while (ini_lexer_next(&lexer, &key, &value)) {
-			ErrorResult store_err = config_store_ini_pair(cfg, key, value);
-			if (fun_error_is_error(store_err)) {
-				failure = store_err;
-				break;
-			}
+/* ------------------------------------------------------------------
+ * Lazy INI accessor helpers (lookup, drain, close, invalidation)
+ * ------------------------------------------------------------------ */
+
+static ErrorResult config_ini_lookup_key(Config *config, const char *key,
+										 const char **out_value)
+{
+	*out_value = NULL;
+	if (!config->ini_map_valid)
+		return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+
+	ConfigIniStream *s = config->ini_stream;
+	if (!s) {
+		char *val = NULL;
+		ErrorResult get = fun_hashmap_get(&config->ini_map, &key, &val);
+		if (fun_error_is_ok(get)) {
+			*out_value = val;
+			return ERROR_RESULT_NO_ERROR;
 		}
-		if (fun_error_is_error(failure))
-			break;
-		if (take < got || total >= CONFIG_INI_MAX_BYTES)
-			break;
+		if (get.code != ERROR_CODE_KEY_NOT_FOUND)
+			return get;
+		if (!config->ini_path_valid)
+			return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+		ErrorResult alloc_err = config_ini_stream_alloc(config, &s);
+		if (fun_error_is_error(alloc_err))
+			return alloc_err;
 	}
 
-	if (fun_error_is_ok(failure)) {
-		fun_ini_lexer_finish(&lexer);
-		const char *key = NULL;
-		const char *value = NULL;
-		while (ini_lexer_next(&lexer, &key, &value)) {
-			ErrorResult store_err = config_store_ini_pair(cfg, key, value);
-			if (fun_error_is_error(store_err)) {
-				failure = store_err;
-				break;
-			}
-		}
+	ConfigIniAccess access = { 0 };
+	bool reset = false;
+	ErrorResult guard_err = config_ini_guard_verify(config, s, &access, &reset);
+	if (fun_error_is_error(guard_err))
+		return guard_err;
+
+	char *val = NULL;
+	ErrorResult get = fun_hashmap_get(&config->ini_map, &key, &val);
+	if (fun_error_is_ok(get)) {
+		*out_value = val;
+		return ERROR_RESULT_NO_ERROR;
+	}
+	if (get.code != ERROR_CODE_KEY_NOT_FOUND)
+		return get;
+
+	if (fun_error_is_error(s->failure))
+		return s->failure;
+	if (s->complete)
+		return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+
+	ErrorResult open_err = config_ini_open_if_needed(config, s);
+	if (fun_error_is_error(open_err))
+		return open_err;
+	if (s->complete)
+		return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+
+	ErrorResult pump_err = config_ini_pump(config, s, &access, key);
+	if (fun_error_is_error(pump_err))
+		return pump_err;
+
+	get = fun_hashmap_get(&config->ini_map, &key, &val);
+	if (fun_error_is_ok(get)) {
+		*out_value = val;
+		return ERROR_RESULT_NO_ERROR;
+	}
+	if (get.code == ERROR_CODE_KEY_NOT_FOUND)
+		return ERROR_RESULT_CONFIG_KEY_NOT_FOUND;
+	return get;
+}
+
+static ErrorResult config_ini_drain(Config *config)
+{
+	if (!config->ini_map_valid)
+		return ERROR_RESULT_NO_ERROR;
+
+	ConfigIniStream *s = config->ini_stream;
+	if (!s) {
+		if (!config->ini_path_valid)
+			return ERROR_RESULT_NO_ERROR;
+		ErrorResult alloc_err = config_ini_stream_alloc(config, &s);
+		if (fun_error_is_error(alloc_err))
+			return alloc_err;
 	}
 
-	ErrorResult close_err = fun_async_await_result(fun_file_close(&handle), -1);
-	if (fun_error_is_ok(failure) && fun_error_is_error(close_err))
-		failure = close_err;
-	return failure;
+	ConfigIniAccess access = { 0 };
+	bool reset = false;
+	ErrorResult guard_err = config_ini_guard_verify(config, s, &access, &reset);
+	if (fun_error_is_error(guard_err))
+		return guard_err;
+
+	if (fun_error_is_error(s->failure))
+		return s->failure;
+
+	if (!s->complete) {
+		ErrorResult open_err = config_ini_open_if_needed(config, s);
+		if (fun_error_is_error(open_err))
+			return open_err;
+		if (fun_error_is_error(s->failure))
+			return s->failure;
+		if (!s->complete) {
+			ErrorResult pump_err = config_ini_pump(config, s, &access, NULL);
+			if (fun_error_is_error(pump_err))
+				return pump_err;
+			if (fun_error_is_error(s->failure))
+				return s->failure;
+		}
+	}
+	return ERROR_RESULT_NO_ERROR;
+}
+
+static ErrorResult config_ini_close_stream(ConfigIniStream *s)
+{
+	if (!s || !s->handle_open)
+		return ERROR_RESULT_NO_ERROR;
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_close_fail > 0) {
+		g_ini_seam_close_fail--;
+		int mode = g_ini_seam_close_mode;
+		ErrorResult seam_error = g_ini_seam_close_error;
+		if (mode == 1) {
+			s->handle_open = s->handle.is_open;
+			return seam_error;
+		}
+		if (mode == 2) {
+			(void)fun_async_await_result(fun_file_close(&s->handle), -1);
+			s->handle_open = s->handle.is_open;
+			return seam_error;
+		}
+	}
+#endif
+	ErrorResult err = fun_async_await_result(fun_file_close(&s->handle), -1);
+	s->handle_open = s->handle.is_open;
+	return err;
+}
+
+static void config_ini_reset_incomplete_stream(ConfigIniStream *s)
+{
+	fun_ini_lexer_init(&s->lexer);
+	s->parsed_bytes = 0;
+	s->file_state.offset = 0;
+	s->complete = false;
+	s->absent = false;
+	s->input_end = false;
+	s->has_stamp = false;
+	s->stamp = (ConfigIniChangeStamp){ 0 };
+	s->failure = ERROR_RESULT_NO_ERROR;
 }
 
 /* ------------------------------------------------------------------
@@ -903,12 +1558,6 @@ AsyncResult fun_config_init_with_ops(Config *config, String app_name, int argc,
 					cfg_strncpy(cfg->ini_path_buf, ini_path, CONFIG_PATH_MAX);
 					cfg->ini_path_valid = true;
 				}
-
-				if (fun_error_is_ok(path_err)) {
-					error = config_load_ini_file(cfg, ini_path);
-					if (fun_error_is_error(error))
-						goto fail;
-				}
 			}
 		}
 	}
@@ -1055,13 +1704,30 @@ boolResult fun_config_has(Config *config, String key)
 	}
 
 	const char *val = NULL;
-	ErrorResult err = config_cascade_lookup(config, key, &val);
+	ErrorResult err = config_cascade_lookup_cli_env(config, key, &val);
 	if (fun_error_is_ok(err)) {
 		result.value = true;
 		return result;
 	}
-	if (err.code != ERROR_CODE_CONFIG_KEY_NOT_FOUND)
+	if (err.code != ERROR_CODE_CONFIG_KEY_NOT_FOUND) {
 		result.error = err;
+		return result;
+	}
+
+	ErrorResult drain_err = config_ini_drain(config);
+	if (fun_error_is_error(drain_err)) {
+		result.error = drain_err;
+		return result;
+	}
+	if (config->ini_map_valid) {
+		char *ini_val = NULL;
+		ErrorResult get = fun_hashmap_get(&config->ini_map, &key, &ini_val);
+		if (fun_error_is_ok(get)) {
+			result.value = true;
+		} else if (get.code != ERROR_CODE_KEY_NOT_FOUND) {
+			result.error = get;
+		}
+	}
 	return result;
 }
 
@@ -1085,10 +1751,51 @@ static bool cfg_app_name_is_single_component(const char *app_name)
 	return true;
 }
 
+static boolResult config_ini_invalidate_after_write(ConfigIniStream *s,
+													bool writer_value)
+{
+	boolResult result;
+	result.value = false;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	ErrorResult close_err = ERROR_RESULT_NO_ERROR;
+	if (s->handle_open) {
+		close_err = config_ini_close_stream(s);
+		if (fun_error_is_error(close_err) && s->handle_open) {
+			/* Fail-leaving-open: abort invalidation, sticky close error. */
+			s->failure = close_err;
+			result.error = close_err;
+			return result;
+		}
+	}
+
+	/* Normal invalidation (close success, no open handle, or close after
+	 * resetting the handle closed). */
+	if (s->complete) {
+		/* Complete/absent cache stays complete; drop sticky only. */
+		s->failure = ERROR_RESULT_NO_ERROR;
+	} else {
+		/* Cached pairs stay stale/first-wins; reset parser/stream state so
+		 * the next miss reopens the post-write path from byte 0. */
+		config_ini_reset_incomplete_stream(s);
+	}
+
+	if (fun_error_is_error(close_err)) {
+		result.error = close_err;
+		result.value = false;
+		return result;
+	}
+	result.value = writer_value;
+	return result;
+}
+
 boolResult fun_config_set_ini(Config *config, String key, String value)
 {
-	return fun_config_set_ini_with_ops(config, key, value,
-									   fun_ini_platform_default_ops());
+	boolResult result = fun_config_set_ini_with_ops(
+		config, key, value, fun_ini_platform_default_ops());
+	if (fun_error_is_error(result.error) || !config || !config->ini_stream)
+		return result;
+	return config_ini_invalidate_after_write(config->ini_stream, result.value);
 }
 
 /* ------------------------------------------------------------------
@@ -1101,21 +1808,38 @@ typedef struct {
 	size_t visited;
 } ConfigIniWalk;
 
-/* Bridge hashmap entries (char* key/value slots) to the public callback */
-static bool config_ini_walk_bridge(const void *key, const void *value,
-								   void *context)
+typedef struct {
+	const char *key;
+	const char *value;
+} ConfigIniSnapshotPair;
+
+typedef struct {
+	ConfigIniSnapshotPair *pairs;
+	size_t capacity;
+	size_t count;
+} ConfigIniSnapshot;
+
+/* Collect map entry pointers into a pre-walk snapshot so a callback that
+ * triggers a guard reset cannot invalidate the iteration. Retired strings
+ * stay valid until destroy. */
+static bool config_ini_snapshot_collect(const void *key_slot,
+										const void *value_slot, void *context)
 {
-	ConfigIniWalk *walk = (ConfigIniWalk *)context;
-	const char *key_str = *(const char *const *)key;
-	const char *value_str = *(const char *const *)value;
+	ConfigIniSnapshot *snapshot = (ConfigIniSnapshot *)context;
+	const char *key_str = *(const char *const *)key_slot;
+	const char *value_str = *(const char *const *)value_slot;
 
 	/* Defensive: the INI parser never stores NULL slots, but skip rather
 	 * than dereference if a future source does. */
 	if (!key_str || !value_str)
 		return true;
 
-	walk->visited++;
-	return walk->each(key_str, value_str, walk->context);
+	if (snapshot->count < snapshot->capacity) {
+		snapshot->pairs[snapshot->count].key = key_str;
+		snapshot->pairs[snapshot->count].value = value_str;
+		snapshot->count++;
+	}
+	return true;
 }
 
 size_tResult fun_config_for_each_ini(Config *config, FunConfigIniEachFn each,
@@ -1143,12 +1867,53 @@ size_tResult fun_config_for_each_ini(Config *config, FunConfigIniEachFn each,
 		return result;
 	}
 
+	ErrorResult drain_err = config_ini_drain(config);
+	if (fun_error_is_error(drain_err)) {
+		result.error = drain_err;
+		return result;
+	}
+
+	ConfigIniSnapshot snapshot = { 0 };
+	snapshot.capacity = fun_hashmap_size(&config->ini_map);
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_snapshot_overflow > 0) {
+		g_ini_seam_snapshot_overflow--;
+		snapshot.capacity = SIZE_MAX / sizeof(ConfigIniSnapshotPair) + 1;
+	}
+#endif
+	if (snapshot.capacity > SIZE_MAX / sizeof(ConfigIniSnapshotPair)) {
+		result.error = ERROR_RESULT_MEMORY_ALLOCATION_FAILED;
+		return result;
+	}
+	if (snapshot.capacity > 0) {
+#ifdef FUN_INI_TEST_SEAMS
+		if (g_ini_seam_snapshot_alloc_fail > 0) {
+			g_ini_seam_snapshot_alloc_fail--;
+			result.error = g_ini_seam_snapshot_alloc_error;
+			return result;
+		}
+#endif
+		MemoryResult snapshot_mem = fun_memory_allocate(
+			snapshot.capacity * sizeof(ConfigIniSnapshotPair));
+		if (fun_error_is_error(snapshot_mem.error)) {
+			result.error = snapshot_mem.error;
+			return result;
+		}
+		snapshot.pairs = (ConfigIniSnapshotPair *)snapshot_mem.value;
+		(void)fun_hashmap_for_each(&config->ini_map,
+								   config_ini_snapshot_collect, &snapshot);
+	}
+
 	ConfigIniWalk walk = { each, context, 0 };
-	ErrorResult walk_error =
-		fun_hashmap_for_each(&config->ini_map, config_ini_walk_bridge, &walk);
+	for (size_t i = 0; i < snapshot.count; i++) {
+		walk.visited++;
+		if (!walk.each(snapshot.pairs[i].key, snapshot.pairs[i].value,
+					   walk.context))
+			break;
+	}
+	config_free_buffer((char *)snapshot.pairs);
 
 	result.value = walk.visited;
-	result.error = walk_error;
 	return result;
 }
 
@@ -1190,6 +1955,22 @@ voidResult fun_config_destroy(Config *config)
 	if (config == &g_config)
 		g_config_initialized = false;
 
+	ErrorResult close_error = ERROR_RESULT_NO_ERROR;
+	ConfigIniStream *s = config->ini_stream;
+	bool keep_stream = false;
+	if (s) {
+		if (s->handle_open) {
+			close_error = config_ini_close_stream(s);
+			if (fun_error_is_error(close_error) && s->handle_open)
+				keep_stream = true;
+		}
+		config_ini_free_retired(s);
+		if (!keep_stream) {
+			config_ini_free_stream(s);
+			config->ini_stream = NULL;
+		}
+	}
+
 	/* Destroy hashmaps (free owned string copies, then bucket allocations) */
 	if (config->cli_map_valid) {
 		if (config_map_has_string_layout(&config->cli_map))
@@ -1217,5 +1998,7 @@ voidResult fun_config_destroy(Config *config)
 	config->ini_path_valid = false;
 	config->ini_path_buf[0] = '\0';
 
+	if (fun_error_is_error(close_error))
+		result.error = close_error;
 	return result;
 }

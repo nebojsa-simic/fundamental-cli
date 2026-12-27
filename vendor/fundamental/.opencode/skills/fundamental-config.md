@@ -59,8 +59,10 @@ int config_init_example(int argc, const char **argv)
 
     // Use config...
 
-    // Cleanup
-    fun_config_destroy(&config);
+    // Cleanup (closes any open lazy INI handle; on a close error that
+    // leaves FileHandle.is_open true, call destroy again to retry the close)
+    voidResult destroyed = fun_config_destroy(&config);
+    (void)destroyed;
     return 0;
 }
 ```
@@ -80,11 +82,47 @@ int config_init_example(int argc, const char **argv)
   in `[A-Za-z0-9]` into `_` (`fundamental-cli` -> `FUNDAMENTAL_CLI_`). Keys keep
   the dot-to-underscore uppercase transform. The transformed name is built at
   full length (no 512-byte truncation); allocation failure propagates.
-- The INI file is loaded through the handle/stream APIs up to
-  `CONFIG_INI_MAX_BYTES` (2 MiB); entries are bounded by `CONFIG_INI_KEY_MAX`
-  (256) and `CONFIG_INI_VALUE_MAX` (2048), overlong key/value lines are ignored
-  whole, and duplicate keys keep the first value silently. A missing INI file
-  yields zero pairs without error.
+- The INI file is loaded lazily. Initialization only captures and validates the
+  INI path and creates an empty INI map; it does not open or read the file and
+  reports no INI open/read failure. The first INI-consulting accessor (a lookup
+  or enumeration that reaches the INI source and misses the cache) allocates
+  `ConfigIniStream` state, opens the current path and pumps the incremental
+  lexer through the handle/stream APIs up to `CONFIG_INI_MAX_BYTES` (2 MiB).
+  CLI and environment hits never open or touch the INI source. Entries are
+  bounded by `CONFIG_INI_KEY_MAX` (256) and `CONFIG_INI_VALUE_MAX` (2048),
+  overlong key/value lines are ignored whole, and duplicate keys keep the first
+  value silently. A missing, symlink or non-regular INI path yields zero pairs
+  without error.
+- Getter lookups stop pumping as soon as the requested key is stored, or at
+  EOF, absence or the byte cap. `fun_config_has()` and
+  `fun_config_for_each_ini()` drain any INI-consulted stream to complete (EOF,
+  byte cap or absence) before reporting; `has()` on a cached INI key still
+  drains. A CLI/environment hit short-circuits before INI.
+- Lazy failures move to accessor time and stay sticky until
+  re-initialisation, an in-place modification reset, or a successful
+  `fun_config_set_ini()`: INI open/read, stream I/O, change-stamp query, parse
+  and entry-allocation failures. A getter INI cache hit returns its cached
+  value despite a sticky failure; getter misses and INI-consulted
+  `has()`/`for_each_ini()` return the sticky failure (on drain failure `has()`
+  returns false with the error and `for_each_ini()` returns the error with
+  value zero and calls no visitor). `ConfigIniStream` allocation failures and
+  guard-reset allocation failures are not stored sticky and are retried by a
+  later accessor; a reset-allocation failure is returned even from a cache hit
+  or with a sticky failure present, leaving old cache/handle/stream/stamp state
+  intact.
+- While the lazy handle is open, a best-effort change stamp (file size,
+  modification/change time) guards against in-place edits: a mismatch retires
+  the old cache and replays from byte 0 with at most 3 reloads per accessor
+  call (`CONFIG_INI_GUARD_MAX_RESTARTS`); a 4th required reset returns sticky
+  `ERROR_CODE_FILE_IO_FAILED`. Atomic replacement/rename/delete keeps the open
+  object's old snapshot. Same-size rewrites within timestamp granularity and
+  post-write in-place changes while the handle is closed may be undetected; on
+  WSL2 drvfs, `fstat` of an fd after a rename may report the replacement's
+  metadata while the old fd still reads old bytes (non-native filesystem
+  caveat; tests use same-size replacement snapshots). Retired key/value buffers
+  from resets stay alive until `fun_config_destroy()`, so key and value
+  pointers returned by getters or `fun_config_for_each_ini()` remain valid
+  until destroy.
 - Portable INI path limits apply on all platforms: when the `{app_name}.ini`
   filename component exceeds 255 bytes (`CONFIG_INI_FILENAME_MAX`) or the raw
   concatenated full path `strlen(exe_dir) + separator + strlen(app_name) + 4`
@@ -101,8 +139,21 @@ int config_init_example(int argc, const char **argv)
   allocation error) from initialization and from getters; they are never
   hidden by falling back to INI.
 - Initialization propagates errors: invalid app name, environment identity
-  lookup failures, CLI parse errors, INI open/read failures and allocation
-  errors. On failure the `Config` is zeroed and partial state is released.
+  lookup failures, CLI parse errors and allocation errors outside INI. It does
+  not report INI open/read failures; those are reported by the first
+  INI-consulting accessor. On failure the `Config` is zeroed and partial state
+  is released.
+- Re-initialisation means destroy-then-init on the same `Config`, or a fresh
+  `Config`; never call `fun_config_init()` on a live `Config` without
+  destroying it first.
+- `fun_config_destroy()` closes any open lazy INI handle. If close fails while
+  `FileHandle.is_open` remains true, it reports the error, releases maps,
+  retired buffers and the path, and keeps `Config.ini_stream` with the open
+  handle so a later destroy retries close; a later destroy whose close succeeds
+  frees the stream. If close fails after resetting the handle
+  (`FileHandle.is_open` false), it frees retired buffers, the stream, maps and
+  path and reports the error without retrying close. `NULL` is a no-op
+  success.
 
 **What gets loaded:**
 - CLI: `./myapp --config:database.host=localhost`
@@ -140,10 +191,12 @@ void required_string_example(Config *config)
 - Inform user which required value is missing
 - Consider exiting if required config is absent
 - Only `ERROR_CODE_CONFIG_KEY_NOT_FOUND` means "absent"; environment lookup
-  errors (`ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED`), allocation/hash-map errors
+  errors (`ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED`), sticky lazy INI failures
+  (file/stream/stamp/parse/entry-allocation errors), allocation/hash-map errors
   and `ERROR_CODE_NULL_POINTER` are returned as-is with `value == NULL`
 - `fun_config_has()` reports a missing key as `false` with no error, and every
-  other lookup error as `false` with that error propagated
+  other lookup error (including a sticky lazy INI failure or drain failure) as
+  `false` with that error propagated
 
 ---
 
@@ -330,6 +383,17 @@ void list_ini_keys_example(Config *config)
 - Comments, blank lines and malformed lines are simply absent.
 - NULL `config` or NULL callback returns `ERROR_CODE_NULL_POINTER`.
 - Do not modify or destroy the `Config` during the walk.
+- The INI stream is lazily opened and drained to complete (EOF, byte cap or
+  absence) before the walk starts, even when the visitor stops early; on a lazy
+  open/drain failure the result carries that error with value zero and no
+  visitor is called.
+- The key/value pointer pairs are snapshotted before any visitor runs, so
+  read-only accessors such as `fun_config_get_string()` or `fun_config_has()`
+  may be called from the visitor even if they trigger an in-place modification
+  reset; the walk still visits the pre-walk snapshot. A snapshot allocation
+  failure returns the allocation error with value zero and calls no visitor.
+- Key and value pointers, including pointers captured before an in-place
+  modification reset, remain valid until `fun_config_destroy()`.
 - Keys/values are untrusted text: the parser preserves control bytes, so escape
   them before printing to a terminal or log.
 
@@ -398,8 +462,22 @@ void bump_dependency_version(Config *config)
   `ENOSYS`) are tolerated; other sync errors report
   `ERROR_CODE_CONFIG_INI_WRITE_FAILED` even though the target already holds the
   complete rewritten file, and retrying is a no-op that does not sync again.
-- The in-memory snapshot is stale after a write: call `fun_config_init()` again
-  to observe the new value.
+- A successful write invalidates the lazy INI stream: with no lazy stream yet
+  the first later lookup reads the post-write file; an open lazy handle is
+  closed first; a complete or absent cache stays complete and keeps returning
+  old cached values; an incomplete cache keeps cached pairs first-wins and
+  reopens the post-write path on the next miss; a sticky lazy error is cleared.
+  Failed writes leave stream, cache and position untouched.
+- A close error while invalidating returns that close error with
+  `boolResult.value == false`. If `FileHandle.is_open` remains true, the close
+  error becomes sticky and invalidation aborts with stream/handle/cache/position
+  intact (a later successful write retries the close); if the close reset the
+  handle closed, invalidation completes and clears sticky without retrying close
+  on the already-closed handle.
+- The in-memory snapshot is stale after a write: call destroy-then-init (or
+  use a fresh `Config`) to observe the new value. Because a successful write
+  closes the lazy handle, a later external in-place change is undetected until
+  reopen or re-initialisation.
 
 ---
 

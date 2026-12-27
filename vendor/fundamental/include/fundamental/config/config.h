@@ -75,14 +75,18 @@
 #define CONFIG_INI_PATH_MAX 260
 #define CONFIG_PATH_MAX 512
 
+/* Opaque lazy INI stream state owned by Config (defined in config.c). */
+struct ConfigIniStream;
+
 /*
  * Config struct - OPAQUE. Always use the API functions.
  *
  * Its layout changed when the fixed CLI/environment pools were removed: every
  * CLI, environment and INI entry is now an owned per-entry heap copy freed by
- * fun_config_destroy(). Callers that were compiled against an older header
- * must be recompiled. Do not copy this struct; pass pointers to all API
- * functions. Call fun_config_destroy() when done to release all memory.
+ * fun_config_destroy(), and lazy INI loading adds one opaque pointer field.
+ * Callers that were compiled against an older header must be recompiled. Do
+ * not copy this struct; pass pointers to all API functions. Call
+ * fun_config_destroy() when done to release all memory.
  */
 typedef struct {
 	char app_name_buf[CONFIG_APP_NAME_MAX]; /* Owned copy of app name */
@@ -94,6 +98,7 @@ typedef struct {
 	bool ini_map_valid;
 	bool env_map_valid;
 	bool ini_path_valid; /* ini_path_buf was captured at init */
+	struct ConfigIniStream *ini_stream; /* Opaque lazy INI stream state */
 } Config;
 
 /* Result type for String values */
@@ -137,16 +142,51 @@ DEFINE_RESULT_TYPE(String);
  * fallback streams the whole block with no 64 KiB cap. Lookup errors surface as
  * ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED; allocation errors propagate unchanged.
  *
- * The INI file is located at {exe_dir}/{app_name}.ini and is read eagerly and
- * without a 64 KiB cap through the file-handle/stream APIs (no stat/lseek size
- * probe), up to CONFIG_INI_MAX_BYTES total payload bytes. Entry bounds are
- * CONFIG_INI_KEY_MAX and CONFIG_INI_VALUE_MAX; a key or value longer than its
- * bound makes the whole line ignored, and a line longer than
+ * The INI file is located at {exe_dir}/{app_name}.ini and is loaded lazily.
+ * fun_config_init() only captures and validates the path; it does not open or
+ * read the INI file and reports no INI open/read failure. The first
+ * INI-consulting accessor (a lookup or enumeration that reaches the INI source
+ * and does not hit the cache) lazily allocates stream state, opens the current
+ * path and pumps the incremental lexer through the file-handle/stream APIs (no
+ * stat/lseek size probe), up to CONFIG_INI_MAX_BYTES total payload bytes.
+ * Command-line and environment hits never open or touch the INI source. Getter
+ * lookups stop pumping as soon as the requested key is stored, at EOF, at
+ * absence or at the byte cap; fun_config_has() and fun_config_for_each_ini()
+ * drain any INI-consulted stream to complete, including has() on a cached key.
+ * Entry bounds are CONFIG_INI_KEY_MAX and CONFIG_INI_VALUE_MAX; a key or value
+ * longer than its bound makes the whole line ignored, and a line longer than
  * CONFIG_INI_LINE_MAX is ignored and the lexer resynchronises at the next line
  * ending. Duplicate keys silently keep the first value. A missing INI file, a
- * link or a non-regular INI path is treated as absent and yields zero INI pairs;
- * an open/read failure (for example permission denial or a refused platform I/O
- * ring) is reported as an initialisation failure.
+ * link or a non-regular INI path is treated as absent and yields zero INI pairs.
+ *
+ * Lazy failures are reported by the accessor that encounters them and become
+ * sticky until re-initialisation (destroy-then-init on the same Config, or a
+ * fresh Config), an in-place modification reset, or a successful
+ * fun_config_set_ini(). This includes INI open/read errors (for example
+ * permission denial or a refused platform I/O ring), stream I/O errors,
+ * change-stamp query failures, parse failures and INI entry-allocation
+ * failures. Getter misses and INI-consulted has()/for_each_ini() return the
+ * sticky failure; a getter INI cache hit returns its cached value despite a
+ * sticky failure unless a guard mismatch reset clears cache and sticky and
+ * continues as a miss from byte 0. Lazy stream-state allocation failures and
+ * guard-reset allocation failures are not stored sticky and are retried by a
+ * later accessor.
+ *
+ * While the lazy INI handle is open, an internal best-effort change stamp
+ * (size, modification time, change time) guards against in-place modification:
+ * a mismatch retires the old cache and replays from byte 0 with at most
+ * CONFIG_INI_GUARD_MAX_RESTARTS (3) reloads per accessor call. Atomic
+ * replacement, rename or delete keeps the open object's old snapshot. Same-size
+ * rewrites within filesystem timestamp granularity may go undetected, and a
+ * post-write in-place change is undetected while the handle is closed until
+ * reopen or re-initialisation. A successful write closes the handle. Old
+ * key/value buffers from an in-place reset are retired until
+ * fun_config_destroy(), so previously returned key and value pointers stay
+ * valid until destroy.
+ *
+ * Re-initialisation means fun_config_destroy() followed by fun_config_init()
+ * on the same Config, or initialising a fresh Config; do not initialise a live
+ * Config without destroying it first.
  *
  * Portable INI path limits apply on every platform: if the {app_name}.ini
  * filename component exceeds CONFIG_INI_FILENAME_MAX (255) bytes or the raw
@@ -173,8 +213,9 @@ DEFINE_RESULT_TYPE(String);
  *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED (environment
  *                      identity lookup failure),
  *                      CLI parser errors (allocation, hash-map errors),
- *                      file/stream errors on INI open/read failure,
  *                      memory allocation errors.
+ *         INI open/read failures are NOT reported at initialisation; they are
+ *         reported later by the first INI-consulting accessor.
  */
 AsyncResult fun_config_init(Config *config, String app_name, int argc,
 							const char **argv);
@@ -182,12 +223,19 @@ AsyncResult fun_config_init(Config *config, String app_name, int argc,
 /*
  * Get string value by key using cascade: CLI → env → INI.
  *
+ * An INI consultation lazily opens/pumps the INI source. A getter cache hit
+ * returns the cached value despite a sticky lazy failure; a getter miss returns
+ * any sticky lazy failure, or the failure encountered while pumping (file,
+ * stream, stamp, parse or entry-allocation error). A successful in-place guard
+ * reset clears the cache/sticky state and continues as a miss.
+ *
  * @param config  Pointer to Config (must not be NULL).
  * @param key     Configuration key in dotted notation (e.g., "database.host").
  *
  * @return StringResult.value contains the string on success (NULL on error).
  *         Error codes: ERROR_CODE_CONFIG_KEY_NOT_FOUND,
  *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED,
+ *                      lazy INI file/stream/stamp/parse/allocation errors,
  *                      memory allocation and hash-map errors,
  *                      ERROR_CODE_NULL_POINTER
  */
@@ -203,6 +251,7 @@ CanReturnError(String) fun_config_get_string(Config *config, String key);
  *         Error codes: ERROR_CODE_CONFIG_KEY_NOT_FOUND,
  *                      ERROR_CODE_CONFIG_PARSE_ERROR,
  *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED,
+ *                      lazy INI file/stream/stamp/parse/allocation errors,
  *                      memory allocation and hash-map errors,
  *                      ERROR_CODE_NULL_POINTER
  */
@@ -221,6 +270,7 @@ CanReturnError(int64_t) fun_config_get_int(Config *config, String key);
  *         Error codes: ERROR_CODE_CONFIG_KEY_NOT_FOUND,
  *                      ERROR_CODE_CONFIG_PARSE_ERROR,
  *                      ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED,
+ *                      lazy INI file/stream/stamp/parse/allocation errors,
  *                      memory allocation and hash-map errors,
  *                      ERROR_CODE_NULL_POINTER
  */
@@ -271,14 +321,21 @@ boolResult fun_config_get_bool_or_default(Config *config, String key,
 /*
  * Check if a key exists in any source without retrieving its value.
  *
+ * CLI and environment hits short-circuit without touching the INI source.
+ * Every call that reaches the INI source, including a cached INI key, runs the
+ * lazy stream guard and drains the INI stream to complete (EOF, byte cap or
+ * absence) before reporting. A sticky lazy failure or drain failure returns
+ * value false with that error.
+ *
  * @param config  Pointer to Config.
  * @param key     Configuration key to check.
  *
  * @return boolResult.value = true if key found, false if not or on error.
  *         No KEY_NOT_FOUND error is returned (missing key -> false with no
  *         error). Every other lookup error (for example
- *         ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED, allocation or hash-map errors)
- *         is returned with value false and is not hidden.
+ *         ERROR_CODE_CONFIG_ENV_LOOKUP_FAILED, sticky lazy INI failure,
+ *         allocation or hash-map errors) is returned with value false and is
+ *         not hidden.
  */
 boolResult fun_config_has(Config *config, String key);
 
@@ -290,8 +347,9 @@ boolResult fun_config_has(Config *config, String key);
  * directory, flushed and atomically substituted for the target. There is no
  * whole-file write cap: files and rewritten results larger than the former
  * 64 KiB limit are supported, and the write path is not bounded by the
- * read/parse CONFIG_INI_MAX_BYTES cap (that cap still bounds fun_config_init()
- * parsing only). No whole INI file is loaded into one memory buffer.
+ * read/parse CONFIG_INI_MAX_BYTES cap (that cap still bounds the lazy INI
+ * accessor pumping/parsing only). No whole INI file is loaded into one memory
+ * buffer.
  *
  * Every matching line is updated (so a duplicated key reads back through the
  * reader's first-wins semantics), or a new "key = value" line is appended when
@@ -329,10 +387,10 @@ boolResult fun_config_has(Config *config, String key);
  * CONFIG_INI_FILENAME_MAX / CONFIG_INI_PATH_MAX limits (see fun_config_init()).
  * A non-regular target (directory, FIFO, device) or any other
  * open/read/stream/flush/replace failure reports ERROR_CODE_CONFIG_INI_WRITE_FAILED
- * and can never block the call. fun_config_init() treats a link or non-regular
- * INI path as absent on read. App names containing '/', '\' or ':' are not used
- * as an INI read or write target: no INI is loaded and the write reports
- * ERROR_CODE_CONFIG_INI_NOT_FOUND.
+ * and can never block the call. The lazy INI accessor treats a link or
+ * non-regular INI path as absent on read. App names containing '/', '\' or ':'
+ * are not used as an INI read or write target: no INI is loaded and the write
+ * reports ERROR_CODE_CONFIG_INI_NOT_FOUND.
  *
  * A changed write requires write permission on the target's directory (to
  * create the temporary file) even when the target file itself is writable.
@@ -366,8 +424,21 @@ boolResult fun_config_has(Config *config, String key);
  * /proc/self/environ fallback cap, and values are returned complete. INI entry
  * bounds are documented on fun_config_init().
  *
- * This does not refresh the Config: accessors keep returning the values read by
- * fun_config_init() until the caller initialises the configuration again.
+ * A successful write does not change values already cached: cached INI values
+ * stay stale until destroy-and-re-init. It invalidates the lazy INI stream: with
+ * no lazy stream yet, the first later lookup reads the post-write file; an
+ * open lazy handle is closed first; a complete or absent cache stays complete
+ * and keeps its old cached values; an incomplete cache keeps its cached pairs
+ * first-wins and reopens the post-write path on the next miss; a sticky lazy
+ * error is cleared. Failed writes leave the stream, cache and position
+ * untouched. Because a successful write closes the handle, a later external
+ * in-place change is undetected until reopen or re-initialisation. If closing
+ * the lazy handle fails, the result carries that close error with value false:
+ * if the handle remains open (FileHandle.is_open true), invalidation aborts and
+ * the close error becomes sticky with stream/handle/cache/position intact so a
+ * later successful write retries the close; if the close reset the handle
+ * closed, normal invalidation completes and clears sticky, without retrying
+ * close on the already-closed handle.
  *
  * @param config  Pointer to Config (must not be NULL).
  * @param key     Key to persist (must not be NULL).
@@ -398,15 +469,30 @@ typedef bool (*FunConfigIniEachFn)(String key, String value, void *context);
 /*
  * Visit every key/value pair loaded from the INI file.
  *
- * Only INI entries are visited; values supplied through the command line
- * (--config:key=value) or environment (APPNAME_KEY) are excluded. Lines the
- * INI parser ignores (blank lines, comments, malformed lines) are absent.
- * Iteration order is unspecified. The Config must not be modified or destroyed
- * during the walk; calling fun_config_destroy() from the callback frees the
- * storage being walked.
+ * The INI source is lazily opened and drained to complete (EOF, byte cap or
+ * absence) before the walk starts, even when the visitor stops early or the
+ * stream was already complete. Only INI entries are visited; values supplied
+ * through the command line (--config:key=value) or environment (APPNAME_KEY)
+ * are excluded. Lines the INI parser ignores (blank lines, comments, malformed
+ * lines) are absent. Iteration order is unspecified. The Config must not be
+ * modified or destroyed during the walk; calling fun_config_destroy() from the
+ * callback frees the storage being walked. The map's key/value pointer pairs
+ * are snapshotted before any visitor is called, so read-only accessors (for
+ * example fun_config_get_string() or fun_config_has()) may be called from the
+ * visitor even if they trigger an in-place modification reset; the walk still
+ * visits the pre-walk snapshot pointers, which stay valid until destroy.
+ *
+ * On a snapshot allocation failure the result carries the allocation error with
+ * value zero and the visitor is not called.
  *
  * Keys and values are owned by the Config and remain valid until
- * fun_config_destroy(); copy them if they must outlive the Config.
+ * fun_config_destroy(); this lifetime also holds for key and value pointers
+ * from an earlier INI snapshot after an in-place modification reset, because
+ * old buffers are retired until destroy. Copy them if they must outlive the
+ * Config.
+ *
+ * On a lazy open/drain failure the result carries that error with value zero
+ * and the visitor is not called.
  *
  * @param config   Pointer to Config (must not be NULL).
  * @param each     Callback invoked once per pair (must not be NULL).
@@ -414,16 +500,28 @@ typedef bool (*FunConfigIniEachFn)(String key, String value, void *context);
  *
  * @return size_tResult.value = number of pairs visited, including the pair on
  *         which the callback returned false.
- *         Error codes: ERROR_CODE_NULL_POINTER
+ *         Error codes: ERROR_CODE_NULL_POINTER, ERROR_CODE_CONFIG_PARSE_ERROR
+ *         (forged map layout), lazy INI file/stream/stamp/parse/allocation
+ *         errors.
  */
 CanReturnError(size_t)
 	fun_config_for_each_ini(Config *config, FunConfigIniEachFn each,
 							void *context);
 
 /*
- * Free all resources held by the Config.
+ * Free all resources held by the Config, closing any open lazy INI handle.
  *
- * After calling this, the Config is invalid. Passing NULL is a no-op.
+ * If closing the lazy handle fails and FileHandle.is_open remains true, the
+ * error is reported; maps, retired buffers and the path are released while the
+ * lazy stream with its open handle stays in Config.ini_stream so a later
+ * fun_config_destroy() retries the close. If close fails after resetting the
+ * handle (FileHandle.is_open false), all resources including the stream are
+ * released and the error is reported with no retry. On success all resources
+ * are freed. After a successful destroy the Config is invalid.
+ *
+ * Re-initialisation means destroy-then-init on the same Config or a fresh
+ * Config; never call fun_config_init() on a live Config. Passing NULL is a
+ * no-op returning success.
  *
  * @param config  Pointer to Config to destroy.
  */

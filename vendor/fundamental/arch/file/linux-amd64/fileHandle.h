@@ -51,3 +51,18 @@ typedef struct {
 } FileHandleIdentity;
 
 ErrorResult file_handle_identity(FileHandle *h, FileHandleIdentity *out);
+
+/*
+ * Internal (arch/file only) handle change stamp accessor used by config's
+ * in-place INI modification guard. Linux uses raw fstat on the open fd
+ * (st_size, st_mtime/st_mtime_nsec, st_ctime/st_ctime_nsec).
+ */
+typedef struct {
+	uint64_t size;
+	uint64_t mtime_sec;
+	uint64_t mtime_nsec;
+	uint64_t ctime_sec;
+	uint64_t ctime_nsec;
+} FileHandleChangeStamp;
+
+ErrorResult file_handle_change_stamp(FileHandle *h, FileHandleChangeStamp *out);

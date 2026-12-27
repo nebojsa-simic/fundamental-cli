@@ -215,6 +215,30 @@ ErrorResult file_handle_identity(FileHandle *h, FileHandleIdentity *out)
 	return ERROR_RESULT_NO_ERROR;
 }
 
+ErrorResult file_handle_change_stamp(FileHandle *h, FileHandleChangeStamp *out)
+{
+	if (!h || !out)
+		return ERROR_RESULT_NULL_POINTER;
+	if (!h->is_open)
+		return ERROR_RESULT_FILE_NOT_OPEN;
+
+	struct stat file_stat;
+	long stat_result =
+		syscall2(SYS_fstat, (long)h->native_handle, (long)&file_stat);
+	if (stat_result < 0)
+		return file_io_error_from_errno(-stat_result, "Failed to stat file");
+	if (!ARCH_IS_REGULAR(file_stat.st_mode))
+		return ERROR_RESULT_FILE_NOT_REGULAR;
+
+	*out = (FileHandleChangeStamp){ 0 };
+	out->size = (uint64_t)file_stat.st_size;
+	out->mtime_sec = (uint64_t)file_stat.st_mtime;
+	out->mtime_nsec = (uint64_t)file_stat.st_mtime_nsec;
+	out->ctime_sec = (uint64_t)file_stat.st_ctime;
+	out->ctime_nsec = (uint64_t)file_stat.st_ctime_nsec;
+	return ERROR_RESULT_NO_ERROR;
+}
+
 ErrorResult file_close_handle(FileHandle *h)
 {
 	if (!h)

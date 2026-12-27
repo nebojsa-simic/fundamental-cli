@@ -217,6 +217,44 @@ ErrorResult file_handle_identity(FileHandle *h, FileHandleIdentity *out)
 	return ERROR_RESULT_NO_ERROR;
 }
 
+static void file_handle_split_filetime(uint64_t ticks, uint64_t *sec,
+									   uint64_t *nsec)
+{
+	*sec = ticks / 10000000ull;
+	*nsec = (ticks % 10000000ull) * 100ull;
+}
+
+ErrorResult file_handle_change_stamp(FileHandle *h, FileHandleChangeStamp *out)
+{
+	if (!h || !out)
+		return ERROR_RESULT_NULL_POINTER;
+	if (!h->is_open)
+		return ERROR_RESULT_FILE_NOT_OPEN;
+
+	HANDLE native = (HANDLE)h->native_handle;
+	if (GetFileType(native) != FILE_TYPE_DISK)
+		return ERROR_RESULT_FILE_NOT_REGULAR;
+
+	LARGE_INTEGER file_size;
+	if (!GetFileSizeEx(native, &file_size))
+		return file_io_error_from_win32(GetLastError(),
+										"Failed to get file size");
+
+	FILE_BASIC_INFO basic;
+	if (!GetFileInformationByHandleEx(native, FileBasicInfo, &basic,
+									  sizeof(basic)))
+		return file_io_error_from_win32(GetLastError(),
+										"Failed to query file information");
+
+	*out = (FileHandleChangeStamp){ 0 };
+	out->size = (uint64_t)file_size.QuadPart;
+	uint64_t mtime_ticks = (uint64_t)basic.LastWriteTime.QuadPart;
+	uint64_t ctime_ticks = (uint64_t)basic.ChangeTime.QuadPart;
+	file_handle_split_filetime(mtime_ticks, &out->mtime_sec, &out->mtime_nsec);
+	file_handle_split_filetime(ctime_ticks, &out->ctime_sec, &out->ctime_nsec);
+	return ERROR_RESULT_NO_ERROR;
+}
+
 ErrorResult file_handle_native(FileHandle *h, intptr_t *out)
 {
 	if (!h || !out)

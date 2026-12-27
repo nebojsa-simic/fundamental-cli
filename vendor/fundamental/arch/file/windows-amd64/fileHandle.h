@@ -55,6 +55,23 @@ typedef struct {
 ErrorResult file_handle_identity(FileHandle *h, FileHandleIdentity *out);
 
 /*
+ * Internal (arch/file only) handle change stamp accessor used by config's
+ * in-place INI modification guard. Windows uses GetFileSizeEx plus
+ * LastWriteTime and ChangeTime from GetFileInformationByHandleEx(FileBasicInfo);
+ * ChangeTime may equal LastWriteTime on NTFS, so detection does not require
+ * them to differ.
+ */
+typedef struct {
+	uint64_t size;
+	uint64_t mtime_sec;
+	uint64_t mtime_nsec;
+	uint64_t ctime_sec;
+	uint64_t ctime_nsec;
+} FileHandleChangeStamp;
+
+ErrorResult file_handle_change_stamp(FileHandle *h, FileHandleChangeStamp *out);
+
+/*
  * Internal (arch/file only) native-handle accessor for config-only platform
  * units that need handle-based platform calls without dereferencing
  * FileHandle.native_handle directly. It adds no library dependency.

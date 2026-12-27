@@ -8,6 +8,7 @@
 
 #include "iniReplace.h"
 
+#include "../../../src/config/configIniPlatform.h"
 #include "../../../src/config/iniWriter.h"
 #include "../../file/linux-amd64/file_error.h"
 #include "../../file/linux-amd64/fileHandle.h"
@@ -185,6 +186,31 @@ static ErrorResult ini_linux_build_candidate(const char *prefix,
 	join = fun_string_join(prefix, basename, out_path, out_size);
 	if (fun_error_is_error(join.error))
 		return ERROR_RESULT_PATH_TOO_LONG;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+/* ------------------------------------------------------------------
+ * Portable INI change-stamp wrapper (config lazy guard)
+ * ------------------------------------------------------------------ */
+
+ErrorResult fun_platform_ini_change_stamp(FileHandle *handle,
+										  ConfigIniChangeStamp *out)
+{
+	if (!handle || !out)
+		return ERROR_RESULT_NULL_POINTER;
+
+	FileHandleChangeStamp stamp;
+	ErrorResult err = file_handle_change_stamp(handle, &stamp);
+	if (fun_error_is_error(err))
+		return err;
+
+	*out = (ConfigIniChangeStamp){
+		.size = stamp.size,
+		.mtime_sec = stamp.mtime_sec,
+		.mtime_nsec = stamp.mtime_nsec,
+		.ctime_sec = stamp.ctime_sec,
+		.ctime_nsec = stamp.ctime_nsec,
+	};
 	return ERROR_RESULT_NO_ERROR;
 }
 
