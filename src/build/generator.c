@@ -18,26 +18,44 @@
 static char path_storage[MAX_PATH_STORAGE];
 static size_t path_storage_pos = 0;
 
+/* Static buffer for validation error messages returned to callers. */
+static char validation_error_buffer[512];
+
+static void normalize_scanned_path(char *path)
+{
+	char separator = fun_path_separator();
+	if (separator == '/' || path == NULL)
+		return;
+	for (size_t i = 0; path[i] != '\0'; i++) {
+		if (path[i] == separator)
+			path[i] = '/';
+	}
+}
+
 /* --------------------------------------------------------------------------
  * fun.ini reader — extracts 'name' field value
- * Returns 1 on success, 0 if fun.ini absent or field not found.
+ * Returns BUILD_INI_NAME_OK on success, BUILD_INI_NAME_ABSENT if fun.ini is
+ * absent/field missing/empty, or BUILD_INI_NAME_TOO_LONG if the name does not
+ * fit the output buffer.
  * -------------------------------------------------------------------------- */
 int build_ini_read_name(char *output, size_t output_size)
 {
 	Config cfg;
 	if (fun_error_is_error(fun_async_await_result(
 			fun_config_init(&cfg, (String) "fun", 0, NULL), -1)))
-		return 0;
+		return BUILD_INI_NAME_ABSENT;
 
 	StringResult name = fun_config_get_string(&cfg, (String) "name");
-	int found = 0;
+	int status = BUILD_INI_NAME_ABSENT;
 	if (fun_error_is_ok(name.error) && fun_string_length(name.value) > 0) {
-		fun_string_copy(name.value, output, output_size);
-		found = 1;
+		voidResult copy_result =
+			fun_string_copy(name.value, output, output_size);
+		status = fun_error_is_ok(copy_result.error) ? BUILD_INI_NAME_OK :
+													  BUILD_INI_NAME_TOO_LONG;
 	}
 
 	fun_config_destroy(&cfg);
-	return found;
+	return status;
 }
 
 /* --------------------------------------------------------------------------
@@ -82,18 +100,14 @@ BuildCpuTarget build_cpu_target_parse(String value)
 static String cpu_link_flags(BuildCpuTarget cpu)
 {
 	if (cpu == BUILD_CPU_AVX2)
-		return (String) ISA_FLAG_AVX2;
+		return (String)ISA_FLAG_AVX2;
 	if (cpu == BUILD_CPU_AVX512)
-		return (String) ISA_FLAG_AVX512;
+		return (String)ISA_FLAG_AVX512;
 	return (String) "";
 }
 
 /* Classification of a file inside an ISA-variant directory. */
-typedef enum {
-	ISA_SKIP,
-	ISA_REGULAR,
-	ISA_FLAGGED
-} IsaClass;
+typedef enum { ISA_SKIP, ISA_REGULAR, ISA_FLAGGED } IsaClass;
 
 static IsaClass isa_classify(const char *isa_dir, const char *file,
 							 BuildCpuTarget cpu, const char **flags)
@@ -269,6 +283,7 @@ static void scan_directory_recursive(Path dir_path, SourceScanResult *result,
 				ErrorResult ts_err =
 					fun_path_to_string(child_path, full_str, sizeof(full_str));
 				if (fun_error_is_ok(ts_err)) {
+					normalize_scanned_path(full_str);
 					if (isa_dir) {
 						scan_add_isa_file(result, isa_dir, entry, full_str,
 										  cpu);
@@ -284,9 +299,8 @@ static void scan_directory_recursive(Path dir_path, SourceScanResult *result,
 								if (pos < 0)
 									include = 0;
 							}
-							if (include &&
-								file_has_foreign_os_suffix(entry,
-														   platform_str)) {
+							if (include && file_has_foreign_os_suffix(
+											   entry, platform_str)) {
 								include = 0;
 							}
 							if (include) {
@@ -371,34 +385,173 @@ SourceScanResult build_scan_sources(void)
 }
 
 /* --------------------------------------------------------------------------
- * Build space-separated source file list for GCC command
+ * Validation of interpolated project names and scanned source/object paths
  * -------------------------------------------------------------------------- */
-void build_sources_string(SourceScanResult scan_result, char *buffer,
-						  size_t buffer_size)
+static int name_char_allowed(char c)
 {
-	buffer[0] = '\0';
-	size_t pos = 0;
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		   (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
 
-	for (size_t i = 0; i < scan_result.count; i++) {
-		StringLength src_len = fun_string_length(scan_result.sources[i]);
-		if (pos + src_len + 2 < buffer_size) {
-			fun_string_copy(scan_result.sources[i], buffer + pos,
-							buffer_size - pos);
-			pos += src_len;
-			buffer[pos++] = ' ';
-			buffer[pos] = '\0';
+static int project_name_allowed(const char *name)
+{
+	if (name == NULL || name[0] == '\0')
+		return 0;
+	for (size_t i = 0; name[i] != '\0'; i++) {
+		if (!name_char_allowed(name[i]))
+			return 0;
+	}
+	return 1;
+}
+
+static int relative_path_allowed(const char *path)
+{
+	if (path == NULL || path[0] == '\0' || path[0] == '/')
+		return 0;
+	for (size_t i = 0; path[i] != '\0'; i++) {
+		char c = path[i];
+		if (!name_char_allowed(c) && c != '/')
+			return 0;
+	}
+	return 1;
+}
+
+static void set_validation_error(const char *prefix, const char *value)
+{
+	static const char hex_digits[] = "0123456789ABCDEF";
+	size_t limit = sizeof(validation_error_buffer) - 1;
+	size_t pos = 0;
+	while (pos < limit && prefix != NULL && prefix[pos] != '\0') {
+		validation_error_buffer[pos] = prefix[pos];
+		pos++;
+	}
+	if (value != NULL) {
+		for (size_t i = 0; value[i] != '\0'; i++) {
+			unsigned char byte = (unsigned char)value[i];
+			if (byte >= 0x20 && byte <= 0x7E) {
+				if (pos >= limit)
+					break;
+				validation_error_buffer[pos++] = (char)byte;
+			} else {
+				if (pos + 4 > limit)
+					break;
+				validation_error_buffer[pos++] = '\\';
+				validation_error_buffer[pos++] = 'x';
+				validation_error_buffer[pos++] = hex_digits[(byte >> 4) & 0x0F];
+				validation_error_buffer[pos++] = hex_digits[byte & 0x0F];
+			}
 		}
 	}
+	validation_error_buffer[pos] = '\0';
+}
+
+int build_validate_generation(const char *name, SourceScanResult scan_result,
+							  String *error_message)
+{
+	if (!project_name_allowed(name)) {
+		set_validation_error(
+			"Invalid project name (allowed: A-Z a-z 0-9 . _ -): ", name);
+		if (error_message != NULL)
+			*error_message = (String)validation_error_buffer;
+		return 0;
+	}
+
+	for (size_t i = 0; i < scan_result.count; i++) {
+		const char *path = scan_result.sources[i];
+		if (!relative_path_allowed(path)) {
+			set_validation_error("Invalid source path (allowed: "
+								 "A-Z a-z 0-9 . _ - /): ",
+								 path);
+			if (error_message != NULL)
+				*error_message = (String)validation_error_buffer;
+			return 0;
+		}
+	}
+
+	for (size_t i = 0; i < scan_result.isa_count; i++) {
+		const char *path = scan_result.isa_sources[i].path;
+		if (!relative_path_allowed(path)) {
+			set_validation_error("Invalid ISA source path (allowed: "
+								 "A-Z a-z 0-9 . _ - /): ",
+								 path);
+			if (error_message != NULL)
+				*error_message = (String)validation_error_buffer;
+			return 0;
+		}
+		const char *obj = scan_result.isa_sources[i].obj;
+		if (!relative_path_allowed(obj)) {
+			set_validation_error("Invalid ISA object path (allowed: "
+								 "A-Z a-z 0-9 . _ - /): ",
+								 obj);
+			if (error_message != NULL)
+				*error_message = (String)validation_error_buffer;
+			return 0;
+		}
+	}
+
+	if (error_message != NULL)
+		*error_message = (String) "";
+	return 1;
 }
 
 /* --------------------------------------------------------------------------
- * Append a string literal to ptr, advance ptr, return new ptr
+ * Build space-separated source file list for GCC command
  * -------------------------------------------------------------------------- */
-char *build_append(char *ptr, const char *s, char *buf_end)
+int build_sources_string(SourceScanResult scan_result, char *buffer,
+						 size_t buffer_size)
 {
-	StringLength len = fun_string_length((String)s);
-	fun_string_copy((String)s, ptr, (size_t)(buf_end - ptr));
-	return ptr + len;
+	if (buffer == NULL || buffer_size == 0)
+		return 0;
+
+	size_t needed = 1;
+	for (size_t i = 0; i < scan_result.count; i++) {
+		const char *source = scan_result.sources[i];
+		if (source == NULL)
+			return 0;
+		size_t len = 0;
+		while (source[len] != '\0')
+			len++;
+		if (len >= buffer_size)
+			return 0;
+		if (needed > buffer_size - len - 1)
+			return 0;
+		needed += len + 1;
+	}
+
+	size_t pos = 0;
+	for (size_t i = 0; i < scan_result.count; i++) {
+		const char *source = scan_result.sources[i];
+		while (*source != '\0')
+			buffer[pos++] = *source++;
+		buffer[pos++] = ' ';
+	}
+	buffer[pos] = '\0';
+	return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Append a string to the buffer, reserving room for the NUL terminator.
+ * -------------------------------------------------------------------------- */
+int build_append(char **ptr, const char *s, char *buf_end)
+{
+	if (ptr == NULL || *ptr == NULL || s == NULL || buf_end == NULL)
+		return 0;
+
+	char *current = *ptr;
+	if (current > buf_end)
+		return 0;
+
+	size_t remaining = (size_t)(buf_end - current);
+	size_t len = 0;
+	while (s[len] != '\0')
+		len++;
+	if (len >= remaining)
+		return 0;
+
+	for (size_t i = 0; i <= len; i++)
+		current[i] = s[i];
+	*ptr = current + len;
+	return 1;
 }
 
 /* --------------------------------------------------------------------------
