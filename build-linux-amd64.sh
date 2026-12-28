@@ -45,6 +45,7 @@ gcc \
     src/commands/cmd_version.c \
     src/fun/vendor.c \
     src/main.c \
+    src/package/spec.c \
     src/test/discovery.c \
     src/test/module_map.c \
     src/test/reporter.c \
