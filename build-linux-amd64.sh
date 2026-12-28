@@ -30,6 +30,7 @@ gcc \
     arch/build/linux-amd64/executor.c \
     arch/build/linux-amd64/generator.c \
     arch/build/linux-amd64/platform.c \
+    arch/package/linux-amd64/copy.c \
     src/build/config.c \
     src/build/detector.c \
     src/build/executor.c \
@@ -45,6 +46,7 @@ gcc \
     src/commands/cmd_version.c \
     src/fun/vendor.c \
     src/main.c \
+    src/package/copy.c \
     src/package/spec.c \
     src/test/discovery.c \
     src/test/module_map.c \
