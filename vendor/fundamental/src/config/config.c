@@ -614,6 +614,14 @@ static int g_ini_seam_open_fail = 0;
 static ErrorResult g_ini_seam_open_error = { 0 };
 static int g_ini_seam_stream_read_fail = 0;
 static ErrorResult g_ini_seam_stream_read_error = { 0 };
+static int g_ini_seam_scan_setup_fail = 0;
+static ErrorResult g_ini_seam_scan_setup_error = { 0 };
+static int g_ini_seam_scan_read_fail = 0;
+static ErrorResult g_ini_seam_scan_read_error = { 0 };
+static int g_ini_seam_scan_close_fail = 0;
+static ErrorResult g_ini_seam_scan_close_error = { 0 };
+static int g_ini_seam_scan_dup_fail[3] = { 0, 0, 0 };
+static ErrorResult g_ini_seam_scan_dup_error[3] = { { 0 }, { 0 }, { 0 } };
 static int g_ini_seam_entry_fail = 0;
 static ErrorResult g_ini_seam_entry_error = { 0 };
 static int g_ini_seam_retired_fail = 0;
@@ -683,6 +691,16 @@ void fun_config_test_reset_ini_seams(void)
 	g_ini_seam_open_error = ERROR_RESULT_NO_ERROR;
 	g_ini_seam_stream_read_fail = 0;
 	g_ini_seam_stream_read_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_scan_setup_fail = 0;
+	g_ini_seam_scan_setup_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_scan_read_fail = 0;
+	g_ini_seam_scan_read_error = ERROR_RESULT_NO_ERROR;
+	g_ini_seam_scan_close_fail = 0;
+	g_ini_seam_scan_close_error = ERROR_RESULT_NO_ERROR;
+	for (int i = 0; i < 3; i++) {
+		g_ini_seam_scan_dup_fail[i] = 0;
+		g_ini_seam_scan_dup_error[i] = ERROR_RESULT_NO_ERROR;
+	}
 	g_ini_seam_entry_fail = 0;
 	g_ini_seam_entry_error = ERROR_RESULT_NO_ERROR;
 	g_ini_seam_retired_fail = 0;
@@ -721,6 +739,33 @@ void fun_config_test_fail_stream_read(int fail_count, ErrorResult error)
 {
 	g_ini_seam_stream_read_fail = fail_count > 0 ? fail_count : 0;
 	g_ini_seam_stream_read_error = error;
+}
+
+void fun_config_test_fail_scan_setup(int fail_count, ErrorResult error)
+{
+	g_ini_seam_scan_setup_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_scan_setup_error = error;
+}
+
+void fun_config_test_fail_scan_read(int fail_count, ErrorResult error)
+{
+	g_ini_seam_scan_read_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_scan_read_error = error;
+}
+
+void fun_config_test_fail_scan_close(int fail_count, ErrorResult error)
+{
+	g_ini_seam_scan_close_fail = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_scan_close_error = error;
+}
+
+void fun_config_test_fail_scan_duplicate(int stage, int fail_count,
+										 ErrorResult error)
+{
+	if (stage < 0 || stage > 2)
+		return;
+	g_ini_seam_scan_dup_fail[stage] = fail_count > 0 ? fail_count : 0;
+	g_ini_seam_scan_dup_error[stage] = error;
 }
 
 void fun_config_test_fail_entry_alloc(int fail_count, ErrorResult error)
@@ -1382,6 +1427,320 @@ static void config_ini_reset_incomplete_stream(ConfigIniStream *s)
 }
 
 /* ------------------------------------------------------------------
+ * Line-numbered INI scanner and validation helper
+ *
+ * Independent read-only streaming pass: never opens at init, never reads or
+ * mutates ConfigIniStream (cache, sticky failure, handle, retired pointers).
+ * ------------------------------------------------------------------ */
+
+typedef struct {
+	FunConfigIniIssueFn each;
+	void *context;
+	size_t issues;
+} ConfigIniValidateCtx;
+
+static ErrorResult config_ini_scan_setup_stream(FunFileStreamState *state,
+												FileHandle *handle,
+												FunStream *stream)
+{
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_scan_setup_fail > 0) {
+		g_ini_seam_scan_setup_fail--;
+		return g_ini_seam_scan_setup_error;
+	}
+#endif
+	return fun_async_await_result(fun_stream_from_file(state, handle, stream),
+								  -1);
+}
+
+static ErrorResult config_ini_scan_read_chunk(FunStream *stream, void *buffer,
+											  size_t capacity, size_t *got)
+{
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_scan_read_fail > 0) {
+		g_ini_seam_scan_read_fail--;
+		*got = 0;
+		return g_ini_seam_scan_read_error;
+	}
+#endif
+	return fun_async_await_result(
+		fun_stream_read(stream, buffer, capacity, got), -1);
+}
+
+static ErrorResult config_ini_scan_close_handle(FileHandle *handle)
+{
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_scan_close_fail > 0) {
+		g_ini_seam_scan_close_fail--;
+		ErrorResult seam_error = g_ini_seam_scan_close_error;
+		(void)fun_async_await_result(fun_file_close(handle), -1);
+		return seam_error;
+	}
+#endif
+	return fun_async_await_result(fun_file_close(handle), -1);
+}
+
+static bool config_ini_scan_free_key(const void *key_slot,
+									 const void *value_slot, void *context)
+{
+	(void)value_slot;
+	(void)context;
+	char *key = *(char *const *)key_slot;
+	if (key) {
+		Memory mem = key;
+		(void)fun_memory_free(&mem);
+	}
+	return true;
+}
+
+/*
+ * Record one ENTRY key in the scan-local duplicate set. Returns true with
+ * duplicate set when the key was already seen; false with duplicate clear on
+ * first occurrence. Error results propagate unchanged (including
+ * ERROR_CODE_HASHMAP_FULL from map insertion).
+ */
+static ErrorResult config_ini_scan_seen_has(HashMap *seen, bool *created,
+											const char *key,
+											bool *out_duplicate)
+{
+	*out_duplicate = false;
+	if (!*created) {
+#ifdef FUN_INI_TEST_SEAMS
+		if (g_ini_seam_scan_dup_fail[0] > 0) {
+			g_ini_seam_scan_dup_fail[0]--;
+			return g_ini_seam_scan_dup_error[0];
+		}
+#endif
+		HashMapResult created_map = fun_hashmap_create(
+			sizeof(char *), sizeof(char *), 0, config_map_hash_string,
+			config_map_equals_string);
+		if (fun_error_is_error(created_map.error))
+			return created_map.error;
+		*seen = created_map.value;
+		*created = true;
+	}
+
+	size_t key_len = cfg_strlen(key);
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_scan_dup_fail[1] > 0) {
+		g_ini_seam_scan_dup_fail[1]--;
+		return g_ini_seam_scan_dup_error[1];
+	}
+#endif
+	MemoryResult key_mem = fun_memory_allocate(key_len + 1);
+	if (fun_error_is_error(key_mem.error))
+		return key_mem.error;
+	char *copy = (char *)key_mem.value;
+	if (!copy)
+		return ERROR_RESULT_MEMORY_ALLOCATION_FAILED;
+	for (size_t i = 0; i <= key_len; i++)
+		copy[i] = key[i];
+
+#ifdef FUN_INI_TEST_SEAMS
+	if (g_ini_seam_scan_dup_fail[2] > 0) {
+		g_ini_seam_scan_dup_fail[2]--;
+		Memory mem = copy;
+		(void)fun_memory_free(&mem);
+		return g_ini_seam_scan_dup_error[2];
+	}
+#endif
+	char *dummy = NULL;
+	boolResult inserted = fun_hashmap_put_if_absent(seen, &copy, &dummy);
+	if (fun_error_is_error(inserted.error)) {
+		Memory mem = copy;
+		(void)fun_memory_free(&mem);
+		return inserted.error;
+	}
+	if (!inserted.value) {
+		Memory mem = copy;
+		(void)fun_memory_free(&mem);
+		*out_duplicate = true;
+	}
+	return ERROR_RESULT_NO_ERROR;
+}
+
+static ErrorResult config_ini_scan_engine(Config *config,
+										  FunConfigIniLineFn each,
+										  void *context, size_t *out_count)
+{
+	*out_count = 0;
+	if (!config->ini_path_valid)
+		return ERROR_RESULT_NO_ERROR;
+
+	FileHandle handle = { 0 };
+	ErrorResult open_err =
+		fun_async_await_result(fun_file_open(&handle, config->ini_path_buf,
+											 FUN_FILE_READ, FILE_MODE_AUTO),
+							   -1);
+	if (fun_error_is_error(open_err)) {
+		if (open_err.code == ERROR_CODE_FILE_NOT_FOUND ||
+			open_err.code == ERROR_CODE_PATH_INVALID ||
+			open_err.code == ERROR_CODE_FILE_NOT_REGULAR)
+			return ERROR_RESULT_NO_ERROR;
+		return open_err;
+	}
+
+	FunFileStreamState file_state = { 0 };
+	FunStream stream = { 0 };
+	ErrorResult failure =
+		config_ini_scan_setup_stream(&file_state, &handle, &stream);
+	if (fun_error_is_error(failure)) {
+		(void)config_ini_scan_close_handle(&handle);
+		return failure;
+	}
+
+	HashMap seen = { 0 };
+	bool seen_created = false;
+	IniLexer lexer;
+	fun_ini_lexer_init(&lexer);
+	char read_buf[CONFIG_INI_CHUNK_SIZE];
+	size_t parsed_bytes = 0;
+	size_t count = 0;
+	bool input_end = false;
+	bool finish_sent = false;
+
+	for (;;) {
+		FunConfigIniLine line;
+		IniLexStatus status = ini_lexer_next_record(&lexer, &line);
+		if (status == INI_LEX_END)
+			break;
+		if (status == INI_LEX_NEED_INPUT) {
+			if (input_end) {
+				if (!finish_sent) {
+					fun_ini_lexer_finish(&lexer);
+					finish_sent = true;
+					continue;
+				}
+				break;
+			}
+			size_t got = 0;
+			ErrorResult read_err = config_ini_scan_read_chunk(
+				&stream, read_buf, sizeof(read_buf), &got);
+			if (fun_error_is_error(read_err)) {
+				failure = read_err;
+				break;
+			}
+			if (got > sizeof(read_buf))
+				got = sizeof(read_buf);
+			if (got == 0) {
+				input_end = true;
+				continue;
+			}
+			size_t remaining = CONFIG_INI_MAX_BYTES - parsed_bytes;
+			size_t take = got < remaining ? got : remaining;
+			parsed_bytes += take;
+			if (take < got || parsed_bytes >= CONFIG_INI_MAX_BYTES)
+				input_end = true;
+			fun_ini_lexer_begin_chunk(&lexer, read_buf, take);
+			continue;
+		}
+
+		line.duplicate = false;
+		if (line.kind == FUN_CONFIG_INI_RECORD_ENTRY) {
+			ErrorResult dup_err = config_ini_scan_seen_has(
+				&seen, &seen_created, line.key, &line.duplicate);
+			if (fun_error_is_error(dup_err)) {
+				failure = dup_err;
+				break;
+			}
+		}
+		count++;
+		if (!each(&line, context))
+			break;
+	}
+
+	ErrorResult close_err = config_ini_scan_close_handle(&handle);
+	if (fun_error_is_ok(failure))
+		failure = close_err;
+	if (seen_created) {
+		(void)fun_hashmap_for_each(&seen, config_ini_scan_free_key, NULL);
+		(void)fun_hashmap_destroy(&seen);
+	}
+	*out_count = count;
+	return failure;
+}
+
+size_tResult fun_config_for_each_ini_line(Config *config,
+										  FunConfigIniLineFn each,
+										  void *context)
+{
+	size_tResult result;
+	result.value = 0;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	if (!config || !each) {
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	size_t count = 0;
+	result.error = config_ini_scan_engine(config, each, context, &count);
+	result.value = count;
+	return result;
+}
+
+static bool config_ini_validate_collect(const FunConfigIniLine *line,
+										void *context)
+{
+	ConfigIniValidateCtx *ctx = (ConfigIniValidateCtx *)context;
+	FunConfigIniIssue issue;
+	issue.line = line->line;
+	issue.key = NULL;
+
+	if (line->kind == FUN_CONFIG_INI_RECORD_ENTRY) {
+		if (!line->duplicate)
+			return true;
+		issue.kind = FUN_CONFIG_INI_ISSUE_DUPLICATE_KEY;
+		issue.key = line->key;
+	} else {
+		switch (line->reason) {
+		case FUN_CONFIG_INI_IGNORED_MALFORMED:
+			issue.kind = FUN_CONFIG_INI_ISSUE_MALFORMED_LINE;
+			break;
+		case FUN_CONFIG_INI_IGNORED_EMPTY_KEY:
+			issue.kind = FUN_CONFIG_INI_ISSUE_EMPTY_KEY;
+			break;
+		case FUN_CONFIG_INI_IGNORED_KEY_TOO_LONG:
+			issue.kind = FUN_CONFIG_INI_ISSUE_KEY_TOO_LONG;
+			break;
+		case FUN_CONFIG_INI_IGNORED_VALUE_TOO_LONG:
+			issue.kind = FUN_CONFIG_INI_ISSUE_VALUE_TOO_LONG;
+			break;
+		case FUN_CONFIG_INI_IGNORED_LINE_TOO_LONG:
+			issue.kind = FUN_CONFIG_INI_ISSUE_LINE_TOO_LONG;
+			break;
+		case FUN_CONFIG_INI_IGNORED_BLANK:
+		case FUN_CONFIG_INI_IGNORED_COMMENT:
+		default:
+			return true;
+		}
+	}
+
+	ctx->issues++;
+	return ctx->each(&issue, ctx->context);
+}
+
+size_tResult fun_config_validate_ini(Config *config, FunConfigIniIssueFn each,
+									 void *context)
+{
+	size_tResult result;
+	result.value = 0;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	if (!config || !each) {
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	ConfigIniValidateCtx ctx = { each, context, 0 };
+	size_t records = 0;
+	result.error = config_ini_scan_engine(config, config_ini_validate_collect,
+										  &ctx, &records);
+	result.value = ctx.issues;
+	return result;
+}
+
+/* ------------------------------------------------------------------
  * fun_config_init / fun_config_init_with_ops
  * ------------------------------------------------------------------ */
 
@@ -1793,6 +2152,15 @@ boolResult fun_config_set_ini(Config *config, String key, String value)
 {
 	boolResult result = fun_config_set_ini_with_ops(
 		config, key, value, fun_ini_platform_default_ops());
+	if (fun_error_is_error(result.error) || !config || !config->ini_stream)
+		return result;
+	return config_ini_invalidate_after_write(config->ini_stream, result.value);
+}
+
+boolResult fun_config_remove_ini(Config *config, String key)
+{
+	boolResult result = fun_config_remove_ini_with_ops(
+		config, key, fun_ini_platform_default_ops());
 	if (fun_error_is_error(result.error) || !config || !config->ini_stream)
 		return result;
 	return config_ini_invalidate_after_write(config->ini_stream, result.value);

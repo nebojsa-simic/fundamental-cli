@@ -28,6 +28,9 @@ I provide copy-paste examples for configuration management using the Fundamental
 | Get with default | `fun_config_get_*_or_default()` | See below |
 | Enumerate INI keys | `fun_config_for_each_ini()` | See below |
 | Persist one key | `fun_config_set_ini()` | See below |
+| Remove a key | `fun_config_remove_ini()` | See below |
+| Scan INI lines | `fun_config_for_each_ini_line()` | See below |
+| Validate INI | `fun_config_validate_ini()` | See below |
 
 **Cascade Priority (highest to lowest):**
 1. CLI arguments (`--config:key=value`)
@@ -100,7 +103,8 @@ int config_init_example(int argc, const char **argv)
   drains. A CLI/environment hit short-circuits before INI.
 - Lazy failures move to accessor time and stay sticky until
   re-initialisation, an in-place modification reset, or a successful
-  `fun_config_set_ini()`: INI open/read, stream I/O, change-stamp query, parse
+  `fun_config_set_ini()` / `fun_config_remove_ini()`: INI open/read, stream I/O,
+  change-stamp query, parse
   and entry-allocation failures. A getter INI cache hit returns its cached
   value despite a sticky failure; getter misses and INI-consulted
   `has()`/`for_each_ini()` return the sticky failure (on drain failure `has()`
@@ -478,6 +482,267 @@ void bump_dependency_version(Config *config)
   use a fresh `Config`) to observe the new value. Because a successful write
   closes the lazy handle, a later external in-place change is undetected until
   reopen or re-initialisation.
+
+---
+
+## Task: Remove a Key from the INI File
+
+`fun_config_remove_ini()` deletes every line matching a key from the INI file
+the Config was loaded from. The result value says whether anything was removed
+(`true` = at least one line removed, `false` = no matching line).
+
+```c
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
+
+void remove_dependency_example(Config *config)
+{
+    boolResult removed = fun_config_remove_ini(config, "fundamental");
+
+    if (fun_error_is_ok(removed.error)) {
+        if (removed.value) {
+            fun_console_write_line("removed every matching line");
+        } else {
+            fun_console_write_line("no matching line (byte-identical no-op)");
+        }
+    } else if (removed.error.code == ERROR_CODE_CONFIG_INI_NOT_FOUND) {
+        fun_console_write_line("no INI file: remove never creates one");
+    } else if (removed.error.code == ERROR_CODE_CONFIG_PARSE_ERROR) {
+        fun_console_write_line("key cannot be represented in the INI dialect");
+    } else {
+        fun_console_error_line(removed.error.message);
+    }
+}
+```
+
+**Key Points:**
+- Every matching line is removed together with its line ending (CRLF removes
+  its full `\r\n`); an unterminated final matching line loses only its own
+  bytes and leaves the preceding line's ending intact. Removing the last line
+  leaves an existing empty file.
+- Matching uses the same raw-line rules as `fun_config_set_ini()`: prefix keys
+  such as `fundamental_extra`, comments and malformed lines never match;
+  overlong-key lines can still be matched and removed.
+- Unmatched bytes are preserved in order, including comments, blank lines,
+  indentation, spacing, trailing whitespace, mixed CRLF/LF endings and bytes
+  after a NUL byte. No whole-file buffer is used.
+- A no-match call succeeds with `value == false` before any temporary file is
+  created: the file stays byte-identical and no directory write permission is
+  needed. A changed removal uses the same atomic streaming replacement,
+  `.funi-<pid>-<attempt>.tmp` temporary naming, metadata/ACL rules and directory
+  sync as `fun_config_set_ini()`.
+- Errors follow the same contract: `ERROR_CODE_NULL_POINTER` (NULL Config or
+  key), `ERROR_CODE_CONFIG_PARSE_ERROR` (dialect-invalid key: empty, whitespace
+  padded, containing `=` or CR/LF, starting with `;`/`#`),
+  `ERROR_CODE_CONFIG_INI_NOT_FOUND` (missing, linked or uncaptured path) and
+  `ERROR_CODE_CONFIG_INI_WRITE_FAILED` (non-regular target such as a directory
+  or FIFO, and read/stream/temp/validation/replacement/post-replacement
+  failures). Failures before replacement leave the target byte-identical with no
+  temporary file; a post-replacement sync or source-close failure returns
+  `ERROR_CODE_CONFIG_INI_WRITE_FAILED` with `value == false` even though the
+  target already holds the complete result.
+- A successful remove (including a no-match `false`) invalidates the lazy INI
+  stream exactly like a successful `fun_config_set_ini()`: an open handle is
+  closed, complete/absent caches stay stale, an incomplete cache reopens the
+  post-removal file on the next miss, and a sticky lazy error is cleared.
+  Failed removals leave stream, cache and position untouched; close failures
+  match `fun_config_set_ini()`.
+
+---
+
+## Task: Scan INI Lines with Line Numbers
+
+`fun_config_for_each_ini_line()` streams every physical line of the INI file
+in file order with its 1-based line number, including duplicates and ignored
+lines that `fun_config_for_each_ini()` hides.
+
+```c
+#include "fundamental/config/config.h"
+#include "fundamental/string/string.h"
+
+typedef struct {
+    size_t records;
+    size_t entries;
+    size_t ignored;
+} ScanSummary;
+
+/* Return true to continue, false to stop early (still a successful result) */
+static bool visit_line(const FunConfigIniLine *line, void *context)
+{
+    ScanSummary *summary = (ScanSummary *)context;
+    summary->records++;
+
+    if (line->kind == FUN_CONFIG_INI_RECORD_ENTRY) {
+        summary->entries++;
+        /* key and value are valid only until this callback returns. Copy
+           them if they must outlive the callback. */
+        char key_copy[CONFIG_INI_KEY_MAX + 1];
+        char value_copy[CONFIG_INI_VALUE_MAX + 1];
+        voidResult key_ok = fun_string_copy(line->key, key_copy,
+                                            sizeof(key_copy));
+        voidResult value_ok = fun_string_copy(line->value, value_copy,
+                                              sizeof(value_copy));
+        (void)key_ok;
+        (void)value_ok;
+        if (line->duplicate) {
+            /* line->line is the 1-based line of the later occurrence */
+        }
+    } else {
+        summary->ignored++;
+        switch (line->reason) {
+        case FUN_CONFIG_INI_IGNORED_BLANK:
+        case FUN_CONFIG_INI_IGNORED_COMMENT:
+        case FUN_CONFIG_INI_IGNORED_MALFORMED:
+        case FUN_CONFIG_INI_IGNORED_EMPTY_KEY:
+        case FUN_CONFIG_INI_IGNORED_KEY_TOO_LONG:
+        case FUN_CONFIG_INI_IGNORED_VALUE_TOO_LONG:
+        case FUN_CONFIG_INI_IGNORED_LINE_TOO_LONG:
+            break;
+        }
+    }
+    return true;
+}
+
+void scan_ini_example(Config *config)
+{
+    ScanSummary summary = { 0 };
+    size_tResult scan =
+        fun_config_for_each_ini_line(config, visit_line, &summary);
+
+    if (fun_error_is_ok(scan.error)) {
+        /* scan.value == summary.records: number of records delivered,
+           including the stopping record when the callback returns false */
+    }
+}
+```
+
+**Key Points:**
+- ENTRY records carry parsed, trimmed/unquoted `key` and `value` (bounded by
+  `CONFIG_INI_KEY_MAX` / `CONFIG_INI_VALUE_MAX`) and a `duplicate` flag set on
+  every later occurrence of the same key (case-sensitive, in file order rather
+  than first-wins collapsed).
+- IGNORED records carry one `reason`: `BLANK`, `COMMENT`, `MALFORMED` (no `=`),
+  `EMPTY_KEY`, `KEY_TOO_LONG`, `VALUE_TOO_LONG` or `LINE_TOO_LONG`. A CRLF-only
+  line is `BLANK`; a final unterminated `key = value\r` is an ENTRY with value
+  `value`; a lone `\r` or spaces + `\r` is `MALFORMED`.
+- Parsing shares the reader's bounds, `CONFIG_INI_LINE_MAX` discard/resync,
+  `CONFIG_INI_MAX_BYTES` (2 MiB) cap, CRLF handling and NUL-as-EOF semantics.
+  Line numbers cover discarded overlong lines, a final whitespace-only line
+  (one `BLANK` record) and an overlong unterminated final line.
+- `key`/`value` are callback-scoped: valid only until the visitor returns; copy
+  them to keep them. Returning `false` stops early successfully; `scan.value`
+  includes the stopping line.
+- This is an independent read-only lazy pass: it opens nothing at init, opens
+  the current captured path on each call, treats missing/linked/non-regular or
+  uncaptured paths as absent (zero records, success) and never reads or
+  mutates the Config's lazy stream, cache, sticky error or retired INI
+  pointers. Its handle is closed on every return path.
+- `ERROR_CODE_NULL_POINTER` for NULL `config`/visitor; open, stream-setup, read,
+  close, allocation and hash-map errors pass through with `scan.value` equal to
+  the records delivered before the error (a close failure is reported only
+  when no earlier error exists).
+
+---
+
+## Task: Validate an INI File and Report `fun.ini:<line>: ...`
+
+`fun_config_validate_ini()` filters the scanner into issues: duplicate keys on
+each later occurrence and problem ignored lines (malformed, empty key, overlong
+key/value/line). Blank and comment lines are not issues.
+
+```c
+#include "fundamental/config/config.h"
+#include "fundamental/console/console.h"
+#include "fundamental/string/string.h"
+
+typedef struct {
+    size_t issues;
+} ValidationReport;
+
+/* Return true to continue, false to stop early (still a successful result) */
+static bool report_issue(const FunConfigIniIssue *issue, void *context)
+{
+    ValidationReport *report = (ValidationReport *)context;
+    report->issues++;
+
+    char message[320];
+    if (issue->kind == FUN_CONFIG_INI_ISSUE_DUPLICATE_KEY) {
+        StringTemplateParam params[] = {
+            { "line", { .intValue = (int64_t)issue->line } },
+            { "key", { .stringValue = issue->key } },
+        };
+        voidResult formatted = fun_string_template(
+            "fun.ini:#{line}: duplicate key ${key}", params, 2,
+            message, sizeof(message));
+        if (fun_error_is_ok(formatted.error))
+            fun_console_error_line(message);
+    } else {
+        const char *kind = "invalid line";
+        switch (issue->kind) {
+        case FUN_CONFIG_INI_ISSUE_MALFORMED_LINE:
+            kind = "malformed line";
+            break;
+        case FUN_CONFIG_INI_ISSUE_EMPTY_KEY:
+            kind = "empty key";
+            break;
+        case FUN_CONFIG_INI_ISSUE_KEY_TOO_LONG:
+            kind = "key too long";
+            break;
+        case FUN_CONFIG_INI_ISSUE_VALUE_TOO_LONG:
+            kind = "value too long";
+            break;
+        case FUN_CONFIG_INI_ISSUE_LINE_TOO_LONG:
+            kind = "line too long";
+            break;
+        case FUN_CONFIG_INI_ISSUE_DUPLICATE_KEY:
+            break;
+        }
+        StringTemplateParam params[] = {
+            { "line", { .intValue = (int64_t)issue->line } },
+            { "kind", { .stringValue = kind } },
+        };
+        voidResult formatted = fun_string_template(
+            "fun.ini:#{line}: ${kind}", params, 2, message,
+            sizeof(message));
+        if (fun_error_is_ok(formatted.error))
+            fun_console_error_line(message);
+    }
+    return true;
+}
+
+void validate_ini_example(Config *config)
+{
+    ValidationReport report = { 0 };
+    size_tResult result =
+        fun_config_validate_ini(config, report_issue, &report);
+
+    if (fun_error_is_ok(result.error)) {
+        /* result.value == report.issues == number of issues delivered */
+    }
+}
+```
+
+**Key Points:**
+- `FUN_CONFIG_INI_ISSUE_DUPLICATE_KEY` is reported once per later duplicate
+  occurrence with that occurrence's 1-based `line` and the repeated `key`; the
+  first occurrence produces no issue. Third and later duplicates are reported
+  again. Cascade reads still keep the first value silently.
+- `MALFORMED_LINE`, `EMPTY_KEY`, `KEY_TOO_LONG`, `VALUE_TOO_LONG` and
+  `LINE_TOO_LONG` mirror the scanner's IGNORED reasons; `BLANK` and `COMMENT`
+  are skipped. All non-duplicate issues have `key == NULL`.
+- Format messages from `issue->line`, `issue->kind` and `issue->key` (for
+  duplicates); `issue->key` is callback-scoped and must be copied to survive
+  the callback. Using `fun_string_template("fun.ini:#{line}: ...", ...)` keeps
+  number formatting in the string module.
+- Same lazy open, absence handling, handle closing, read-only isolation and
+  error pass-through as `fun_config_for_each_ini_line()`: missing, linked,
+  non-regular or uncaptured paths yield zero issues and success; open, setup,
+  read, close, allocation and hash-map errors pass through with `result.value`
+  equal to the issues delivered before the error. Null `config`/visitor
+  returns `ERROR_CODE_NULL_POINTER`.
+- Returning `false` from the visitor stops early successfully and
+  `result.value` includes the stopping issue. A clean file reports zero issues
+  and never invokes the visitor.
 
 ---
 

@@ -66,9 +66,9 @@ static bool ini_is_blank(char c)
 	return c == ' ' || c == '\t';
 }
 
-ErrorResult fun_ini_writer_validate_request(const char *key, const char *value)
+ErrorResult fun_ini_writer_validate_key(const char *key)
 {
-	if (!key || !value)
+	if (!key)
 		return ERROR_RESULT_NULL_POINTER;
 
 	size_t key_len = fun_string_length(key);
@@ -81,6 +81,17 @@ ErrorResult fun_ini_writer_validate_request(const char *key, const char *value)
 		if (c == '=' || c == '\r' || c == '\n')
 			return ERROR_RESULT_CONFIG_PARSE_ERROR;
 	}
+	return ERROR_RESULT_NO_ERROR;
+}
+
+ErrorResult fun_ini_writer_validate_request(const char *key, const char *value)
+{
+	if (!key || !value)
+		return ERROR_RESULT_NULL_POINTER;
+
+	ErrorResult key_error = fun_ini_writer_validate_key(key);
+	if (fun_error_is_error(key_error))
+		return key_error;
 
 	size_t value_len = fun_string_length(value);
 	if (value_len > 0 &&
@@ -369,8 +380,8 @@ static bool ini_analyze_line(IniReader *reader, uint64_t line_start,
 	}
 
 	bool reads_as = false;
-	if (!ini_token_reads_as(reader, value_start, value_end, value, value_len,
-							&reads_as))
+	if (value && !ini_token_reads_as(reader, value_start, value_end, value,
+									 value_len, &reads_as))
 		return false;
 
 	out->matched = true;
@@ -572,6 +583,7 @@ static bool ini_transform_source(IniReader *reader, const IniScanResult *scan,
 								 const char *value, size_t value_len,
 								 IniEmitter *emitter)
 {
+	bool delete_mode = value == NULL;
 	uint64_t visible_end = scan->visible_end;
 	const char *eol =
 		(scan->crlf_count > 0 && scan->crlf_count >= scan->lf_count) ? "\r\n" :
@@ -628,7 +640,12 @@ static bool ini_transform_source(IniReader *reader, const IniScanResult *scan,
 			return false;
 		}
 
-		if (info.matched && !info.equal) {
+		if (delete_mode) {
+			/* Omit matched line ranges entirely (including their EOL);
+			 * unmatched lines are copied byte-identical. */
+			if (!info.matched && !ini_emitter_range(emitter, pos, next))
+				return false;
+		} else if (info.matched && !info.equal) {
 			if (!ini_emitter_range(emitter, pos, info.value_start))
 				return false;
 			if (!ini_emitter_encoded_value(emitter, value, value_len))
@@ -837,6 +854,184 @@ boolResult fun_config_set_ini_with_ops(Config *config, String key, String value,
 	}
 
 	result.value = scan.matched_any;
+
+done: {
+	ErrorResult close_source =
+		fun_async_await_result(fun_file_close(&source), -1);
+	if (fun_error_is_ok(failure) && fun_error_is_error(close_source)) {
+		failure = fun_ini_writer_map_error(close_source);
+		result.value = false;
+	}
+}
+	ops->deallocate(chunk, context);
+	if (fun_error_is_error(failure))
+		result.error = failure;
+	return result;
+}
+
+boolResult fun_config_remove_ini_with_ops(Config *config, String key,
+										  const FunIniWriterOps *ops)
+{
+	boolResult result;
+	result.value = false;
+	result.error = ERROR_RESULT_NO_ERROR;
+
+	if (!config || !key || !ini_ops_complete(ops)) {
+		result.error = ERROR_RESULT_NULL_POINTER;
+		return result;
+	}
+
+	ErrorResult key_error = fun_ini_writer_validate_key(key);
+	if (fun_error_is_error(key_error)) {
+		result.error = key_error;
+		return result;
+	}
+
+	/* Never guess a path: a Config loaded without one has no file to modify */
+	if (!config->ini_path_valid) {
+		result.error = ERROR_RESULT_CONFIG_INI_NOT_FOUND;
+		return result;
+	}
+
+	void *context = ops->context;
+	MemoryResult memory_result = ops->allocate(INI_WRITER_CHUNK_SIZE, context);
+	if (fun_error_is_error(memory_result.error)) {
+		result.error = memory_result.error;
+		return result;
+	}
+	unsigned char *chunk = (unsigned char *)memory_result.value;
+	if (!chunk) {
+		result.error = ERROR_RESULT_MEMORY_ALLOCATION_FAILED;
+		return result;
+	}
+
+	FileHandle source = { 0 };
+	ErrorResult open_error =
+		fun_async_await_result(fun_file_open(&source, config->ini_path_buf,
+											 FUN_FILE_READ, FILE_MODE_AUTO),
+							   -1);
+	if (fun_error_is_error(open_error)) {
+		result.error = fun_ini_writer_map_error(open_error);
+		ops->deallocate(chunk, context);
+		return result;
+	}
+
+	ErrorResult failure = ERROR_RESULT_NO_ERROR;
+	FunIniSourceInfo source_info = { 0 };
+	ErrorResult info_error = ops->source_info(&source, context, &source_info);
+	if (fun_error_is_error(info_error)) {
+		failure = fun_ini_writer_map_error(info_error);
+		goto done;
+	}
+
+	IniReader reader = {
+		.ops = ops,
+		.source = &source,
+		.context = context,
+		.buffer = chunk,
+		.base = 0,
+		.len = 0,
+		.valid = false,
+		.error = ERROR_RESULT_NO_ERROR,
+	};
+	ini_reader_reset(&reader);
+
+	size_t key_len = (size_t)fun_string_length(key);
+
+	/* value == NULL selects delete mode: match key only, no value compare. */
+	IniScanResult scan;
+	if (!ini_scan_source(&reader, key, key_len, NULL, 0, &scan)) {
+		ErrorResult scan_error = reader.error;
+		if (fun_error_is_ok(scan_error))
+			scan_error = ERROR_RESULT_FILE_IO_FAILED;
+		failure = fun_ini_writer_map_error(scan_error);
+		goto done;
+	}
+
+	/* No matching line: byte-identical success before any temp creation. */
+	if (!scan.matched_any)
+		goto done;
+
+	FunIniTemp temp = { 0 };
+	ErrorResult create_error =
+		ops->create_temp(&source, config->ini_path_buf, context, &temp);
+	if (fun_error_is_error(create_error)) {
+		failure = fun_ini_writer_map_error(create_error);
+		goto done;
+	}
+
+	ini_reader_reset(&reader);
+	IniEmitter emitter = {
+		.ops = ops,
+		.temp = &temp,
+		.context = context,
+		.reader = &reader,
+		.output_len = 0,
+		.error = ERROR_RESULT_NO_ERROR,
+	};
+	if (!ini_transform_source(&reader, &scan, key, key_len, NULL, 0,
+							  &emitter)) {
+		ErrorResult transform_error = emitter.error;
+		if (fun_error_is_ok(transform_error))
+			transform_error = reader.error;
+		if (fun_error_is_ok(transform_error))
+			transform_error = ERROR_RESULT_FILE_IO_FAILED;
+		ini_cleanup_temp(ops, &temp, context);
+		failure = fun_ini_writer_map_error(transform_error);
+		goto done;
+	}
+
+	ErrorResult metadata_error =
+		ops->apply_metadata(&temp, &source_info, context);
+	if (fun_error_is_error(metadata_error)) {
+		ini_cleanup_temp(ops, &temp, context);
+		failure = fun_ini_writer_map_error(metadata_error);
+		goto done;
+	}
+
+	ErrorResult flush_error = ops->flush_temp(&temp, context);
+	if (fun_error_is_error(flush_error)) {
+		ini_cleanup_temp(ops, &temp, context);
+		failure = fun_ini_writer_map_error(flush_error);
+		goto done;
+	}
+
+	ErrorResult close_error = ops->close_temp(&temp, context);
+	if (fun_error_is_error(close_error)) {
+		ini_cleanup_temp(ops, &temp, context);
+		failure = fun_ini_writer_map_error(close_error);
+		goto done;
+	}
+
+	ErrorResult validate_error =
+		ops->validate_target(config->ini_path_buf, &source_info, context);
+	if (fun_error_is_error(validate_error)) {
+		ini_cleanup_temp(ops, &temp, context);
+		failure = fun_ini_writer_map_error(validate_error);
+		goto done;
+	}
+
+#ifdef FUN_INI_TEST_SEAMS
+	if (ops->on_before_replace)
+		ops->on_before_replace(&temp, config->ini_path_buf, context);
+#endif
+
+	ErrorResult replace_error =
+		ops->replace_target(&temp, config->ini_path_buf, context);
+	if (fun_error_is_error(replace_error)) {
+		ini_cleanup_temp(ops, &temp, context);
+		failure = fun_ini_writer_map_error(replace_error);
+		goto done;
+	}
+
+	FunIniDirSyncStatus sync_status =
+		ops->sync_directory(config->ini_path_buf, context);
+	if (sync_status == FUN_INI_DIR_SYNC_FAILED) {
+		failure = ERROR_RESULT_CONFIG_INI_WRITE_FAILED;
+		goto done;
+	}
+
+	result.value = true;
 
 done: {
 	ErrorResult close_source =

@@ -110,6 +110,18 @@ const FunIniWriterOps *fun_ini_platform_default_ops(void);
 boolResult fun_config_set_ini_with_ops(Config *config, String key, String value,
 									   const FunIniWriterOps *ops);
 
+/*
+ * Remove every line matching key using the supplied ops table. Returns
+ * boolResult.value == true when at least one line was removed, false when no
+ * line matched (no-op without creating a temporary file). Error mapping and
+ * orchestration match fun_config_set_ini_with_ops().
+ */
+boolResult fun_config_remove_ini_with_ops(Config *config, String key,
+										  const FunIniWriterOps *ops);
+
+/* Key dialect rules shared by set_ini and remove_ini (NULL -> NULL_POINTER). */
+ErrorResult fun_ini_writer_validate_key(const char *key);
+
 /* Single owner of request validation (key/value dialect rules). */
 ErrorResult fun_ini_writer_validate_request(const char *key, const char *value);
 

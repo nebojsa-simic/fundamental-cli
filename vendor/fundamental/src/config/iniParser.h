@@ -16,6 +16,8 @@
 typedef struct {
 	char line[CONFIG_INI_LINE_MAX + 1];
 	size_t len;
+	size_t line_number; /* 1-based line number of the line being built */
+	bool line_started;
 	bool discarding;
 	bool stopped;
 	bool finished;
@@ -25,6 +27,12 @@ typedef struct {
 	size_t chunk_pos;
 } IniLexer;
 
+typedef enum {
+	INI_LEX_NEED_INPUT = 0,
+	INI_LEX_RECORD,
+	INI_LEX_END,
+} IniLexStatus;
+
 /* Reset the lexer for a new input stream. */
 void fun_ini_lexer_init(IniLexer *lexer);
 
@@ -33,6 +41,15 @@ void fun_ini_lexer_begin_chunk(IniLexer *lexer, const void *data, size_t len);
 
 /* Signal end of input; flushes a final unterminated line on the next call. */
 void fun_ini_lexer_finish(IniLexer *lexer);
+
+/*
+ * Produce the next line-numbered record (ENTRY or IGNORED) from the fed input.
+ * Returns INI_LEX_RECORD with record filled, INI_LEX_NEED_INPUT when the chunk
+ * is exhausted before a line completes, or INI_LEX_END when input is finished.
+ * Record key/value pointers point into the lexer's line buffer and stay valid
+ * until the next call. line is 1-based and covers discarded and final lines.
+ */
+IniLexStatus ini_lexer_next_record(IniLexer *lexer, FunConfigIniLine *record);
 
 /*
  * Produce the next key/value pair from the fed input. Returns false when the

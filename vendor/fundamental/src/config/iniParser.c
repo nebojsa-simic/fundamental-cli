@@ -63,25 +63,42 @@ static void ini_strip_quotes(char *s)
 }
 
 /*
- * Parse one NUL-terminated line in place. Returns true when it yields a
- * non-empty, within-bounds key/value pair; comments, blank lines, malformed
- * lines, empty keys and overlong keys/values are ignored as a whole line.
+ * Shared line classifier. Classifies one NUL-terminated line buffer in place
+ * and returns true with key/value when it yields a usable entry, or false with
+ * the ignored reason. When terminated is true the line came from a '\n' and a
+ * trailing '\r' of a CRLF ending is removed before classification, so CRLF
+ * blank lines (and whitespace + CRLF) classify as BLANK. An unterminated final
+ * line keeps its '\r': "key = value\r" trims to value "value", while a lone
+ * '\r' or spaces + '\r' has no '=' and is MALFORMED.
  */
-static bool ini_parse_line(char *line, const char **out_key,
-						   const char **out_value)
+static bool ini_classify_line(char *line, bool terminated, const char **out_key,
+							  const char **out_value,
+							  FunConfigIniIgnoredReason *out_reason)
 {
+	size_t len = fun_string_length(line);
+	if (terminated && len > 0 && line[len - 1] == '\r')
+		line[--len] = '\0';
+
 	char *p = line;
 	while (*p == ' ' || *p == '\t')
 		p++;
 
-	if (*p == '\0' || *p == ';' || *p == '#')
+	if (*p == '\0') {
+		*out_reason = FUN_CONFIG_INI_IGNORED_BLANK;
 		return false;
+	}
+	if (*p == ';' || *p == '#') {
+		*out_reason = FUN_CONFIG_INI_IGNORED_COMMENT;
+		return false;
+	}
 
 	char *eq = p;
 	while (*eq && *eq != '=')
 		eq++;
-	if (*eq != '=')
+	if (*eq != '=') {
+		*out_reason = FUN_CONFIG_INI_IGNORED_MALFORMED;
 		return false;
+	}
 
 	*eq = '\0';
 	char *key = p;
@@ -91,15 +108,33 @@ static bool ini_parse_line(char *line, const char **out_key,
 	ini_trim(value);
 	ini_strip_quotes(value);
 
-	if (!*key)
+	if (!*key) {
+		*out_reason = FUN_CONFIG_INI_IGNORED_EMPTY_KEY;
 		return false;
-	if (fun_string_length(key) > (size_t)CONFIG_INI_KEY_MAX ||
-		fun_string_length(value) > (size_t)CONFIG_INI_VALUE_MAX)
+	}
+	if (fun_string_length(key) > (size_t)CONFIG_INI_KEY_MAX) {
+		*out_reason = FUN_CONFIG_INI_IGNORED_KEY_TOO_LONG;
 		return false;
+	}
+	if (fun_string_length(value) > (size_t)CONFIG_INI_VALUE_MAX) {
+		*out_reason = FUN_CONFIG_INI_IGNORED_VALUE_TOO_LONG;
+		return false;
+	}
 
 	*out_key = key;
 	*out_value = value;
 	return true;
+}
+
+/*
+ * Parse one already-terminated NUL-terminated line buffer in place. Returns
+ * true when it yields a non-empty, within-bounds key/value pair.
+ */
+static bool ini_parse_line(char *line, const char **out_key,
+						   const char **out_value)
+{
+	FunConfigIniIgnoredReason reason = FUN_CONFIG_INI_IGNORED_MALFORMED;
+	return ini_classify_line(line, false, out_key, out_value, &reason);
 }
 
 /*
@@ -178,6 +213,8 @@ void fun_ini_lexer_init(IniLexer *lexer)
 		return;
 	lexer->line[0] = '\0';
 	lexer->len = 0;
+	lexer->line_number = 1;
+	lexer->line_started = false;
 	lexer->discarding = false;
 	lexer->stopped = false;
 	lexer->finished = false;
@@ -213,10 +250,35 @@ void fun_ini_lexer_finish(IniLexer *lexer)
 	lexer->chunk_pos = 0;
 }
 
-bool ini_lexer_next(IniLexer *lexer, const char **key, const char **value)
+static void ini_record_fill(FunConfigIniLine *record, size_t line, bool entry,
+							const char *key, const char *value,
+							FunConfigIniIgnoredReason reason)
 {
-	if (!lexer || !key || !value)
-		return false;
+	record->kind = entry ? FUN_CONFIG_INI_RECORD_ENTRY :
+						   FUN_CONFIG_INI_RECORD_IGNORED;
+	record->line = line;
+	record->key = entry ? key : NULL;
+	record->value = entry ? value : NULL;
+	record->duplicate = false;
+	record->reason = reason;
+}
+
+static void ini_record_classify(FunConfigIniLine *record, char *line_buf,
+								size_t line, bool terminated)
+{
+	const char *key = NULL;
+	const char *value = NULL;
+	FunConfigIniIgnoredReason reason = FUN_CONFIG_INI_IGNORED_BLANK;
+	if (ini_classify_line(line_buf, terminated, &key, &value, &reason))
+		ini_record_fill(record, line, true, key, value, reason);
+	else
+		ini_record_fill(record, line, false, NULL, NULL, reason);
+}
+
+IniLexStatus ini_lexer_next_record(IniLexer *lexer, FunConfigIniLine *record)
+{
+	if (!lexer || !record)
+		return INI_LEX_END;
 
 	for (;;) {
 		while (lexer->chunk_pos < lexer->chunk_len && !lexer->stopped) {
@@ -228,17 +290,23 @@ bool ini_lexer_next(IniLexer *lexer, const char **key, const char **value)
 				break;
 			}
 
+			lexer->line_started = true;
+
 			if (c == '\n') {
+				size_t record_line = lexer->line_number;
+				lexer->line_number++;
+				lexer->line_started = false;
 				if (lexer->discarding) {
 					lexer->discarding = false;
 					lexer->len = 0;
-					continue;
+					ini_record_fill(record, record_line, false, NULL, NULL,
+									FUN_CONFIG_INI_IGNORED_LINE_TOO_LONG);
+					return INI_LEX_RECORD;
 				}
 				lexer->line[lexer->len] = '\0';
 				lexer->len = 0;
-				if (ini_parse_line(lexer->line, key, value))
-					return true;
-				continue;
+				ini_record_classify(record, lexer->line, record_line, true);
+				return INI_LEX_RECORD;
 			}
 
 			if (lexer->discarding)
@@ -255,22 +323,48 @@ bool ini_lexer_next(IniLexer *lexer, const char **key, const char **value)
 		}
 
 		if (!lexer->stopped && !lexer->finished)
-			return false;
+			return INI_LEX_NEED_INPUT;
 
 		if (lexer->final_done)
-			return false;
+			return INI_LEX_END;
 		lexer->final_done = true;
 
+		size_t record_line = lexer->line_number;
 		if (lexer->discarding) {
 			lexer->discarding = false;
 			lexer->len = 0;
-			return false;
+			lexer->line_started = false;
+			lexer->line_number++;
+			ini_record_fill(record, record_line, false, NULL, NULL,
+							FUN_CONFIG_INI_IGNORED_LINE_TOO_LONG);
+			return INI_LEX_RECORD;
 		}
-		if (lexer->len == 0)
-			return false;
+		if (!lexer->line_started)
+			return INI_LEX_END;
 
+		lexer->line_started = false;
+		lexer->line_number++;
 		lexer->line[lexer->len] = '\0';
 		lexer->len = 0;
-		return ini_parse_line(lexer->line, key, value);
+		ini_record_classify(record, lexer->line, record_line, false);
+		return INI_LEX_RECORD;
+	}
+}
+
+bool ini_lexer_next(IniLexer *lexer, const char **key, const char **value)
+{
+	if (!lexer || !key || !value)
+		return false;
+
+	for (;;) {
+		FunConfigIniLine record;
+		IniLexStatus status = ini_lexer_next_record(lexer, &record);
+		if (status != INI_LEX_RECORD)
+			return false;
+		if (record.kind != FUN_CONFIG_INI_RECORD_ENTRY)
+			continue;
+		*key = record.key;
+		*value = record.value;
+		return true;
 	}
 }

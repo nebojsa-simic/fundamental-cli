@@ -52,6 +52,14 @@ void fun_config_test_reset_ini_seams(void);
 void fun_config_test_fail_stream_alloc(int fail_count, ErrorResult error);
 void fun_config_test_fail_open(int fail_count, ErrorResult error);
 void fun_config_test_fail_stream_read(int fail_count, ErrorResult error);
+/* Scanner faults: stream-setup (from_file), read, handle close and per-scan
+ * duplicate tracking stages (0 map create, 1 key copy alloc, 2 put_if_absent).
+ * Each returns the supplied error unchanged once its counter reaches 0. */
+void fun_config_test_fail_scan_setup(int fail_count, ErrorResult error);
+void fun_config_test_fail_scan_read(int fail_count, ErrorResult error);
+void fun_config_test_fail_scan_close(int fail_count, ErrorResult error);
+void fun_config_test_fail_scan_duplicate(int stage, int fail_count,
+										 ErrorResult error);
 void fun_config_test_fail_entry_alloc(int fail_count, ErrorResult error);
 void fun_config_test_fail_retired_alloc(int fail_count, ErrorResult error);
 void fun_config_test_fail_retired_pairs_alloc(int fail_count,

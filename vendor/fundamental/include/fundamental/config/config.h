@@ -455,6 +455,181 @@ boolResult fun_config_has(Config *config, String key);
 boolResult fun_config_set_ini(Config *config, String key, String value);
 
 /*
+ * Remove every line matching key from the INI file this Config was loaded from.
+ *
+ * Uses the same raw-line matching, key dialect validation, streaming atomic
+ * replacement, temporary-file naming, metadata/ACL preservation, error mapping
+ * and lazy-stream invalidation as fun_config_set_ini(). Each removed line is
+ * deleted together with its line ending; an unterminated final matching line
+ * loses only its own bytes. Unmatched bytes (including comments, blank lines,
+ * unrelated formatting, mixed CRLF/LF endings and bytes after a NUL byte) are
+ * preserved in order.
+ *
+ * A no-match call succeeds with value false and is a byte-identical no-op
+ * without creating a temporary file or needing directory write permission.
+ * The INI file is never created. Missing, linked or uncaptured paths report
+ * ERROR_CODE_CONFIG_INI_NOT_FOUND; non-regular targets (directory, FIFO) and
+ * read/stream/temp/validation/replacement/post-replacement failures report
+ * ERROR_CODE_CONFIG_INI_WRITE_FAILED. Failures before replacement leave the
+ * target byte-identical and no temporary file. A post-replacement directory
+ * sync or source-close failure reports ERROR_CODE_CONFIG_INI_WRITE_FAILED with
+ * value false even though the target already holds the complete result.
+ *
+ * On success (value true or false) the lazy INI stream is invalidated exactly
+ * like a successful fun_config_set_ini(): cached values stay stale, an
+ * incomplete cache reopens the post-removal file on the next miss, and a
+ * sticky error is cleared. Failed removals leave the stream, cache and
+ * position untouched; close failures match fun_config_set_ini().
+ *
+ * @param config  Pointer to Config (must not be NULL).
+ * @param key     Key whose lines are removed (must not be NULL).
+ *
+ * @return boolResult.value = true when at least one line was removed, false
+ *         when no line matched or on error.
+ *         Error codes: ERROR_CODE_NULL_POINTER,
+ *                      ERROR_CODE_CONFIG_PARSE_ERROR,
+ *                      ERROR_CODE_CONFIG_INI_NOT_FOUND,
+ *                      ERROR_CODE_CONFIG_INI_WRITE_FAILED,
+ *                      memory allocation errors
+ */
+boolResult fun_config_remove_ini(Config *config, String key);
+
+/*
+ * Record returned by the line-numbered INI scanner.
+ *
+ * ENTRY records carry parsed key and value (trimmed/unquoted, bounded by
+ * CONFIG_INI_KEY_MAX / CONFIG_INI_VALUE_MAX) and a duplicate flag set for every
+ * later occurrence of the same key (case-sensitive). IGNORED records carry a
+ * reason and NULL key/value. Every record has a 1-based physical line number.
+ *
+ * key and value point into the scanner's callback-scoped storage and are valid
+ * only until the visitor returns; copy them to keep the bytes. Ignored ENTRY
+ * reasons and bounds follow the reader's parsing and CRLF/NUL/cap rules.
+ */
+typedef enum {
+	FUN_CONFIG_INI_RECORD_ENTRY = 0,
+	FUN_CONFIG_INI_RECORD_IGNORED,
+} FunConfigIniRecordKind;
+
+typedef enum {
+	FUN_CONFIG_INI_IGNORED_BLANK = 0,
+	FUN_CONFIG_INI_IGNORED_COMMENT,
+	FUN_CONFIG_INI_IGNORED_MALFORMED,
+	FUN_CONFIG_INI_IGNORED_EMPTY_KEY,
+	FUN_CONFIG_INI_IGNORED_KEY_TOO_LONG,
+	FUN_CONFIG_INI_IGNORED_VALUE_TOO_LONG,
+	FUN_CONFIG_INI_IGNORED_LINE_TOO_LONG,
+} FunConfigIniIgnoredReason;
+
+typedef struct {
+	FunConfigIniRecordKind kind;
+	size_t line; /* 1-based physical line number */
+	String key; /* ENTRY: parsed key; NULL for IGNORED */
+	String value; /* ENTRY: parsed value; NULL for IGNORED */
+	bool duplicate; /* ENTRY: earlier entry has same key */
+	FunConfigIniIgnoredReason reason; /* IGNORED reason */
+} FunConfigIniLine;
+
+/*
+ * Visitor callback for fun_config_for_each_ini_line().
+ *
+ * key and value are only valid until the callback returns; copy them if they
+ * must outlive the callback. Return true to continue, false to stop early
+ * (early stop is not an error).
+ */
+typedef bool (*FunConfigIniLineFn)(const FunConfigIniLine *line, void *context);
+
+/*
+ * Stream every physical line of the INI file in file order with 1-based line
+ * numbers.
+ *
+ * The scanner is an independent read-only pass: it opens nothing at init and
+ * lazily opens the current captured path on each call. It does not read or
+ * mutate the Config's lazy stream, cache, sticky error or retired pointers.
+ * A missing, linked, non-regular or uncaptured path is treated as absent
+ * (success with zero records, non-blocking). Open, stream-setup, read, close
+ * and duplicate-tracking allocation errors are returned unchanged; the count
+ * is the number of records delivered before the error. The scanner's handle is
+ * closed on every return path (a close failure is reported only when no
+ * earlier error exists).
+ *
+ * Parsing shares the reader's bounds (CONFIG_INI_KEY_MAX, CONFIG_INI_VALUE_MAX,
+ * CONFIG_INI_LINE_MAX resync), CONFIG_INI_MAX_BYTES cap, CRLF handling and
+ * NUL-as-EOF semantics. Duplicate keys are reported in file order rather than
+ * collapsed; return false from each to stop early, in which case result.value
+ * includes the stopping record.
+ *
+ * @param config   Pointer to Config (must not be NULL).
+ * @param each     Callback invoked once per record (must not be NULL).
+ * @param context  Caller pointer passed unchanged to each callback (may be NULL).
+ *
+ * @return size_tResult.value = number of records delivered, including a
+ *         stopping record; on error, records delivered before the error.
+ *         Error codes: ERROR_CODE_NULL_POINTER, open/stream/read/close errors,
+ *         memory allocation errors, ERROR_CODE_HASHMAP_FULL.
+ */
+CanReturnError(size_t)
+	fun_config_for_each_ini_line(Config *config, FunConfigIniLineFn each,
+								 void *context);
+
+/*
+ * Validation issue returned by fun_config_validate_ini().
+ *
+ * kind is DUPLICATE_KEY for each later occurrence of a repeated key (key is
+ * that repeated key) or the matching problem ignored line (MALFORMED_LINE,
+ * EMPTY_KEY, KEY_TOO_LONG, VALUE_TOO_LONG, LINE_TOO_LONG) with key NULL. line
+ * is the 1-based physical line number so callers can format
+ * "fun.ini:<line>: ...". Blank and comment lines are not issues.
+ */
+typedef enum {
+	FUN_CONFIG_INI_ISSUE_DUPLICATE_KEY = 0,
+	FUN_CONFIG_INI_ISSUE_MALFORMED_LINE,
+	FUN_CONFIG_INI_ISSUE_EMPTY_KEY,
+	FUN_CONFIG_INI_ISSUE_KEY_TOO_LONG,
+	FUN_CONFIG_INI_ISSUE_VALUE_TOO_LONG,
+	FUN_CONFIG_INI_ISSUE_LINE_TOO_LONG,
+} FunConfigIniIssueKind;
+
+typedef struct {
+	FunConfigIniIssueKind kind;
+	size_t line; /* 1-based physical line number */
+	String key; /* duplicate issue: repeated key; NULL otherwise */
+} FunConfigIniIssue;
+
+/*
+ * Visitor callback for fun_config_validate_ini().
+ *
+ * issue->key is only valid until the callback returns; copy it to keep it.
+ * Return true to continue, false to stop early (early stop is not an error).
+ */
+typedef bool (*FunConfigIniIssueFn)(const FunConfigIniIssue *issue,
+									void *context);
+
+/*
+ * Validate the INI file, reporting duplicate keys and problem ignored lines
+ * in file order with 1-based line numbers.
+ *
+ * A thin filter over fun_config_for_each_ini_line(): duplicates are reported
+ * on each later occurrence only, malformed/empty-key/overlong lines become
+ * issues, and blank/comment lines are skipped. Lazy open, absence handling,
+ * handle closing, error pass-through and complete isolation from the Config's
+ * lazy stream/cache/sticky state match the scanner. Returning false stops early
+ * successfully with result.value including the stopping issue. On error,
+ * result.value is the number of issues delivered before the error.
+ *
+ * @param config   Pointer to Config (must not be NULL).
+ * @param each     Callback invoked once per issue (must not be NULL).
+ * @param context  Caller pointer passed unchanged to each callback (may be NULL).
+ *
+ * @return size_tResult.value = number of issues delivered. Error codes:
+ *         ERROR_CODE_NULL_POINTER and every scanner error unchanged (open,
+ *         stream setup, read, close, allocation, ERROR_CODE_HASHMAP_FULL).
+ */
+CanReturnError(size_t)
+	fun_config_validate_ini(Config *config, FunConfigIniIssueFn each,
+							void *context);
+
+/*
  * Visitor callback for fun_config_for_each_ini().
  *
  * key and value point into the Config's owned INI storage; they must not be
