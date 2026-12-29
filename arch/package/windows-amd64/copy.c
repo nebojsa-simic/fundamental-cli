@@ -793,6 +793,22 @@ FunPackageCopyError fun_package_arch_remove_tree(const char *path,
 		}
 		if (expanded) {
 			SetLastError(0);
+			DWORD dir_attrs = GetFileAttributesW(ext);
+			if (dir_attrs != INVALID_FILE_ATTRIBUTES &&
+				!(dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
+				(dir_attrs & FILE_ATTRIBUTE_READONLY)) {
+				SetLastError(0);
+				if (!SetFileAttributesW(ext,
+										dir_attrs & ~FILE_ATTRIBUTE_READONLY)) {
+					DWORD last = GetLastError();
+					if (!win_error_is_missing(last)) {
+						win_free_memory(ext);
+						result = FUN_PACKAGE_COPY_ERR_IO;
+						break;
+					}
+				}
+			}
+			SetLastError(0);
 			BOOL ok = RemoveDirectoryW(ext);
 			DWORD last = ok ? 0 : GetLastError();
 			win_free_memory(ext);
@@ -920,6 +936,17 @@ FunPackageCopyError fun_package_arch_remove_tree(const char *path,
 			if (failed)
 				break;
 			continue;
+		}
+		if (attrs & FILE_ATTRIBUTE_READONLY) {
+			SetLastError(0);
+			if (!SetFileAttributesW(ext, attrs & ~FILE_ATTRIBUTE_READONLY)) {
+				DWORD last = GetLastError();
+				win_free_memory(ext);
+				if (win_error_is_missing(last))
+					continue;
+				result = FUN_PACKAGE_COPY_ERR_IO;
+				break;
+			}
 		}
 		SetLastError(0);
 		BOOL ok = DeleteFileW(ext);

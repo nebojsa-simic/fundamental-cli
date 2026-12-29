@@ -1,0 +1,39 @@
+# Proposal
+
+## Why
+
+Dependency specifications already parse `https://`, `http://`, `ssh://`, `git://`, and `git+file://` sources with git transport, but no installer consumes them. Projects need those git sources installed into `vendor/<name>` from tags, branches, or commit pins while recording an immutable commit hash and never leaving a damaged `vendor/` tree or temporary checkout behind. This change implements the git transport slice tracked by issue #5 (part of #1).
+
+## What Changes
+
+- **New**: A shared package module (`src/package/git.h`, `src/package/git.c`, `src/package/git_internal.h`) that installs git-transport dependencies into `vendor/<name>` using the existing dependency specification parser (`FUN_DEP_SPEC_TRANSPORT_GIT`) and the copy module's shared validation, staging, swap, rollback, and cleanup helpers.
+- **New**: Scheme handling for `https://`, `http://`, `ssh://`, `git://`, and `git+file://`; `git+file://<raw path>` passes the raw path verbatim after shared raw-path validation (relative, absolute, drive, UNC, spaces; no percent decoding or normalization; leading-dash raw paths rejected `invalid-path`). Argument bytes are ASCII-only for cross-platform process-spawn reliability: non-ASCII URL locators/raw paths/vendor paths fail `invalid-path` and non-ASCII references fail `invalid-specification`. URL locators are capped at 4095 bytes (`path-too-long` at 4096+); Windows total command-line cap failures map to the phase error without truncation. Other schemes fail as unsupported-transport. Valid digest fields on git specs are ignored without verification and no digest is recorded; invalid digest syntax/consistency still fails malformed specification.
+- **New**: Reference resolution to an immutable lowercase 40-hex commit:
+  - absent reference resolves remote `HEAD` (default branch) to a commit;
+  - exact 40-hex reference in either case is a commit pin normalized to lowercase with no reference lookup;
+  - other references resolve as a tag first (`refs/tags/<ref>`), peeling annotated tags to the target commit, then as a branch (`refs/heads/<ref>`);
+  - a missing reference is a distinct resolution error (empty resolution output is not treated as success);
+  - `latest` is already rejected by the shared parser.
+- **New**: The resolved commit is mandatory in the result struct as a NUL-terminated lowercase 40-hex value and is cleared on failure. Branch and tag installs record the commit hash, not the moving name.
+- **New**: Git is invoked only through the vendored fundamental process-spawn API with the literal executable `git` as separate verbatim arguments (quote-safe for spaces), and no shell or other child process. On Linux `git` resolves via `PATH`; on Windows `CreateProcessA` checks the current/project directory before `PATH` (documented residual: a project-local `git.exe` could launch). User-controlled positionals follow `--` option termination (`init`, `fetch`, `ls-remote`) so leading-dash values cannot inject options. Project cwd is left unchanged (`--git-dir` addresses the temporary repo), and fetch goes directly to the locator without an `origin` remote so relative raw paths and relative staging/output paths resolve against the project cwd. Missing git maps to a distinct, actionable git-not-found error instead of a crash. Fetch verifies the fetched commit equals the resolved commit; export uses `git archive --format=tar` with `core.autocrlf=false`.
+- **New**: Temporary git repository and exported tar live inside the hidden staging directory (`vendor/.fun-stage-...`) and are removed after extraction; maximum module-composed child path overflow is rejected before resolution, while near-limit git-internal object paths fail cleanly with the phase error; the final installed directory has no `.git` metadata or temp files. On Windows, git writes read-only loose objects, so shared recursive removal clears read-only attributes on regular files and directories before deletion (failures still return I/O). Only repo-relative `arch/`, `include/`, and `src/` entries are extracted in-process through `fun_archive_tar_init`/`fun_archive_extract` with the same prefix filter and safety rules as the GitHub transport (no top-level folder strip). Exported archives are size-bounded (256 MiB default).
+- **New**: Any failure preserves an existing destination, removes staging/temporary files, removes a newly created empty `vendor/`, leaves no partial directory, and never touches `fun.ini`. Staged swap shares the copy module's rollback/backup semantics. Errors use a dependency-named diagnostic API matching the GitHub module pattern and distinct resolution, git-not-found, fetch, checkout/archive, archive-too-large, archive-invalid, I/O, out-of-memory, and rollback-failed categories.
+- **New**: Injectable git runner ops seam (`FunPackageGitOps`) and ops-aware install entry, with default ops using `fun_process_spawn` and `fun_package_default_ops()` for filesystem work. New test suite `tests/git-dependency/` covers all five schemes, resolution cases, annotated-tag peeling, missing git, missing ref, failure cleanup/rollback, spaces/quotes/metacharacters in URLs/paths, locator length limits, no `.git`, prefix filtering, archive bounds, diagnostics, read-only cleanup, and local real-git `git+file://` fixtures without network (including Windows read-only temp repository cleanup); existing copy/GitHub suites serve as regression checks for the shared Windows removal change. Real-git tests skip when git is absent and missing-git behavior is covered via injected ops.
+- **Build**: Add `src/package/git.c` to root `build-windows-amd64.bat` and `build-linux-amd64.sh`; add `tests/git-dependency/` build scripts matching existing suite patterns.
+
+## Capabilities
+
+### New Capabilities
+
+- `git-dependency-install`: Install git-transport dependencies (`https://`, `http://`, `ssh://`, `git://`, `git+file://`) into `vendor/<name>` with reference-to-commit resolution, git CLI fetch/export through a bounded injectable process seam, size-bounded filtered in-process tar extraction, clean no-metadata staged replacement with rollback, resolved-commit reporting, manifest isolation, and dependency-named diagnostics.
+
+### Modified Capabilities
+
+- `file-dependency-copy`: adds read-only tree cleanup on Windows — shared recursive removal clears the read-only attribute on regular files and directories before deletion so git loose objects and other read-only entries are removed; attribute-clear/deletion failures still return I/O. Existing copy and GitHub behavior is otherwise unchanged.
+
+## Impact
+
+- **Code**: New `src/package/git.c`, `src/package/git.h`, and `src/package/git_internal.h`; reuses existing `src/package/spec.h`/`spec_internal.h` and `src/package/copy_internal.h` helpers. The only shared behavior change is in `arch/package/windows-amd64/copy.c` `fun_package_arch_remove_tree`, which clears read-only attributes recursively before deletion (needed for git's read-only loose objects, and exercised by copy/GitHub cleanup too); existing copy/GitHub suites are regression-verified.
+- **Build**: `build-windows-amd64.bat` and `build-linux-amd64.sh` add only `src/package/git.c`; new `tests/git-dependency/` build scripts link the required vendored fundamental modules (process, file, archive, async, support) plus package copy/spec/git and platform backends.
+- **Tests**: New standalone Windows/Linux test suite with injected git-runner and filesystem fault seams plus local real-git fixtures. QA owns the full platform matrix, smoke tests, and any network probe.
+- **Out of scope**: Manifest read/write (#3), CLI commands `add`/`install`/`update`/`remove`/`list` and `fun init`/`fun update` rewiring (#7), documentation (#8), transitive dependencies, submodules, authentication/token support, interactive credential prompts, archive caching, and concurrent install locking.
