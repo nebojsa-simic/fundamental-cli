@@ -1,10 +1,96 @@
 #include "fundamental/process/process.h"
-#include "fundamental/string/string.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+
+#define WIN_PROCESS_COMMAND_LINE_CAPACITY 4096
+
+/* ------------------------------------------------------------------
+ * Bounded command-line writer (MSVC CRT / CommandLineToArgvW rules).
+ * Tracks the escaped command-line length clamped at the buffer
+ * capacity so the destination is never overrun.
+ * ------------------------------------------------------------------ */
+typedef struct {
+	char *buffer;
+	size_t capacity;
+	size_t length;
+} WinProcessCommandLine;
+
+static void win_process_cmdline_emit_char(WinProcessCommandLine *cl, char c)
+{
+	if (cl->length >= cl->capacity)
+		return;
+	cl->buffer[cl->length++] = c;
+}
+
+static void win_process_cmdline_emit_backslashes(WinProcessCommandLine *cl,
+												 size_t count)
+{
+	for (size_t i = 0; i < count && cl->length < cl->capacity; i++) {
+		cl->buffer[cl->length++] = '\\';
+	}
+}
+
+static bool win_process_argument_needs_quoting(const char *argument)
+{
+	if (*argument == '\0')
+		return true;
+	for (const char *p = argument; *p != '\0'; p++) {
+		if (*p == ' ' || *p == '\t' || *p == '"')
+			return true;
+	}
+	return false;
+}
+
+static void win_process_cmdline_append_argument(WinProcessCommandLine *cl,
+												const char *argument)
+{
+	if (!win_process_argument_needs_quoting(argument)) {
+		for (const char *p = argument; *p != '\0'; p++)
+			win_process_cmdline_emit_char(cl, *p);
+		return;
+	}
+
+	win_process_cmdline_emit_char(cl, '"');
+	const char *p = argument;
+	while (*p != '\0' && cl->length < cl->capacity) {
+		size_t backslashes = 0;
+		while (*p == '\\') {
+			backslashes++;
+			p++;
+		}
+		if (*p == '"') {
+			/* 2n+1 backslashes followed by the literal quote */
+			win_process_cmdline_emit_backslashes(cl, backslashes * 2 + 1);
+			win_process_cmdline_emit_char(cl, '"');
+			p++;
+		} else if (*p == '\0') {
+			/* 2n backslashes before the closing quote */
+			win_process_cmdline_emit_backslashes(cl, backslashes * 2);
+			break;
+		} else {
+			win_process_cmdline_emit_backslashes(cl, backslashes);
+			win_process_cmdline_emit_char(cl, *p);
+			p++;
+		}
+	}
+	win_process_cmdline_emit_char(cl, '"');
+}
+
+static void win_process_cleanup_pipes(HANDLE *stdout_read, HANDLE *stdout_write,
+									  HANDLE *stderr_read, HANDLE *stderr_write)
+{
+	HANDLE *handles[4] = { stdout_read, stdout_write, stderr_read,
+						   stderr_write };
+	for (int i = 0; i < 4; i++) {
+		if (*handles[i] != NULL) {
+			CloseHandle(*handles[i]);
+			*handles[i] = NULL;
+		}
+	}
+}
 
 /* ------------------------------------------------------------------
  * Internal handle layout stored in ProcessResult->_handle.
@@ -108,8 +194,8 @@ AsyncResult fun_process_arch_spawn(const char *executable, const char **args,
 		return result;
 	}
 	if (!CreatePipe(&stderr_read, &stderr_write, &sa, 0)) {
-		CloseHandle(stdout_read);
-		CloseHandle(stdout_write);
+		win_process_cleanup_pipes(&stdout_read, &stdout_write, &stderr_read,
+								  &stderr_write);
 		result.status = ASYNC_ERROR;
 		result.error = fun_error_result(ERROR_CODE_PROCESS_SPAWN_FAILED,
 										"Failed to create stderr pipe");
@@ -119,38 +205,31 @@ AsyncResult fun_process_arch_spawn(const char *executable, const char **args,
 	SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
 	SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
 
-	/* Build command line */
-	char cmd_line[4096] = { 0 };
-	cmd_line[0] = '"';
-	voidResult copy_r =
-		fun_string_copy(executable, cmd_line + 1, sizeof(cmd_line) - 1);
-	if (fun_error_is_error(copy_r.error)) {
-		result.status = ASYNC_ERROR;
-		result.error = copy_r.error;
-		return result;
-	}
-	StringLength exe_len = fun_string_length(executable);
-	cmd_line[1 + exe_len] = '"';
-	cmd_line[2 + exe_len] = '\0';
+	/* Build command line: the executable token is always quoted and each
+	 * argument is quoted/escaped per MSVC CRT rules into a bounded buffer. */
+	char cmd_line[WIN_PROCESS_COMMAND_LINE_CAPACITY];
+	WinProcessCommandLine cl = { .buffer = cmd_line,
+								 .capacity = sizeof(cmd_line),
+								 .length = 0 };
+	win_process_cmdline_emit_char(&cl, '"');
+	for (const char *p = executable; *p != '\0'; p++)
+		win_process_cmdline_emit_char(&cl, *p);
+	win_process_cmdline_emit_char(&cl, '"');
 	if (args != NULL) {
-		for (int i = 1; args[i] != NULL; i++) {
-			StringLength cur_len = fun_string_length((String)cmd_line);
-			if (cur_len + 2 >= sizeof(cmd_line)) {
-				result.status = ASYNC_ERROR;
-				result.error = fun_error_result(ERROR_CODE_BUFFER_TOO_SMALL,
-												"Command line too long");
-				return result;
-			}
-			cmd_line[cur_len] = ' ';
-			copy_r = fun_string_copy((String)args[i], cmd_line + cur_len + 1,
-									 sizeof(cmd_line) - cur_len - 1);
-			if (fun_error_is_error(copy_r.error)) {
-				result.status = ASYNC_ERROR;
-				result.error = copy_r.error;
-				return result;
-			}
+		for (int i = 1; args[i] != NULL && cl.length < cl.capacity; i++) {
+			win_process_cmdline_emit_char(&cl, ' ');
+			win_process_cmdline_append_argument(&cl, args[i]);
 		}
 	}
+	if (cl.length + 1 > cl.capacity) {
+		win_process_cleanup_pipes(&stdout_read, &stdout_write, &stderr_read,
+								  &stderr_write);
+		result.status = ASYNC_ERROR;
+		result.error = fun_error_result(ERROR_CODE_BUFFER_TOO_SMALL,
+										"Command line too long");
+		return result;
+	}
+	cmd_line[cl.length] = '\0';
 
 	STARTUPINFOA si = { 0 };
 	si.cb = sizeof(STARTUPINFOA);
@@ -164,10 +243,8 @@ AsyncResult fun_process_arch_spawn(const char *executable, const char **args,
 	if (!CreateProcessA(NULL, cmd_line, NULL, NULL, TRUE, 0, NULL, NULL, &si,
 						&pi)) {
 		DWORD err = GetLastError();
-		CloseHandle(stdout_read);
-		CloseHandle(stdout_write);
-		CloseHandle(stderr_read);
-		CloseHandle(stderr_write);
+		win_process_cleanup_pipes(&stdout_read, &stdout_write, &stderr_read,
+								  &stderr_write);
 		result.status = ASYNC_ERROR;
 		if (err == ERROR_FILE_NOT_FOUND) {
 			result.error = fun_error_result(ERROR_CODE_PROCESS_NOT_FOUND,
@@ -179,8 +256,16 @@ AsyncResult fun_process_arch_spawn(const char *executable, const char **args,
 		return result;
 	}
 
-	CloseHandle(stdout_write);
-	CloseHandle(stderr_write);
+	/* Close the inherited write ends now and NULL them so the shared
+	 * cleanup helper skips them on the post-spawn failure path. */
+	if (stdout_write != NULL) {
+		CloseHandle(stdout_write);
+		stdout_write = NULL;
+	}
+	if (stderr_write != NULL) {
+		CloseHandle(stderr_write);
+		stderr_write = NULL;
+	}
 
 	/* Store handles — use caller's _handle field with a stack-local struct.
 	 * We allocate with LocalAlloc (Windows heap, no stdlib) to persist
@@ -189,10 +274,16 @@ AsyncResult fun_process_arch_spawn(const char *executable, const char **args,
 		(WinProcHandles *)LocalAlloc(LMEM_ZEROINIT, sizeof(WinProcHandles));
 	if (h == NULL) {
 		TerminateProcess(pi.hProcess, 1);
-		CloseHandle(pi.hProcess);
-		CloseHandle(pi.hThread);
-		CloseHandle(stdout_read);
-		CloseHandle(stderr_read);
+		if (pi.hProcess != NULL) {
+			CloseHandle(pi.hProcess);
+			pi.hProcess = NULL;
+		}
+		if (pi.hThread != NULL) {
+			CloseHandle(pi.hThread);
+			pi.hThread = NULL;
+		}
+		win_process_cleanup_pipes(&stdout_read, &stdout_write, &stderr_read,
+								  &stderr_write);
 		result.status = ASYNC_ERROR;
 		result.error = fun_error_result(ERROR_CODE_PROCESS_SPAWN_FAILED,
 										"Failed to allocate process handles");

@@ -40,7 +40,7 @@ typedef struct {
  * ProcessResult — caller-allocated output type.
  * Set stdout_data/stdout_capacity and stderr_data/stderr_capacity before
  * calling fun_process_spawn. The library fills in lengths and exit_code
- * on completion, and sets _handle immediately after spawn.
+ * on completion. _handle is set on successful spawn and NULL on failure.
  * ------------------------------------------------------------------ */
 typedef struct {
 	void *_handle; /* opaque OS handle; for terminate/free only   */
@@ -56,12 +56,27 @@ typedef struct {
 /* ------------------------------------------------------------------
  * fun_process_spawn — launch a process asynchronously.
  *
- * Returns an AsyncResult in ASYNC_PENDING state immediately.
- * out->_handle is set before returning (usable for terminate/free).
+ * On success returns an AsyncResult in ASYNC_PENDING state immediately
+ * with out->_handle set before returning (usable for terminate/free).
+ * For a non-NULL out, failure returns ASYNC_ERROR synchronously with
+ * out->_handle NULL. Pre-spawn failures (NULL executable, executable not
+ * found, Windows command line too long including
+ * ERROR_CODE_BUFFER_TOO_SMALL, pipe/spawn failure) leave no child started;
+ * a post-spawn handle-allocation failure terminates the started child and
+ * returns ASYNC_ERROR with _handle NULL.
  * On completion (after fun_async_await), out->stdout_length,
  * out->stderr_length, and out->exit_code are filled.
  *
- * args: NULL-terminated array; args[0] is typically the executable name.
+ * args: NULL-terminated array; NULL means no arguments. args[0] is the
+ * program name and is not delivered as an argument: argv[1..] receive
+ * args[1..], and child argv[0] is platform-defined (the executable token
+ * on Windows, args[0] on Linux). For every i >= 1, args[i] is delivered
+ * as exactly one verbatim argument (argv[i]) on all platforms, byte-exact
+ * for ASCII and characters representable in the active Windows ANSI code
+ * page used by CreateProcessA (Linux passes raw bytes; Windows non-ASCII
+ * conversion is out of scope). On Windows, a quoted and escaped command
+ * line that does not fit the spawn command-line capacity fails with
+ * ERROR_CODE_BUFFER_TOO_SMALL instead of truncating.
  * options: NULL uses defaults (inherit parent environment).
  * ------------------------------------------------------------------ */
 AsyncResult fun_process_spawn(const char *executable, const char **args,

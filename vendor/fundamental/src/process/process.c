@@ -12,6 +12,10 @@ AsyncResult fun_process_spawn(const char *executable, const char **args,
 							  const ProcessSpawnOptions *options,
 							  ProcessResult *out)
 {
+	if (out != NULL) {
+		out->_handle = NULL;
+	}
+
 	AsyncResult err;
 	err.poll = NULL;
 	err.state = NULL;
