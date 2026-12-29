@@ -145,8 +145,8 @@ static ErrorResult create_parent_directories(const char *path)
 	}
 
 	// Find all separators and create directories incrementally
-	char temp[512];
-	string_copy(path, temp, 512);
+	char temp[4096];
+	string_copy(path, temp, 4096);
 
 	// Skip leading separator for absolute paths
 	size_t start = 0;
@@ -190,7 +190,7 @@ ErrorResult fun_filesystem_create_directory(Path path)
 	}
 
 	// Convert Path to string for platform call
-	char path_string[512];
+	char path_string[4096];
 	ErrorResult conv_result =
 		path_to_string_internal(path, path_string, sizeof(path_string));
 	if (fun_error_is_error(conv_result)) {
@@ -226,7 +226,7 @@ ErrorResult fun_filesystem_remove_directory(Path path)
 	}
 
 	// Convert Path to string for platform call
-	char path_string[512];
+	char path_string[4096];
 	ErrorResult conv_result =
 		path_to_string_internal(path, path_string, sizeof(path_string));
 	if (fun_error_is_error(conv_result)) {
@@ -291,7 +291,7 @@ ErrorResult fun_filesystem_list_directory(Path path, Memory output)
 	}
 
 	// Convert Path to string for platform call
-	char path_string[512];
+	char path_string[4096];
 	ErrorResult conv_result =
 		path_to_string_internal(path, path_string, sizeof(path_string));
 	if (fun_error_is_error(conv_result)) {
