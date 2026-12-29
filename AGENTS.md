@@ -68,6 +68,7 @@ The fundamental library's AI agent skills are vendored into `vendor/fundamental/
 - Uses vendored fundamental library from `vendor/fundamental/` — includes via `vendor/fundamental/include/`
 - All fundamental library rules apply: no C stdlib, `fun_` prefix, explicit error handling, caller-allocated memory
 - See `../fundamental/CLAUDE.md` and `../fundamental/AGENTS.md` for full library conventions
+- **Never duplicate or replace fundamental library functionality in this repo.** Do not write local parsers, validators, codecs, HTTP/TLS/process/JSON/INI/config/archive/crypto helpers, or other workarounds for missing or buggy fundamental modules. If a fundamental module is missing, incomplete, or broken, file a GitHub issue in `nebojsa-simic/fundamental`, wait until it is fixed and released, then re-vendor (`fun update`) and consume the library API. Do not modify `vendor/fundamental/` by hand.
 
 ## OpenSpec Workflow
 
