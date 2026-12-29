@@ -186,6 +186,25 @@ ErrorResult fun_json_query(String data, uint64_t len, String path,
 ErrorResult fun_json_token_copy_string(FunJsonToken *token, OutputString out,
 									   uint64_t out_size);
 int64_tResult fun_json_token_as_int(FunJsonToken *token);
+// Number-to-double extraction contract (shared by fun_json_token_as_double,
+// fun_json_query_double and fun_json_query_double_array):
+//   - Conversion is O(token length), with no loop proportional to the
+//     exponent value; arbitrarily long exponent digit strings are scanned
+//     once.
+//   - At most the first 17 significant decimal digits are kept, accumulated
+//     left to right in binary64 (Horner form); further digits are truncated,
+//     not rounded. The decimal scale is tracked separately and applied with
+//     nearest-binary64 power-of-ten scaling, so results are deterministic but
+//     not always correctly rounded for arbitrary inputs (for example, 1e-307
+//     is one ulp above the nearest binary64 literal).
+//   - Explicit exponent digits saturate relative to the tracked scale
+//     (|scale| + 400): cancellation stays exact, while huge exponents yield a
+//     defined saturation.
+//   - Out-of-range values are not errors: positive overflow (scale > 308 or
+//     multiplication overflow) yields signed infinity, underflow yields signed
+//     zero; a zero mantissa yields signed zero for any exponent and never NaN.
+//   - Null token -> ERROR_CODE_NULL_POINTER; non-number token ->
+//     ERROR_CODE_JSON_TYPE_MISMATCH (279); no new error code is introduced.
 doubleResult fun_json_token_as_double(FunJsonToken *token);
 boolResult fun_json_token_as_bool(FunJsonToken *token);
 boolResult fun_json_token_is_null(FunJsonToken *token);
@@ -203,6 +222,8 @@ bool fun_json_token_value_equals(FunJsonToken *token, String expected);
 ErrorResult fun_json_query_string(String data, uint64_t len, String path,
 								  OutputString out, uint64_t out_size);
 int64_tResult fun_json_query_int(String data, uint64_t len, String path);
+// Inherits the bounded double extraction contract of
+// fun_json_token_as_double.
 doubleResult fun_json_query_double(String data, uint64_t len, String path);
 boolResult fun_json_query_bool(String data, uint64_t len, String path);
 
@@ -218,6 +239,8 @@ boolResult fun_json_query_bool(String data, uint64_t len, String path);
 // strings.
 uint64_tResult fun_json_query_int_array(String data, uint64_t len, String path,
 										int64_t *out, uint64_t max_count);
+// Each element inherits the bounded double extraction contract of
+// fun_json_token_as_double.
 uint64_tResult fun_json_query_double_array(String data, uint64_t len,
 										   String path, double *out,
 										   uint64_t max_count);
