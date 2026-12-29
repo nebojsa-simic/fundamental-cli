@@ -42,6 +42,8 @@ CanReturnError(void)
 CanReturnError(void)
 	fun_string_from_double(double num, int afterpoint, OutputString output,
 						   size_t output_size);
+CanReturnError(size_t)
+	fun_string_from_hex(String hex, uint8_t *output, size_t output_size);
 
 // string validation
 CanReturnError(void)

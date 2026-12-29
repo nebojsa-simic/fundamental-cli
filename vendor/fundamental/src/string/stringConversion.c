@@ -79,6 +79,61 @@ voidResult fun_string_from_int(int64_t num, int base, OutputString output,
 	return out;
 }
 
+static int fun_string_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+size_tResult fun_string_from_hex(String hex, uint8_t *output,
+								 size_t output_size)
+{
+	size_tResult out;
+	out.value = 0;
+	if (!hex || !output) {
+		out.error =
+			fun_error_result(ERROR_CODE_INVALID_ARGUMENT, "Invalid argument");
+		return out;
+	}
+
+	size_t length = (size_t)fun_string_length(hex);
+	if (length % 2 != 0) {
+		out.error = fun_error_result(ERROR_CODE_INVALID_ARGUMENT,
+									 "Odd-length hex input");
+		return out;
+	}
+
+	for (size_t i = 0; i < length; i++) {
+		if (fun_string_hex_nibble(hex[i]) < 0) {
+			out.error = fun_error_result(ERROR_CODE_INVALID_ARGUMENT,
+										 "Invalid hex digit");
+			return out;
+		}
+	}
+
+	size_t decoded = length / 2;
+	if (decoded > output_size) {
+		out.error = fun_error_result(ERROR_CODE_BUFFER_TOO_SMALL,
+									 "Output buffer too small");
+		return out;
+	}
+
+	for (size_t i = 0; i < decoded; i++) {
+		int high = fun_string_hex_nibble(hex[i * 2]);
+		int low = fun_string_hex_nibble(hex[i * 2 + 1]);
+		output[i] = (uint8_t)((high << 4) | low);
+	}
+
+	out.error = ERROR_RESULT_NO_ERROR;
+	out.value = decoded;
+	return out;
+}
+
 voidResult fun_string_from_double(double num, int afterpoint,
 								  OutputString output, size_t output_size)
 {
