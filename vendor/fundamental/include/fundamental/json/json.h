@@ -42,14 +42,64 @@ typedef struct {
 	bool _expecting_key[FUN_JSON_MAX_DEPTH + 1];
 	bool _expecting_value[FUN_JSON_MAX_DEPTH + 1];
 	bool _expecting_comma[FUN_JSON_MAX_DEPTH + 1];
+	// Per-depth flag set when a comma was consumed and cleared when a value
+	// is accepted or a container is entered; distinguishes an empty
+	// container from one whose closer follows a trailing comma.
+	bool _after_comma[FUN_JSON_MAX_DEPTH + 1];
 	uint64_t _save_pos;
 	bool _streaming;
 	bool _pending;
 } FunJsonState;
 
+// Token value contract:
+//   STRING and KEY tokens expose value/length as the raw byte span between
+//   the quotes: value points at the first byte after the opening quote and
+//   length is the raw byte count with escapes intact. The span is NOT
+//   NUL-terminated. Callers use token.length or decoded extraction
+//   (fun_json_token_copy_string / fun_json_query_string). NUMBER tokens point
+//   at the raw number text with its byte length and are not NUL-terminated;
+//   OBJECT_START/ARRAY_START point at the opening delimiter with length 0.
+//   BOOL/NULL tokens and OBJECT_END/ARRAY_END tokens have value == NULL and
+//   length == 0.
+//
+// Buffer mutability:
+//   char *data is kept for API compatibility and so fun_json_compact can move
+//   bytes in a streaming window. fun_json_init, tokenization, query,
+//   fun_json_validate and all extractors never modify input bytes; only an
+//   explicit fun_json_compact call moves bytes.
+//
+// Strict tokenization:
+//   STRING/KEY content is strictly validated (escapes other than
+//   \" \\ \/ \b \f \n \r \t \uXXXX, non-hex or truncated \uXXXX, lone or
+//   unpaired surrogates, raw control bytes below 0x20 and invalid UTF-8 are
+//   rejected). In streaming mode a token merely truncated at a window end
+//   yields FUN_JSON_INCOMPLETE with rollback intact; wholly present invalid
+//   content returns an error immediately. Numbers and literals end only at
+//   JSON whitespace, ',', ']', '}' or ':' (or non-streaming end of input); a
+//   grammar-complete number or literal at a streaming window end yields
+//   FUN_JSON_INCOMPLETE until a following byte proves the token ended
+//   (non-streaming EOF proves the end and completes the token).
+//   Window-drained input still yields FUN_JSON_TOKEN_END.
+//
+// Structural strictness:
+//   Mismatched/illegal closing delimiters and misplaced/illegal/duplicate
+//   colons are ERROR_CODE_JSON_UNEXPECTED_TOKEN (276) before missing-comma or
+//   missing-colon rules. A non-colon byte after an object key is
+//   ERROR_CODE_JSON_MISSING_COLON (275); EOF immediately after a key yields
+//   FUN_JSON_TOKEN_END. Leading/duplicate/trailing commas and invalid
+//   literals/value starts are 276; missing commas are ERROR_CODE_JSON_MISSING_COMMA
+//   (277); malformed numbers are ERROR_CODE_JSON_INVALID_NUMBER (272);
+//   attached non-boundary bytes on literals are 276 and on numbers are 272.
+
 // === Initialization (Layer 1 — mutable buffer) ===
 
+// Initialisation never modifies the input bytes.
 ErrorResult fun_json_init(FunJsonState *state, char *data, uint64_t len);
+// Finds the value at path and positions state inside it. Key segments match
+// by decoded UTF-8 value; path segments are plain NUL-terminated UTF-8, not
+// JSON-escaped, so a key containing \u0000 cannot match a path segment. This
+// is a Layer 1 helper: it validates only tokens it consumes and does not
+// validate the remainder of the document after the path.
 ErrorResult fun_json_init_at_path(FunJsonState *state, char *data, uint64_t len,
 								  String path, uint64_t *base_depth);
 
@@ -90,26 +140,66 @@ ErrorResult fun_json_next_at(FunJsonState *state, uint64_t depth,
 // === Iteration helpers (Layer 1) ===
 
 ErrorResult fun_json_skip_value(FunJsonState *state);
+// Matches KEY tokens by decoded UTF-8 value; validates only the tokens it
+// consumes. A key containing \u0000 cannot match a NUL-terminated key
+// argument.
 ErrorResult fun_json_find_key(FunJsonState *state, uint64_t depth, String key,
 							  FunJsonToken *token);
 
+// === Validation (Layer 2 - non-mutating, no heap) ===
+
+// Validates a complete JSON document: exactly one root value followed only by
+// optional JSON whitespace. Bounded strictly by len (never reads past
+// data + len), non-mutating and no heap allocation. data == NULL returns
+// ERROR_CODE_NULL_POINTER (checked before length). Empty or whitespace-only
+// input -> ERROR_CODE_JSON_PARSE_ERROR (270). Unclosed containers -> 270.
+// After a complete root value (scalar or container) ANY remaining
+// non-whitespace byte is trailing content -> 270 regardless of the byte
+// (including ']' and ':'), taking precedence over tokenizer contextual 276
+// rules. Malformed string content -> 270; a valid-prefix string cut off by
+// non-streaming end of input -> ERROR_CODE_JSON_UNTERMINATED_STRING (271).
+// Other tokenizer errors propagate: invalid number 272, nesting deeper than
+// FUN_JSON_MAX_DEPTH 273, missing colon 275, unexpected token 276, missing
+// comma 277. Exactly FUN_JSON_MAX_DEPTH nested containers are accepted.
+ErrorResult fun_json_validate(String data, uint64_t len);
+
 // === Query (Layer 2 — non-mutating, idempotent) ===
 
+// Validates the whole document with fun_json_validate before scanning the
+// path; malformed content anywhere (including after the matched path or when
+// the path does not exist) returns the validation error, taking precedence
+// over ERROR_CODE_JSON_PATH_NOT_FOUND. Once validation passes, the path scan
+// stops at the match. Keys are matched by decoded UTF-8 value; path segments
+// are plain NUL-terminated UTF-8 (not JSON-escaped), so a key containing
+// \u0000 cannot match a path segment. The input buffer is never modified.
 ErrorResult fun_json_query(String data, uint64_t len, String path,
 						   FunJsonToken *token);
 
 // === Extractors (work on any token) ===
 
+// For STRING and KEY tokens, decodes JSON escapes (including surrogate pairs
+// to one code point / UTF-8 sequence) from the raw token span into out;
+// \u0000 decodes to an embedded NUL byte. out_size includes the terminating
+// NUL: decoded_len + 1 <= out_size is required, otherwise
+// ERROR_CODE_BUFFER_TOO_SMALL is returned and out is not modified. The
+// terminator is written at out[decoded_len].
 ErrorResult fun_json_token_copy_string(FunJsonToken *token, OutputString out,
 									   uint64_t out_size);
 int64_tResult fun_json_token_as_int(FunJsonToken *token);
 doubleResult fun_json_token_as_double(FunJsonToken *token);
 boolResult fun_json_token_as_bool(FunJsonToken *token);
 boolResult fun_json_token_is_null(FunJsonToken *token);
+// For STRING and KEY tokens, compares the decoded UTF-8 value against the
+// NUL-terminated expected string; for other tokens compares raw token bytes.
+// A decoded value containing \u0000 never compares equal.
 bool fun_json_token_value_equals(FunJsonToken *token, String expected);
 
 // === Convenience combinators (Layer 2 — non-mutating) ===
 
+// All combinators inherit fun_json_query's whole-document validation and
+// decoded key matching. fun_json_query_string decodes escapes like
+// fun_json_token_copy_string (out_size includes the terminating NUL; too-small
+// buffers return ERROR_CODE_BUFFER_TOO_SMALL without modifying out).
 ErrorResult fun_json_query_string(String data, uint64_t len, String path,
 								  OutputString out, uint64_t out_size);
 int64_tResult fun_json_query_int(String data, uint64_t len, String path);
@@ -118,6 +208,14 @@ boolResult fun_json_query_bool(String data, uint64_t len, String path);
 
 // === Array extractors (Layer 2 — non-mutating) ===
 
+// All array extractors inherit fun_json_query's whole-document validation.
+// fun_json_query_string_array decodes each element into buffer sequentially;
+// each output is NUL-terminated and sized by decoded length plus one. It stops
+// before the first element that does not fit without writing partial bytes and
+// returns the count copied so far with no error (never
+// ERROR_CODE_BUFFER_TOO_SMALL). Embedded \u0000 bytes are preserved and are
+// indistinguishable from element boundaries when walking with NUL-terminated
+// strings.
 uint64_tResult fun_json_query_int_array(String data, uint64_t len, String path,
 										int64_t *out, uint64_t max_count);
 uint64_tResult fun_json_query_double_array(String data, uint64_t len,
@@ -132,6 +230,7 @@ uint64_tResult fun_json_query_string_array(String data, uint64_t len,
 typedef ErrorResult (*FunJsonEachFn)(FunJsonToken *element, uint64_t index,
 									 void *context, FunJsonState *state);
 
+// Validates the whole document via fun_json_query before invoking fn.
 ErrorResult fun_json_for_each(String data, uint64_t len, String path,
 							  FunJsonEachFn fn, void *context);
 

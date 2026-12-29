@@ -28,11 +28,273 @@ static inline bool json_is_whitespace(char c)
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
+static inline bool json_is_token_boundary(char c)
+{
+	return json_is_whitespace(c) || c == ',' || c == ']' || c == '}' ||
+		   c == ':';
+}
+
 static void json_skip_whitespace(FunJsonState *state)
 {
 	while (state->_pos < state->_len &&
 		   json_is_whitespace(state->_data[state->_pos]))
 		state->_pos++;
+}
+
+// Scans one UTF-8 sequence starting at data[pos].
+// Returns 1 with *next_pos past the sequence when valid, 0 when the sequence
+// is cut off by len, and -1 when the bytes cannot encode a valid code point
+// (stray continuation, overlong, surrogate, above U+10FFFF, invalid lead).
+static int json_utf8_scan(const char *data, uint64_t len, uint64_t pos,
+						  uint64_t *next_pos)
+{
+	if (pos >= len)
+		return 0;
+	unsigned char c = (unsigned char)data[pos];
+	if (c < 0x80) {
+		*next_pos = pos + 1;
+		return 1;
+	}
+
+	uint32_t need;
+	unsigned char lo1 = 0x80;
+	unsigned char hi1 = 0xBF;
+	if (c >= 0xC2 && c <= 0xDF) {
+		need = 1;
+	} else if (c == 0xE0) {
+		need = 2;
+		lo1 = 0xA0;
+	} else if (c >= 0xE1 && c <= 0xEC) {
+		need = 2;
+	} else if (c == 0xED) {
+		need = 2;
+		hi1 = 0x9F;
+	} else if (c >= 0xEE && c <= 0xEF) {
+		need = 2;
+	} else if (c == 0xF0) {
+		need = 3;
+		lo1 = 0x90;
+	} else if (c >= 0xF1 && c <= 0xF3) {
+		need = 3;
+	} else if (c == 0xF4) {
+		need = 3;
+		hi1 = 0x8F;
+	} else {
+		return -1;
+	}
+
+	for (uint32_t i = 1; i <= need; i++) {
+		if (pos + i >= len)
+			return 0;
+		unsigned char b = (unsigned char)data[pos + i];
+		unsigned char lo = (i == 1) ? lo1 : 0x80;
+		unsigned char hi = (i == 1) ? hi1 : 0xBF;
+		if (b < lo || b > hi)
+			return -1;
+	}
+	*next_pos = pos + 1 + need;
+	return 1;
+}
+
+static uint32_t json_utf8_encode(uint32_t cp, char out[4])
+{
+	if (cp < 0x80) {
+		out[0] = (char)cp;
+		return 1;
+	}
+	if (cp < 0x800) {
+		out[0] = (char)(0xC0 | (cp >> 6));
+		out[1] = (char)(0x80 | (cp & 0x3F));
+		return 2;
+	}
+	if (cp < 0x10000) {
+		out[0] = (char)(0xE0 | (cp >> 12));
+		out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+		out[2] = (char)(0x80 | (cp & 0x3F));
+		return 3;
+	}
+	out[0] = (char)(0xF0 | (cp >> 18));
+	out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+	out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+	out[3] = (char)(0x80 | (cp & 0x3F));
+	return 4;
+}
+
+// Decodes one JSON escape at raw[*pos] == '\\', advancing *pos past the
+// escape (including a low surrogate of a pair) and storing its code point.
+static bool json_decode_escape(const char *raw, uint64_t raw_len, uint64_t *pos,
+							   uint32_t *code_point)
+{
+	uint64_t p = *pos;
+	if (p >= raw_len || raw[p] != '\\')
+		return false;
+	p++;
+	if (p >= raw_len)
+		return false;
+
+	char e = raw[p++];
+	uint32_t cp = 0;
+	if (e == '"' || e == '\\' || e == '/')
+		cp = (uint32_t)(unsigned char)e;
+	else if (e == 'b')
+		cp = 0x08;
+	else if (e == 'f')
+		cp = 0x0C;
+	else if (e == 'n')
+		cp = 0x0A;
+	else if (e == 'r')
+		cp = 0x0D;
+	else if (e == 't')
+		cp = 0x09;
+	else if (e == 'u') {
+		uint32_t high = 0;
+		for (int i = 0; i < 4; i++) {
+			if (p >= raw_len)
+				return false;
+			int h = JSON_HEX_DIGIT(raw[p]);
+			if (h < 0)
+				return false;
+			high = high * 16 + (uint32_t)h;
+			p++;
+		}
+		if (high >= 0xDC00 && high <= 0xDFFF)
+			return false;
+		if (high >= 0xD800 && high <= 0xDBFF) {
+			if (p + 1 >= raw_len || raw[p] != '\\' || raw[p + 1] != 'u')
+				return false;
+			p += 2;
+			uint32_t low = 0;
+			for (int i = 0; i < 4; i++) {
+				if (p >= raw_len)
+					return false;
+				int h = JSON_HEX_DIGIT(raw[p]);
+				if (h < 0)
+					return false;
+				low = low * 16 + (uint32_t)h;
+				p++;
+			}
+			if (low < 0xDC00 || low > 0xDFFF)
+				return false;
+			cp = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+		} else {
+			cp = high;
+		}
+	} else {
+		return false;
+	}
+	*pos = p;
+	*code_point = cp;
+	return true;
+}
+
+// Single walk used for both decoding passes: out == NULL measures, otherwise
+// decoded bytes are written up to out_cap. Output is not NUL-terminated.
+static ErrorResult json_decode_walk(const char *raw, uint64_t raw_len,
+									char *out, uint64_t out_cap,
+									uint64_t *out_len)
+{
+	if (raw == NULL && raw_len != 0)
+		return ERROR_RESULT_NULL_POINTER;
+
+	uint64_t p = 0;
+	uint64_t w = 0;
+	while (p < raw_len) {
+		char tmp[4];
+		uint32_t n = 0;
+		if (raw[p] == '\\') {
+			uint32_t cp = 0;
+			if (!json_decode_escape(raw, raw_len, &p, &cp))
+				return ERROR_RESULT_JSON_PARSE_ERROR;
+			n = json_utf8_encode(cp, tmp);
+		} else {
+			if ((unsigned char)raw[p] < 0x20)
+				return ERROR_RESULT_JSON_PARSE_ERROR;
+			uint64_t next = 0;
+			if (json_utf8_scan(raw, raw_len, p, &next) != 1)
+				return ERROR_RESULT_JSON_PARSE_ERROR;
+			n = (uint32_t)(next - p);
+			if (n > 4)
+				return ERROR_RESULT_JSON_PARSE_ERROR;
+			for (uint32_t i = 0; i < n; i++)
+				tmp[i] = raw[p + i];
+			p = next;
+		}
+		if (out != NULL) {
+			if (w > out_cap || n > out_cap - w)
+				return ERROR_RESULT_BUFFER_TOO_SMALL;
+			for (uint32_t i = 0; i < n; i++)
+				out[w + i] = tmp[i];
+		}
+		w += n;
+	}
+	*out_len = w;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+static ErrorResult json_decode_string(const char *raw, uint64_t raw_len,
+									  char *out, uint64_t out_cap,
+									  uint64_t *decoded_len)
+{
+	uint64_t measured = 0;
+	ErrorResult err = json_decode_walk(raw, raw_len, NULL, 0, &measured);
+	if (fun_error_is_error(err))
+		return err;
+	if (out == NULL) {
+		if (decoded_len != NULL)
+			*decoded_len = measured;
+		return ERROR_RESULT_NO_ERROR;
+	}
+	if (measured > out_cap)
+		return ERROR_RESULT_BUFFER_TOO_SMALL;
+	uint64_t written = 0;
+	err = json_decode_walk(raw, raw_len, out, out_cap, &written);
+	if (fun_error_is_error(err))
+		return err;
+	if (decoded_len != NULL)
+		*decoded_len = written;
+	return ERROR_RESULT_NO_ERROR;
+}
+
+// Compares a decoded raw string span against a NUL-terminated expected value
+// without a buffer. A decoded \u0000 can never match because expected has no
+// embedded NUL.
+static bool json_raw_equals_decoded(const char *raw, uint64_t raw_len,
+									const char *expected, uint64_t expected_len)
+{
+	if (raw == NULL && raw_len != 0)
+		return false;
+
+	uint64_t p = 0;
+	uint64_t e = 0;
+	while (p < raw_len) {
+		char tmp[4];
+		uint32_t n = 0;
+		if (raw[p] == '\\') {
+			uint32_t cp = 0;
+			if (!json_decode_escape(raw, raw_len, &p, &cp))
+				return false;
+			n = json_utf8_encode(cp, tmp);
+		} else {
+			if ((unsigned char)raw[p] < 0x20)
+				return false;
+			uint64_t next = 0;
+			if (json_utf8_scan(raw, raw_len, p, &next) != 1)
+				return false;
+			n = (uint32_t)(next - p);
+			if (n > 4)
+				return false;
+			for (uint32_t i = 0; i < n; i++)
+				tmp[i] = raw[p + i];
+			p = next;
+		}
+		if (n > expected_len - e)
+			return false;
+		for (uint32_t i = 0; i < n; i++)
+			if (tmp[i] != expected[e + i])
+				return false;
+		e += n;
+	}
+	return e == expected_len;
 }
 
 static void json_set_token_ctx(FunJsonState *state, FunJsonToken *token)
@@ -46,43 +308,102 @@ static void json_set_token_ctx(FunJsonState *state, FunJsonToken *token)
 
 // === Internal parsing functions ===
 
-static ErrorResult json_parse_string(FunJsonState *state, FunJsonToken *token,
-									 bool is_key)
+// Shared end-of-token decision for a string cut off inside its content:
+// streaming reports FUN_JSON_INCOMPLETE (rollback handled by fun_json_next);
+// non-streaming reports an unterminated string.
+static ErrorResult json_string_incomplete(FunJsonState *state,
+										  FunJsonToken *token)
 {
-	token->type = is_key ? FUN_JSON_KEY : FUN_JSON_STRING;
-	uint64_t start = state->_pos;
-	state->_pos++;
-	uint64_t len = 0;
-
-	while (state->_pos < state->_len) {
-		char c = state->_data[state->_pos];
-		if (c == '"') {
-			state->_pos++;
-			token->value = &state->_data[start + 1];
-			token->length = len;
-			return ERROR_RESULT_NO_ERROR;
-		}
-		if (c == '\\') {
-			state->_pos++;
-			if (state->_pos >= state->_len) {
-				if (state->_streaming) {
-					token->type = FUN_JSON_INCOMPLETE;
-					return ERROR_RESULT_NO_ERROR;
-				}
-				return ERROR_RESULT_JSON_UNTERMINATED_STRING;
-			}
-			c = state->_data[state->_pos];
-			if (c == 'u')
-				state->_pos += 4;
-		}
-		len++;
-		state->_pos++;
-	}
 	if (state->_streaming) {
 		token->type = FUN_JSON_INCOMPLETE;
 		return ERROR_RESULT_NO_ERROR;
 	}
 	return ERROR_RESULT_JSON_UNTERMINATED_STRING;
+}
+
+static ErrorResult json_parse_string(FunJsonState *state, FunJsonToken *token,
+									 bool is_key)
+{
+	token->type = is_key ? FUN_JSON_KEY : FUN_JSON_STRING;
+	uint64_t start = state->_pos;
+	uint64_t p = start + 1;
+	const char *data = state->_data;
+	uint64_t len = state->_len;
+
+	while (p < len) {
+		unsigned char c = (unsigned char)data[p];
+		if (c == '"') {
+			state->_pos = p + 1;
+			token->value = &data[start + 1];
+			token->length = p - (start + 1);
+			return ERROR_RESULT_NO_ERROR;
+		}
+		if (c == '\\') {
+			p++;
+			if (p >= len)
+				return json_string_incomplete(state, token);
+			char e = data[p];
+			if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' ||
+				e == 'n' || e == 'r' || e == 't') {
+				p++;
+				continue;
+			}
+			if (e != 'u')
+				return ERROR_RESULT_JSON_PARSE_ERROR;
+			p++;
+			uint32_t cp = 0;
+			for (int i = 0; i < 4; i++) {
+				if (p >= len)
+					return json_string_incomplete(state, token);
+				int h = JSON_HEX_DIGIT(data[p]);
+				if (h < 0)
+					return ERROR_RESULT_JSON_PARSE_ERROR;
+				cp = cp * 16 + (uint32_t)h;
+				p++;
+			}
+			if (cp >= 0xDC00 && cp <= 0xDFFF)
+				return ERROR_RESULT_JSON_PARSE_ERROR;
+			if (cp >= 0xD800 && cp <= 0xDBFF) {
+				if (p >= len)
+					return json_string_incomplete(state, token);
+				if (data[p] != '\\')
+					return ERROR_RESULT_JSON_PARSE_ERROR;
+				p++;
+				if (p >= len)
+					return json_string_incomplete(state, token);
+				if (data[p] != 'u')
+					return ERROR_RESULT_JSON_PARSE_ERROR;
+				p++;
+				uint32_t low = 0;
+				for (int i = 0; i < 4; i++) {
+					if (p >= len)
+						return json_string_incomplete(state, token);
+					int h = JSON_HEX_DIGIT(data[p]);
+					if (h < 0)
+						return ERROR_RESULT_JSON_PARSE_ERROR;
+					low = low * 16 + (uint32_t)h;
+					p++;
+				}
+				if (low < 0xDC00 || low > 0xDFFF)
+					return ERROR_RESULT_JSON_PARSE_ERROR;
+			}
+			continue;
+		}
+		if (c < 0x20)
+			return ERROR_RESULT_JSON_PARSE_ERROR;
+		if (c < 0x80) {
+			p++;
+			continue;
+		}
+		uint64_t next = 0;
+		int utf8 = json_utf8_scan(data, len, p, &next);
+		if (utf8 < 0)
+			return ERROR_RESULT_JSON_PARSE_ERROR;
+		if (utf8 == 0)
+			return json_string_incomplete(state, token);
+		p = next;
+	}
+	return json_string_incomplete(state, token);
 }
 
 static ErrorResult json_parse_number(FunJsonState *state, FunJsonToken *token)
@@ -96,81 +417,67 @@ static ErrorResult json_parse_number(FunJsonState *state, FunJsonToken *token)
 	token->type = FUN_JSON_NUMBER;
 	uint64_t start = state->_pos;
 	uint64_t p = start;
+	const char *data = state->_data;
+	uint64_t len = state->_len;
 
-	if (p < state->_len && state->_data[p] == '-')
+	if (p < len && data[p] == '-')
 		p++;
-	if (p >= state->_len) {
+	if (p >= len) {
 		if (state->_streaming)
 			NUM_INCOMPLETE;
 		return ERROR_RESULT_JSON_INVALID_NUMBER;
 	}
 
-	if (state->_data[p] == '0') {
+	if (data[p] == '0') {
 		p++;
-		if (p < state->_len && json_is_digit(state->_data[p]))
+		if (p < len && json_is_digit(data[p]))
 			return ERROR_RESULT_JSON_INVALID_NUMBER;
-	} else if (json_is_digit(state->_data[p])) {
-		while (p < state->_len && json_is_digit(state->_data[p]))
+	} else if (json_is_digit(data[p])) {
+		p++;
+		while (p < len && json_is_digit(data[p]))
 			p++;
 	} else {
 		return ERROR_RESULT_JSON_INVALID_NUMBER;
 	}
 
-	if (p >= state->_len) {
+	if (p < len && data[p] == '.') {
+		p++;
+		if (p >= len) {
+			if (state->_streaming)
+				NUM_INCOMPLETE;
+			return ERROR_RESULT_JSON_INVALID_NUMBER;
+		}
+		if (!json_is_digit(data[p]))
+			return ERROR_RESULT_JSON_INVALID_NUMBER;
+		while (p < len && json_is_digit(data[p]))
+			p++;
+	}
+
+	if (p < len && (data[p] == 'e' || data[p] == 'E')) {
+		p++;
+		if (p < len && (data[p] == '+' || data[p] == '-'))
+			p++;
+		if (p >= len) {
+			if (state->_streaming)
+				NUM_INCOMPLETE;
+			return ERROR_RESULT_JSON_INVALID_NUMBER;
+		}
+		if (!json_is_digit(data[p]))
+			return ERROR_RESULT_JSON_INVALID_NUMBER;
+		while (p < len && json_is_digit(data[p]))
+			p++;
+	}
+
+	if (p >= len) {
 		if (state->_streaming)
 			NUM_INCOMPLETE;
-		goto done;
+	} else if (!json_is_token_boundary(data[p])) {
+		return ERROR_RESULT_JSON_INVALID_NUMBER;
 	}
 
-	if (state->_data[p] == '.') {
-		p++;
-		if (p >= state->_len) {
-			if (state->_streaming)
-				NUM_INCOMPLETE;
-			return ERROR_RESULT_JSON_INVALID_NUMBER;
-		}
-		if (!json_is_digit(state->_data[p]))
-			return ERROR_RESULT_JSON_INVALID_NUMBER;
-		while (p < state->_len && json_is_digit(state->_data[p]))
-			p++;
-	}
-
-	if (p >= state->_len) {
-		if (state->_streaming)
-			NUM_INCOMPLETE;
-		goto done;
-	}
-
-	if (state->_data[p] == 'e' || state->_data[p] == 'E') {
-		p++;
-		if (p >= state->_len) {
-			if (state->_streaming)
-				NUM_INCOMPLETE;
-			return ERROR_RESULT_JSON_INVALID_NUMBER;
-		}
-		if (state->_data[p] == '+' || state->_data[p] == '-')
-			p++;
-		if (p >= state->_len) {
-			if (state->_streaming)
-				NUM_INCOMPLETE;
-			return ERROR_RESULT_JSON_INVALID_NUMBER;
-		}
-		if (!json_is_digit(state->_data[p]))
-			return ERROR_RESULT_JSON_INVALID_NUMBER;
-		while (p < state->_len && json_is_digit(state->_data[p]))
-			p++;
-		if (p >= state->_len) {
-			if (state->_streaming)
-				NUM_INCOMPLETE;
-			goto done;
-		}
-	}
-
-done:
 	token->value = &state->_data[start];
 	token->length = p - start;
 	state->_pos = p;
-
 	return ERROR_RESULT_NO_ERROR;
 #undef NUM_INCOMPLETE
 }
@@ -179,18 +486,29 @@ static ErrorResult json_parse_literal(FunJsonState *state, const char *expected,
 									  uint64_t elen, FunJsonTokenType type,
 									  FunJsonToken *token)
 {
+	const char *data = state->_data;
+	uint64_t len = state->_len;
 	for (uint64_t i = 0; i < elen; i++) {
-		if (state->_pos + i >= state->_len) {
+		if (state->_pos + i >= len) {
 			if (state->_streaming) {
 				token->type = FUN_JSON_INCOMPLETE;
 				return ERROR_RESULT_NO_ERROR;
 			}
 			return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
 		}
-		if (state->_data[state->_pos + i] != expected[i])
+		if (data[state->_pos + i] != expected[i])
 			return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
 	}
-	state->_pos += elen;
+	uint64_t p = state->_pos + elen;
+	if (p >= len) {
+		if (state->_streaming) {
+			token->type = FUN_JSON_INCOMPLETE;
+			return ERROR_RESULT_NO_ERROR;
+		}
+	} else if (!json_is_token_boundary(data[p])) {
+		return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
+	}
+	state->_pos = p;
 
 	token->type = type;
 	token->value = NULL;
@@ -216,6 +534,7 @@ static ErrorResult json_object(FunJsonState *state, FunJsonToken *token)
 	state->_expecting_key[dc(state)] = true;
 	state->_expecting_comma[dc(state)] = false;
 	state->_expecting_value[dc(state)] = false;
+	state->_after_comma[dc(state)] = false;
 	return ERROR_RESULT_NO_ERROR;
 }
 
@@ -234,6 +553,7 @@ static ErrorResult json_array(FunJsonState *state, FunJsonToken *token)
 	state->_expecting_value[dc(state)] = true;
 	state->_expecting_key[dc(state)] = false;
 	state->_expecting_comma[dc(state)] = false;
+	state->_after_comma[dc(state)] = false;
 	return ERROR_RESULT_NO_ERROR;
 }
 
@@ -291,6 +611,8 @@ ErrorResult fun_json_init(FunJsonState *state, char *data, uint64_t len)
 	state->_expecting_key[0] = false;
 	state->_expecting_value[0] = false;
 	state->_expecting_comma[0] = false;
+	for (uint64_t i = 0; i <= FUN_JSON_MAX_DEPTH; i++)
+		state->_after_comma[i] = false;
 	state->_save_pos = 0;
 	state->_streaming = false;
 	state->_pending = false;
@@ -359,6 +681,7 @@ ErrorResult fun_json_next(FunJsonState *state, FunJsonToken *token)
 	bool keep_key = false;
 	bool keep_value = false;
 	bool keep_comma = false;
+	bool keep_after_comma = false;
 	uint64_t keep_index = 0;
 	// Only a streaming call can roll back, so a non-streaming call must not
 	// read the per-depth slots: an internally fabricated state may not have
@@ -371,6 +694,7 @@ ErrorResult fun_json_next(FunJsonState *state, FunJsonToken *token)
 		keep_key = state->_expecting_key[d];
 		keep_value = state->_expecting_value[d];
 		keep_comma = state->_expecting_comma[d];
+		keep_after_comma = state->_after_comma[d];
 		keep_index = state->_array_index[d];
 	}
 
@@ -383,6 +707,7 @@ ErrorResult fun_json_next(FunJsonState *state, FunJsonToken *token)
 		state->_expecting_key[d] = keep_key;
 		state->_expecting_value[d] = keep_value;
 		state->_expecting_comma[d] = keep_comma;
+		state->_after_comma[d] = keep_after_comma;
 		state->_array_index[d] = keep_index;
 		state->_pending = true;
 		state->_save_pos = entry_pos;
@@ -392,114 +717,155 @@ ErrorResult fun_json_next(FunJsonState *state, FunJsonToken *token)
 
 static ErrorResult json_next_internal(FunJsonState *state, FunJsonToken *token)
 {
-	json_skip_whitespace(state);
-	token->value = NULL;
-	token->length = 0;
-	token->depth = 0;
-	token->parent_is_array = false;
-	token->array_index = 0;
+	while (1) {
+		json_skip_whitespace(state);
+		token->value = NULL;
+		token->length = 0;
+		token->depth = 0;
+		token->parent_is_array = false;
+		token->array_index = 0;
 
-	if (state->_pos >= state->_len) {
-		if (state->_streaming && state->_pending) {
-			token->type = FUN_JSON_INCOMPLETE;
+		if (state->_pos >= state->_len) {
+			if (state->_streaming && state->_pending) {
+				token->type = FUN_JSON_INCOMPLETE;
+				return ERROR_RESULT_NO_ERROR;
+			}
+			token->type = FUN_JSON_TOKEN_END;
 			return ERROR_RESULT_NO_ERROR;
 		}
-		token->type = FUN_JSON_TOKEN_END;
-		return ERROR_RESULT_NO_ERROR;
-	}
 
-	char c = state->_data[state->_pos];
-	ErrorResult err;
+		char c = state->_data[state->_pos];
+		ErrorResult err;
 
-	if (state->_depth == 0) {
-		err = json_value(state, token);
-		if (fun_error_is_error(err))
-			return err;
-		json_set_token_ctx(state, token);
-		return ERROR_RESULT_NO_ERROR;
-	}
-
-	if (c == '}') {
-		state->_pos++;
-		token->type = FUN_JSON_OBJECT_END;
-		json_set_token_ctx(state, token);
-		if (state->_depth > 0)
-			state->_depth--;
-		if (state->_depth > 0)
-			state->_expecting_comma[dc(state)] = true;
-		return ERROR_RESULT_NO_ERROR;
-	}
-
-	if (c == ']') {
-		state->_pos++;
-		token->type = FUN_JSON_ARRAY_END;
-		json_set_token_ctx(state, token);
-		if (state->_depth > 0)
-			state->_depth--;
-		if (state->_depth > 0)
-			state->_expecting_comma[dc(state)] = true;
-		return ERROR_RESULT_NO_ERROR;
-	}
-
-	if (c == ',') {
-		if (!state->_expecting_comma[dc(state)])
-			return ERROR_RESULT_JSON_MISSING_COMMA;
-		state->_pos++;
-		state->_expecting_comma[dc(state)] = false;
-		if (state->_in_array[dc(state)]) {
-			state->_array_index[dc(state)]++;
-			state->_expecting_value[dc(state)] = true;
-		} else {
-			state->_expecting_key[dc(state)] = true;
+		if (state->_depth == 0) {
+			err = json_value(state, token);
+			if (fun_error_is_error(err))
+				return err;
+			if (token->type == FUN_JSON_INCOMPLETE)
+				return ERROR_RESULT_NO_ERROR;
+			json_set_token_ctx(state, token);
+			return ERROR_RESULT_NO_ERROR;
 		}
-		return json_next_internal(state, token);
-	}
 
-	if (c == ':') {
-		// A colon is only legal between an object member's key and its
-		// value: not inside an array, not before the key, and not twice.
-		// Rejecting the illegal positions also bounds this tail recursion
-		// to one frame per colon instead of one per repeated ':'.
-		if (state->_in_array[dc(state)] || state->_expecting_key[dc(state)] ||
-			state->_expecting_value[dc(state)])
+		uint64_t d = dc(state);
+		bool in_array = state->_in_array[d];
+		bool expecting_key = state->_expecting_key[d];
+		bool expecting_value = state->_expecting_value[d];
+		bool expecting_comma = state->_expecting_comma[d];
+
+		// 1. A closer that does not match the current container is always
+		// an unexpected token, before missing-comma or missing-colon rules.
+		if ((c == ']' && !in_array) || (c == '}' && in_array))
 			return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
-		state->_pos++;
-		state->_expecting_value[dc(state)] = true;
-		return json_next_internal(state, token);
-	}
 
-	if (state->_in_array[dc(state)] && state->_expecting_value[dc(state)]) {
-		uint64_t d = dc(state);
-		err = json_value(state, token);
-		json_set_token_ctx(state, token);
-		state->_expecting_comma[d] = true;
-		state->_expecting_value[d] = false;
-		return err;
-	}
+		// 2. In an object after a key, any present non-colon byte (including
+		// ',', '}', another string/number/brace) is a missing colon. EOF
+		// after a key is handled above as TOKEN_END. This runs before
+		// comma/closer classification so {"a",1} and {"a"} report 275.
+		if (!in_array && !expecting_key && !expecting_value &&
+			!expecting_comma) {
+			if (c != ':')
+				return ERROR_RESULT_JSON_MISSING_COLON;
+			state->_pos++;
+			state->_expecting_value[d] = true;
+			continue;
+		}
 
-	if (!state->_in_array[dc(state)] && state->_expecting_key[dc(state)]) {
-		uint64_t d = dc(state);
-		if (c != '"')
+		// 3. Elsewhere a colon is illegal; classified before missing-comma
+		// so {"a":1:2}, {"a"::1} and [1::2] return 276, not 277.
+		if (c == ':')
 			return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
-		err = json_parse_string(state, token, true);
-		if (fun_error_is_error(err))
-			return err;
-		state->_expecting_key[d] = false;
-		json_set_token_ctx(state, token);
-		return ERROR_RESULT_NO_ERROR;
-	}
 
-	if (!state->_in_array[dc(state)] && state->_expecting_value[dc(state)]) {
-		uint64_t d = dc(state);
-		err = json_value(state, token);
-		json_set_token_ctx(state, token);
-		state->_expecting_comma[d] = true;
-		state->_expecting_value[d] = false;
-		state->_expecting_key[d] = true;
-		return err;
-	}
+		// 4. A comma is legal only after a completed value. Leading,
+		// duplicate and misplaced commas are unexpected tokens.
+		if (c == ',') {
+			if (!expecting_comma)
+				return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
+			state->_pos++;
+			state->_expecting_comma[d] = false;
+			state->_after_comma[d] = true;
+			if (in_array) {
+				state->_array_index[d]++;
+				state->_expecting_value[d] = true;
+			} else {
+				state->_expecting_key[d] = true;
+			}
+			continue;
+		}
 
-	return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
+		// 5. Matching closers: legal only for an empty container or after
+		// a completed value, never after a comma or where a value is due.
+		if (c == ']' || c == '}') {
+			bool array_close = (c == ']');
+			if (array_close) {
+				if (state->_after_comma[d] ||
+					!(expecting_value || expecting_comma))
+					return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
+			} else {
+				if (state->_after_comma[d] ||
+					!(expecting_key || expecting_comma))
+					return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
+			}
+			state->_pos++;
+			token->type = array_close ? FUN_JSON_ARRAY_END :
+										FUN_JSON_OBJECT_END;
+			json_set_token_ctx(state, token);
+			if (state->_depth > 0)
+				state->_depth--;
+			if (state->_depth > 0) {
+				state->_expecting_comma[dc(state)] = true;
+				state->_after_comma[dc(state)] = false;
+			}
+			return ERROR_RESULT_NO_ERROR;
+		}
+
+		// 6. After a completed value the next byte must be a comma, the
+		// matching closer or a colon (already classified above).
+		if (expecting_comma)
+			return ERROR_RESULT_JSON_MISSING_COMMA;
+
+		// 7. Value and key branches.
+		if (in_array && expecting_value) {
+			err = json_value(state, token);
+			if (fun_error_is_error(err))
+				return err;
+			if (token->type == FUN_JSON_INCOMPLETE)
+				return ERROR_RESULT_NO_ERROR;
+			json_set_token_ctx(state, token);
+			state->_expecting_comma[d] = true;
+			state->_expecting_value[d] = false;
+			state->_after_comma[d] = false;
+			return ERROR_RESULT_NO_ERROR;
+		}
+
+		if (!in_array && expecting_key) {
+			if (c != '"')
+				return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
+			err = json_parse_string(state, token, true);
+			if (fun_error_is_error(err))
+				return err;
+			if (token->type == FUN_JSON_INCOMPLETE)
+				return ERROR_RESULT_NO_ERROR;
+			state->_expecting_key[d] = false;
+			json_set_token_ctx(state, token);
+			return ERROR_RESULT_NO_ERROR;
+		}
+
+		if (!in_array && expecting_value) {
+			err = json_value(state, token);
+			if (fun_error_is_error(err))
+				return err;
+			if (token->type == FUN_JSON_INCOMPLETE)
+				return ERROR_RESULT_NO_ERROR;
+			json_set_token_ctx(state, token);
+			state->_expecting_comma[d] = true;
+			state->_expecting_value[d] = false;
+			state->_after_comma[d] = false;
+			return ERROR_RESULT_NO_ERROR;
+		}
+
+		return ERROR_RESULT_JSON_UNEXPECTED_TOKEN;
+	}
 }
 
 ErrorResult fun_json_next_at(FunJsonState *state, uint64_t depth,
@@ -569,6 +935,7 @@ ErrorResult fun_json_for_each(String data, uint64_t len, String path,
 	s._expecting_value[arr.depth] = true;
 	s._expecting_key[arr.depth] = false;
 	s._expecting_comma[arr.depth] = false;
+	s._after_comma[arr.depth] = false;
 	s._save_pos = 0;
 	s._streaming = false;
 	s._pending = false;
@@ -621,8 +988,8 @@ ErrorResult fun_json_find_key(FunJsonState *state, uint64_t depth, String key,
 			return ERROR_RESULT_JSON_PATH_NOT_FOUND;
 
 		if (t.type == FUN_JSON_KEY && t.depth == depth &&
-			t.length == fun_string_length(key) &&
-			json_bytes_equal(t.value, t.length, key, fun_string_length(key))) {
+			json_raw_equals_decoded(t.value, t.length, key,
+									fun_string_length(key))) {
 			return fun_json_next(state, token);
 		}
 	}
@@ -645,6 +1012,7 @@ static ErrorResult json_query_scan(String data, uint64_t len, String path,
 	state._expecting_key[0] = false;
 	state._expecting_value[0] = false;
 	state._expecting_comma[0] = false;
+	state._after_comma[0] = false;
 	state._save_pos = 0;
 	state._streaming = false;
 	state._pending = false;
@@ -718,8 +1086,8 @@ static ErrorResult json_query_scan(String data, uint64_t len, String path,
 				if (t.type == FUN_JSON_INCOMPLETE)
 					return ERROR_RESULT_JSON_INCOMPLETE;
 				if (t.type == FUN_JSON_KEY && t.depth == state._depth) {
-					if (t.length == seg_len &&
-						json_bytes_equal(t.value, t.length, p, seg_len)) {
+					if (json_raw_equals_decoded(t.value, t.length, p,
+												seg_len)) {
 						goto found_element;
 					}
 				}
@@ -735,9 +1103,54 @@ found_element:
 	return fun_json_next(&state, token);
 }
 
+ErrorResult fun_json_validate(String data, uint64_t len)
+{
+	if (data == NULL)
+		return ERROR_RESULT_NULL_POINTER;
+
+	FunJsonState state;
+	ErrorResult err = fun_json_init(&state, (char *)data, len);
+	if (fun_error_is_error(err))
+		return err;
+
+	FunJsonToken token;
+	err = fun_json_next(&state, &token);
+	if (fun_error_is_error(err))
+		return err;
+	if (token.type == FUN_JSON_TOKEN_END || token.type == FUN_JSON_INCOMPLETE)
+		return ERROR_RESULT_JSON_PARSE_ERROR;
+
+	bool is_container = token.type == FUN_JSON_OBJECT_START ||
+						token.type == FUN_JSON_ARRAY_START;
+	if (is_container) {
+		while (state._depth > 0) {
+			err = fun_json_next(&state, &token);
+			if (fun_error_is_error(err))
+				return err;
+			if (token.type == FUN_JSON_TOKEN_END ||
+				token.type == FUN_JSON_INCOMPLETE)
+				return ERROR_RESULT_JSON_PARSE_ERROR;
+		}
+	}
+
+	// Only JSON whitespace may follow the complete root value. Any other
+	// present byte is trailing content, taking precedence over tokenizer
+	// contextual colon/structural rules.
+	while (state._pos < state._len && json_is_whitespace(data[state._pos]))
+		state._pos++;
+	if (state._pos < state._len)
+		return ERROR_RESULT_JSON_PARSE_ERROR;
+	return ERROR_RESULT_NO_ERROR;
+}
+
 ErrorResult fun_json_query(String data, uint64_t len, String path,
 						   FunJsonToken *token)
 {
+	if (data == NULL || path == NULL || token == NULL)
+		return ERROR_RESULT_NULL_POINTER;
+	ErrorResult err = fun_json_validate(data, len);
+	if (fun_error_is_error(err))
+		return err;
 	return json_query_scan(data, len, path, token, true);
 }
 
@@ -750,12 +1163,20 @@ ErrorResult fun_json_token_copy_string(FunJsonToken *token, OutputString out,
 		return ERROR_RESULT_NULL_POINTER;
 	if (token->type != FUN_JSON_STRING && token->type != FUN_JSON_KEY)
 		return ERROR_RESULT_JSON_TYPE_MISMATCH;
-	if (out_size < token->length + 1)
+
+	uint64_t decoded = 0;
+	ErrorResult err =
+		json_decode_string(token->value, token->length, NULL, 0, &decoded);
+	if (fun_error_is_error(err))
+		return err;
+	if (decoded >= out_size)
 		return ERROR_RESULT_BUFFER_TOO_SMALL;
 
-	for (uint64_t i = 0; i < token->length; i++)
-		out[i] = token->value[i];
-	out[token->length] = '\0';
+	err = json_decode_string(token->value, token->length, out, out_size - 1,
+							 &decoded);
+	if (fun_error_is_error(err))
+		return err;
+	out[decoded] = '\0';
 	return ERROR_RESULT_NO_ERROR;
 }
 
@@ -916,12 +1337,12 @@ bool fun_json_token_value_equals(FunJsonToken *token, String expected)
 		return false;
 
 	uint64_t elen = fun_string_length(expected);
+	if (token->type == FUN_JSON_STRING || token->type == FUN_JSON_KEY)
+		return json_raw_equals_decoded(token->value, token->length, expected,
+									   elen);
 	if (token->length != elen)
 		return false;
-	for (uint64_t i = 0; i < elen; i++)
-		if (token->value[i] != expected[i])
-			return false;
-	return true;
+	return json_bytes_equal(token->value, token->length, expected, elen);
 }
 
 // === Convenience combinators ===
@@ -1019,6 +1440,7 @@ static uint64_tResult json_walk_number_array(String data, uint64_t len,
 	state._expecting_value[state._depth] = true;
 	state._expecting_comma[state._depth] = false;
 	state._expecting_key[state._depth] = false;
+	state._after_comma[state._depth] = false;
 	state._save_pos = 0;
 	state._streaming = false;
 	state._pending = false;
@@ -1112,6 +1534,7 @@ uint64_tResult fun_json_query_string_array(String data, uint64_t len,
 	state._expecting_value[state._depth] = true;
 	state._expecting_comma[state._depth] = false;
 	state._expecting_key[state._depth] = false;
+	state._after_comma[state._depth] = false;
 	state._save_pos = 0;
 	state._streaming = false;
 	state._pending = false;
@@ -1137,12 +1560,22 @@ uint64_tResult fun_json_query_string_array(String data, uint64_t len,
 			r.error = ERROR_RESULT_JSON_TYPE_MISMATCH;
 			return r;
 		}
-		if (buf_pos + t.length + 1 > buffer_size)
+		uint64_t decoded = 0;
+		err = json_decode_string(t.value, t.length, NULL, 0, &decoded);
+		if (fun_error_is_error(err)) {
+			r.error = err;
+			return r;
+		}
+		if (buf_pos > buffer_size || decoded >= buffer_size - buf_pos)
 			break;
-		for (uint64_t i = 0; i < t.length; i++)
-			buffer[buf_pos + i] = t.value[i];
-		buffer[buf_pos + t.length] = '\0';
-		buf_pos += t.length + 1;
+		err = json_decode_string(t.value, t.length, buffer + buf_pos,
+								 buffer_size - buf_pos - 1, &decoded);
+		if (fun_error_is_error(err)) {
+			r.error = err;
+			return r;
+		}
+		buffer[buf_pos + decoded] = '\0';
+		buf_pos += decoded + 1;
 		r.value++;
 	}
 	return r;
@@ -1174,6 +1607,7 @@ ErrorResult fun_json_init_at_path(FunJsonState *state, char *data, uint64_t len,
 	state->_expecting_key[dc(state)] = false;
 	state->_expecting_value[dc(state)] = true;
 	state->_expecting_comma[dc(state)] = false;
+	state->_after_comma[dc(state)] = false;
 	state->_save_pos = 0;
 	state->_streaming = false;
 	state->_pending = false;
