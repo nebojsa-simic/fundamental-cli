@@ -29,21 +29,56 @@
  * An input Path with count > capacity is rejected with
  * ERROR_CODE_PATH_INVALID, and a non-empty input with components == NULL
  * is rejected with ERROR_CODE_NULL_POINTER (NULL takes precedence).
- * fun_path_to_string() still renders an empty NULL-component Path as ".".
+ * fun_path_to_string() still renders a relative empty NULL-component Path as
+ * "." (absolute and explicit-root count-0 rules are documented below).
  * A successful empty result may therefore have components == NULL while
  * fun_path_is_valid() returns false (it rejects every NULL array).
  *
  * The is_absolute flag indicates whether the path is absolute.
  *
+ * The root field holds an optional canonical root prefix without a trailing
+ * separator, or NULL when the path has no explicit root. Canonical roots
+ * produced by parsing are a Windows drive ("C:"), an extended/device drive
+ * ("\\?\C:" or "\\.\C:"), a UNC share ("\\server\share"), an extended UNC
+ * share ("\\?\UNC\server\share"), or NULL for relative paths and Windows
+ * rooted paths whose root is resolved from the current drive or UNC share at
+ * render/I/O time. Root-only paths (count == 0 with a root) render as the
+ * root followed by the platform separator.
+ *
+ * Lifetime: root is borrowed. It points into the mutable buffer passed to
+ * fun_path_from_string()/fun_path_from_cstr(), or into the input Path's
+ * storage inherited by join/normalize/parent/filename; no operation allocates
+ * root storage. The pointer remains valid only while that storage lives.
+ *
+ * Hand-built Paths are validated only for structural root invariants: a
+ * non-NULL root requires is_absolute = true, is non-empty, and has no trailing
+ * '/' or '\\'. Structurally valid non-canonical root text is rendered
+ * verbatim without normalization. A Path violating these invariants is invalid
+ * (fun_path_is_valid() returns false; operations reject with
+ * ERROR_CODE_PATH_INVALID).
+ *
+ * `root` is appended after `capacity`, so the older four-field positional
+ * aggregate initializer ({ components, count, is_absolute, capacity })
+ * zero-initializes `root` to NULL. It emits -Wmissing-field-initializers under
+ * -Wextra and fails under -Werror; prefer the five-field form or a designated
+ * initializer with .root.
+ *
+ * For fun_path_to_string(), count == 0 with components == NULL is accepted:
+ * a relative Path renders ".", an explicit-root absolute Path renders root
+ * plus the platform separator, a POSIX absolute Path renders "/", and a
+ * Windows rootless absolute Path resolves the current root followed by the
+ * separator. No component pointer is dereferenced in those cases.
+ *
  * Example:
  * const char *comps[16];
- * Path path = { comps, 0, false, 16 };
+ * Path path = { comps, 0, false, 16, NULL };
  */
 typedef struct {
 	const char **components; // Array of path component strings
 	size_t count; // Number of components currently in use
 	bool is_absolute; // Whether path is absolute
 	size_t capacity; // Number of pointer slots available in components
+	const char *root; // Borrowed canonical root prefix, or NULL
 } Path;
 
 /**
@@ -88,7 +123,7 @@ DEFINE_RESULT_TYPE(Path);
  * Example:
  * char text[] = "/home/user/docs";
  * const char *components[FUN_PATH_MAX_COMPONENTS];
- * Path parsed = { components, 0, false, FUN_PATH_MAX_COMPONENTS };
+ * Path parsed = { components, 0, false, FUN_PATH_MAX_COMPONENTS, NULL };
  * ErrorResult result = fun_path_from_string(text, &parsed);
  */
 ErrorResult fun_path_from_string(char *path, OutputPath output);
@@ -108,7 +143,7 @@ ErrorResult fun_path_from_string(char *path, OutputPath output);
  * Example:
  * char buf[512];
  * const char *comps[FUN_PATH_MAX_COMPONENTS];
- * Path path = { comps, 0, false, FUN_PATH_MAX_COMPONENTS };
+ * Path path = { comps, 0, false, FUN_PATH_MAX_COMPONENTS, NULL };
  * ErrorResult r = fun_path_from_cstr("tests/foo/test.c", buf, sizeof(buf), &path);
  */
 static inline ErrorResult fun_path_from_cstr(const char *path, char *buf,
@@ -172,10 +207,11 @@ ErrorResult fun_path_to_string(Path path, OutputString output,
  * Example:
  * Path base = ...;
  * Path relative = ...;
- * Path result;
+ * Path result = { 0 };
  * const char *components[32];
  * result.components = components;
  * result.capacity = 32;
+ * result.root = NULL;
  * fun_path_join(base, relative, &result);
  */
 ErrorResult fun_path_join(Path base, Path relative, OutputPath output);
@@ -190,10 +226,11 @@ ErrorResult fun_path_join(Path base, Path relative, OutputPath output);
  * 
  * Example:
  * Path path = ...;
- * Path normalized;
+ * Path normalized = { 0 };
  * const char *components[32];
  * normalized.components = components;
  * normalized.capacity = 32;
+ * normalized.root = NULL;
  * fun_path_normalize(path, &normalized);
  */
 ErrorResult fun_path_normalize(Path path, OutputPath output);
@@ -208,10 +245,11 @@ ErrorResult fun_path_normalize(Path path, OutputPath output);
  * 
  * Example:
  * Path path = ...;
- * Path parent;
+ * Path parent = { 0 };
  * const char *components[32];
  * parent.components = components;
  * parent.capacity = 32;
+ * parent.root = NULL;
  * fun_path_get_parent(path, &parent);
  */
 ErrorResult fun_path_get_parent(Path path, OutputPath output);
@@ -226,10 +264,11 @@ ErrorResult fun_path_get_parent(Path path, OutputPath output);
  * 
  * Example:
  * Path path = ...;
- * Path filename;
+ * Path filename = { 0 };
  * const char *components[1];
  * filename.components = components;
  * filename.capacity = 1;
+ * filename.root = NULL;
  * fun_path_get_filename(path, &filename);
  */
 ErrorResult fun_path_get_filename(Path path, OutputPath output);

@@ -1,5 +1,6 @@
 #include "fundamental/filesystem/filesystem.h"
 #include "fundamental/filesystem/path.h"
+#include "pathInternal.h"
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -24,94 +25,30 @@ static size_t string_length(const char *s)
 	return len;
 }
 
-// Helper: Copy string
-static void string_copy(const char *src, char *dest, size_t dest_size)
+// Helper: Convert Path to native string for platform calls using the shared
+// root-aware renderer. Maps an undersized 4096-byte native buffer to
+// ERROR_CODE_PATH_TOO_LONG.
+static ErrorResult path_to_native_string(Path path, char *buffer,
+										 size_t buffer_size,
+										 FunPathRenderInfo *info)
 {
-	if (src == NULL || dest == NULL || dest_size == 0) {
-		return;
+	ErrorResult result =
+		fun_path_render_shared(path, buffer, buffer_size, true, info);
+	if (fun_error_is_error(result) &&
+		result.code == ERROR_CODE_BUFFER_TOO_SMALL) {
+		return fun_error_result(ERROR_CODE_PATH_TOO_LONG,
+								"Path exceeds buffer");
 	}
-
-	size_t i = 0;
-	while (i < dest_size - 1 && src[i] != '\0') {
-		dest[i] = src[i];
-		i++;
+	if (fun_error_is_ok(result) && buffer[0] == '\0') {
+		return fun_error_result(ERROR_CODE_PATH_INVALID, "Path is empty");
 	}
-	dest[i] = '\0';
+	return result;
 }
 
-// Helper: Check if character is path separator
-static bool is_separator(char c)
+// Relative rootless empty Paths are rejected by directory operations.
+static bool is_relative_empty(Path path)
 {
-	return c == '/' || c == '\\';
-}
-
-// Helper: Convert Path to string for platform calls
-static ErrorResult path_to_string_internal(Path path, char *buffer,
-										   size_t buffer_size)
-{
-	if (buffer == NULL || buffer_size == 0) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Buffer is NULL or size is 0");
-	}
-
-	buffer[0] = '\0';
-
-	// Validate Path - components must be non-NULL
-	if (path.components == NULL) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Path components is NULL");
-	}
-
-	if (path.count > path.capacity) {
-		return fun_error_result(ERROR_CODE_PATH_INVALID,
-								"Path count exceeds capacity");
-	}
-
-	if (path.count == 0) {
-		if (buffer_size < 2) {
-			return fun_error_result(ERROR_CODE_PATH_TOO_LONG,
-									"Path exceeds buffer");
-		}
-		buffer[0] = '.';
-		buffer[1] = '\0';
-		return ERROR_RESULT_NO_ERROR;
-	}
-
-	char sep = fun_path_separator();
-	size_t out_pos = 0;
-	size_t max_len = buffer_size - 1;
-
-	if (path.is_absolute) {
-		if (max_len > 0) {
-			buffer[out_pos++] = sep;
-		}
-	}
-
-	for (size_t i = 0; i < path.count; i++) {
-		const char *component = path.components[i];
-		if (component == NULL) {
-			continue;
-		}
-
-		size_t comp_len = string_length(component);
-		size_t need = comp_len + (i < path.count - 1 ? 1 : 0);
-		if (out_pos + need > max_len) {
-			buffer[out_pos] = '\0';
-			return fun_error_result(ERROR_CODE_PATH_TOO_LONG,
-									"Path exceeds buffer");
-		}
-
-		for (size_t j = 0; j < comp_len; j++) {
-			buffer[out_pos++] = component[j];
-		}
-
-		if (i < path.count - 1) {
-			buffer[out_pos++] = sep;
-		}
-	}
-
-	buffer[out_pos] = '\0';
-	return ERROR_RESULT_NO_ERROR;
+	return path.count == 0 && path.root == NULL && !path.is_absolute;
 }
 
 // Task 2.3: Directory existence check helper
@@ -132,8 +69,11 @@ static bool directory_is_empty(const char *path)
 	return fun_platform_directory_is_empty(path);
 }
 
-// Task 2.4: Recursive parent directory creation
-static ErrorResult create_parent_directories(const char *path)
+// Task 2.4: Recursive parent directory creation. Parent creation starts at the
+// first component byte (root_prefix_len), so nothing before the explicit or
+// resolved root (or relative path start) is ever created.
+static ErrorResult create_parent_directories(const char *path,
+											 size_t root_prefix_len)
 {
 	if (path == NULL) {
 		return fun_error_result(ERROR_CODE_NULL_POINTER, "Path is NULL");
@@ -144,24 +84,23 @@ static ErrorResult create_parent_directories(const char *path)
 		return fun_error_result(ERROR_CODE_PATH_INVALID, "Path is empty");
 	}
 
-	// Find all separators and create directories incrementally
 	char temp[4096];
-	string_copy(path, temp, 4096);
-
-	// Skip leading separator for absolute paths
-	size_t start = 0;
-	if (len > 0 && is_separator(temp[0])) {
-		start = 1;
+	if (len >= sizeof(temp)) {
+		return fun_error_result(ERROR_CODE_PATH_TOO_LONG,
+								"Path exceeds buffer");
 	}
+	for (size_t i = 0; i <= len; i++)
+		temp[i] = path[i];
 
-	// Skip Windows drive letter
-	if (len > 2 && temp[1] == ':' && is_separator(temp[2])) {
-		start = 3;
-	}
+	size_t start = root_prefix_len;
+	if (start > len)
+		start = len;
 
-	// Find each separator and create directory up to that point
+	// Find each separator after the first component and create directories
+	// up to that point.
 	for (size_t i = start; i < len; i++) {
-		if (is_separator(temp[i])) {
+		if (fun_platform_path_is_separator(temp[i])) {
+			char separator = temp[i];
 			temp[i] = '\0';
 
 			// Try to create directory
@@ -174,7 +113,7 @@ static ErrorResult create_parent_directories(const char *path)
 				}
 			}
 
-			temp[i] = fun_path_separator(); // Restore separator
+			temp[i] = separator;
 		}
 	}
 
@@ -184,21 +123,21 @@ static ErrorResult create_parent_directories(const char *path)
 // Task 2.2: Implement fun_filesystem_create_directory with parent directory creation
 ErrorResult fun_filesystem_create_directory(Path path)
 {
-	if (path.components == NULL && path.count > 0) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Path components is NULL");
-	}
-
-	// Convert Path to string for platform call
 	char path_string[4096];
+	FunPathRenderInfo info;
 	ErrorResult conv_result =
-		path_to_string_internal(path, path_string, sizeof(path_string));
+		path_to_native_string(path, path_string, sizeof(path_string), &info);
 	if (fun_error_is_error(conv_result)) {
 		return conv_result;
 	}
 
+	if (is_relative_empty(path)) {
+		return fun_error_result(ERROR_CODE_PATH_INVALID, "Path is empty");
+	}
+
 	// Create parent directories first
-	ErrorResult parent_result = create_parent_directories(path_string);
+	ErrorResult parent_result =
+		create_parent_directories(path_string, info.root_prefix_len);
 	if (fun_error_is_error(parent_result)) {
 		return parent_result;
 	}
@@ -220,21 +159,14 @@ ErrorResult fun_filesystem_create_directory(Path path)
 // Task 2.5: Implement fun_filesystem_remove_directory for empty directories only
 ErrorResult fun_filesystem_remove_directory(Path path)
 {
-	if (path.components == NULL && path.count > 0) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Path components is NULL");
-	}
-
-	// Convert Path to string for platform call
 	char path_string[4096];
 	ErrorResult conv_result =
-		path_to_string_internal(path, path_string, sizeof(path_string));
+		path_to_native_string(path, path_string, sizeof(path_string), NULL);
 	if (fun_error_is_error(conv_result)) {
 		return conv_result;
 	}
 
-	size_t len = string_length(path_string);
-	if (len == 0) {
+	if (is_relative_empty(path)) {
 		return fun_error_result(ERROR_CODE_PATH_INVALID, "Path is empty");
 	}
 
@@ -269,37 +201,22 @@ ErrorResult fun_filesystem_remove_directory(Path path)
 	return ERROR_RESULT_NO_ERROR;
 }
 
-// Task 2.8: Directory entry enumeration helper
-typedef struct {
-	char *buffer;
-	size_t buffer_size;
-	size_t bytes_written;
-	size_t entry_count;
-} DirectoryListContext;
-
 // Task 2.7: Implement fun_filesystem_list_directory with buffer filling
 ErrorResult fun_filesystem_list_directory(Path path, Memory output)
 {
-	if (path.components == NULL && path.count > 0) {
-		return fun_error_result(ERROR_CODE_NULL_POINTER,
-								"Path components is NULL");
-	}
-
 	if (output == NULL) {
 		return fun_error_result(ERROR_CODE_NULL_POINTER,
 								"Output buffer is NULL");
 	}
 
-	// Convert Path to string for platform call
 	char path_string[4096];
 	ErrorResult conv_result =
-		path_to_string_internal(path, path_string, sizeof(path_string));
+		path_to_native_string(path, path_string, sizeof(path_string), NULL);
 	if (fun_error_is_error(conv_result)) {
 		return conv_result;
 	}
 
-	size_t len = string_length(path_string);
-	if (len == 0) {
+	if (is_relative_empty(path)) {
 		return fun_error_result(ERROR_CODE_PATH_INVALID, "Path is empty");
 	}
 

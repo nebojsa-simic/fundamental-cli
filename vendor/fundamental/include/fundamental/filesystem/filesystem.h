@@ -32,6 +32,7 @@
  * path.count = 4;
  * path.is_absolute = true;
  * path.capacity = 4;
+ * path.root = NULL;
  * fun_filesystem_create_directory(path);
  */
 ErrorResult fun_filesystem_create_directory(Path path);
@@ -50,6 +51,7 @@ ErrorResult fun_filesystem_create_directory(Path path);
  * path.count = 3;
  * path.is_absolute = true;
  * path.capacity = 3;
+ * path.root = NULL;
  * fun_filesystem_remove_directory(path);
  */
 ErrorResult fun_filesystem_remove_directory(Path path);
@@ -78,6 +80,7 @@ ErrorResult fun_filesystem_remove_directory(Path path);
  * path.count = 1;
  * path.is_absolute = true;
  * path.capacity = 1;
+ * path.root = NULL;
  * Memory buffer = fun_memory_allocate(4096);
  * fun_filesystem_list_directory(path, buffer);
  */
@@ -104,11 +107,14 @@ ErrorResult fun_filesystem_list_directory(Path path, Memory output);
  * base.components = base_components;
  * base.count = 2;
  * base.is_absolute = true;
+ * base.root = NULL;
  * relative.components = rel_components;
  * relative.count = 1;
  * relative.is_absolute = false;
+ * relative.root = NULL;
  * output.components = out_components;
  * output.capacity = 16;
+ * output.root = NULL;
  * fun_path_join(base, relative, &output);
  */
 ErrorResult fun_path_join(Path base, Path relative, OutputPath output);
@@ -128,8 +134,10 @@ ErrorResult fun_path_join(Path base, Path relative, OutputPath output);
  * path.components = components;
  * path.count = 5;
  * path.is_absolute = true;
+ * path.root = NULL;
  * normalized.components = out_components;
  * normalized.capacity = 16;
+ * normalized.root = NULL;
  * fun_path_normalize(path, &normalized);
  */
 ErrorResult fun_path_normalize(Path path, OutputPath output);
@@ -149,8 +157,10 @@ ErrorResult fun_path_normalize(Path path, OutputPath output);
  * path.components = components;
  * path.count = 4;
  * path.is_absolute = true;
+ * path.root = NULL;
  * parent.components = out_components;
  * parent.capacity = 16;
+ * parent.root = NULL;
  * fun_path_get_parent(path, &parent);
  */
 ErrorResult fun_path_get_parent(Path path, OutputPath output);
@@ -170,8 +180,10 @@ ErrorResult fun_path_get_parent(Path path, OutputPath output);
  * path.components = components;
  * path.count = 4;
  * path.is_absolute = true;
+ * path.root = NULL;
  * filename.components = out_components;
  * filename.capacity = 1;
+ * filename.root = NULL;
  * fun_path_get_filename(path, &filename);
  */
 ErrorResult fun_path_get_filename(Path path, OutputPath output);
@@ -187,7 +199,7 @@ ErrorResult fun_path_get_filename(Path path, OutputPath output);
  * Example:
  * char text[] = "/home/user/docs";
  * const char *components[FUN_PATH_MAX_COMPONENTS];
- * Path parsed = { components, 0, false, FUN_PATH_MAX_COMPONENTS };
+ * Path parsed = { components, 0, false, FUN_PATH_MAX_COMPONENTS, NULL };
  * fun_path_from_string(text, &parsed);
  */
 ErrorResult fun_path_from_string(char *path, OutputPath output);
@@ -243,6 +255,7 @@ char fun_path_separator(void);
  * path.count = 3;
  * path.is_absolute = true;
  * path.capacity = 3;
+ * path.root = NULL;
  * uint64_t size;
  * voidResult result = fun_file_size(path, &size);
  * if (fun_error_is_ok(result.error)) {
@@ -280,6 +293,7 @@ ErrorResult fun_filesystem_create_file(Path path);
  * path.count = 3;
  * path.is_absolute = true;
  * path.capacity = 3;
+ * path.root = NULL;
  * boolResult result = fun_file_exists(path);
  * if (fun_error_is_ok(result.error) && result.value) {
  *     // File exists
@@ -303,6 +317,7 @@ boolResult fun_file_exists(Path path);
  * path.count = 3;
  * path.is_absolute = true;
  * path.capacity = 3;
+ * path.root = NULL;
  * boolResult result = fun_directory_exists(path);
  * if (fun_error_is_ok(result.error) && result.value) {
  *     // Directory exists
@@ -326,6 +341,7 @@ boolResult fun_directory_exists(Path path);
  * path.count = 3;
  * path.is_absolute = true;
  * path.capacity = 3;
+ * path.root = NULL;
  * boolResult result = fun_path_exists(path);
  * if (fun_error_is_ok(result.error) && result.value) {
  *     // Path exists (either file or directory)

@@ -1886,20 +1886,20 @@ AsyncResult fun_config_init_with_ops(Config *config, String app_name, int argc,
 						FUN_PATH_MAX_COMPONENTS,
 					"exe_dir_comps must match FUN_PATH_MAX_COMPONENTS");
 				Path exe_dir_path = { exe_dir_comps, 0, false,
-									  FUN_PATH_MAX_COMPONENTS };
+									  FUN_PATH_MAX_COMPONENTS, NULL };
 				ErrorResult exe_dir_err = fun_path_from_cstr(
 					exe_dir, exe_dir_buf, sizeof(exe_dir_buf), &exe_dir_path);
 
 				/* Join exe_dir + ini_filename -> full ini Path */
 				const char *ini_comp[] = { ini_filename };
-				Path ini_file_path = { ini_comp, 1, false, 1 };
+				Path ini_file_path = { ini_comp, 1, false, 1, NULL };
 				const char *joined_comps[FUN_PATH_MAX_COMPONENTS + 1];
 				_Static_assert(
 					sizeof(joined_comps) / sizeof(joined_comps[0]) ==
 						FUN_PATH_MAX_COMPONENTS + 1,
 					"joined_comps must match FUN_PATH_MAX_COMPONENTS + 1");
 				Path joined_path = { joined_comps, 0, false,
-									 FUN_PATH_MAX_COMPONENTS + 1 };
+									 FUN_PATH_MAX_COMPONENTS + 1, NULL };
 				ErrorResult join_err =
 					fun_path_join(exe_dir_path, ini_file_path, &joined_path);
 

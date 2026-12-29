@@ -80,7 +80,8 @@ static ErrorResult make_path(char *buffer, const char *text, Path *path,
 	*path = (Path){ .components = components,
 					.count = 0,
 					.is_absolute = false,
-					.capacity = FUN_PATH_MAX_COMPONENTS };
+					.capacity = FUN_PATH_MAX_COMPONENTS,
+					.root = NULL };
 	return fun_path_from_string(buffer, path);
 }
 
@@ -120,7 +121,8 @@ static ErrorResult ensure_parent_directory(const char *path)
 	Path parent = { .components = parent_components,
 					.count = 0,
 					.is_absolute = false,
-					.capacity = FUN_PATH_MAX_COMPONENTS };
+					.capacity = FUN_PATH_MAX_COMPONENTS,
+					.root = NULL };
 	Path *parent_ptr = &parent;
 
 	ErrorResult parent_result = fun_path_get_parent(full, parent_ptr);

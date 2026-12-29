@@ -65,7 +65,7 @@
  *   + strlen(app_name) + 4 may not reach 260 bytes.
  * The raw length is computed from the raw executable-directory string before
  * Path parsing/rendering/normalization; it is explicitly NOT derived from the
- * rendered Path string (Windows Path rendering can strip drive/UNC prefixes).
+ * rendered Path string.
  * When either limit is exceeded (or exe_dir is empty or the app name is not a
  * single component), INI loading and path capture are skipped: initialization
  * succeeds with ini_path_valid false and an empty ini_path_buf, INI is treated

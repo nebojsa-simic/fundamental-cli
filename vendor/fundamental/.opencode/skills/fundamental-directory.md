@@ -282,11 +282,13 @@ Get the size of a file in bytes.
 
 int file_size_example(void)
 {
-    Path path;
+    Path path = { 0 };
     const char *components[] = {"tmp", "data.bin"};
     path.components = components;
     path.count = 2;
     path.is_absolute = true;
+    path.capacity = 2;
+    path.root = NULL;
 
     uint64_t size;
     voidResult result = fun_file_size(path, &size);

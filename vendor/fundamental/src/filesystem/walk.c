@@ -1,5 +1,6 @@
 #include "fundamental/filesystem/filesystem.h"
 #include "fundamental/filesystem/path.h"
+#include "pathInternal.h"
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -17,10 +18,6 @@ void fun_platform_dir_close(void *handle_buf);
  * of the directory being scanned at this depth. */
 typedef struct {
 	char path_raw[FUN_WALK_PATH_SIZE]; /* Untouched path string */
-	char path_tok[FUN_WALK_PATH_SIZE]; /* Mutable copy for component parse */
-	const char *components[FUN_WALK_MAX_COMPONENTS];
-	int component_count;
-	int is_absolute;
 	int handle_open;
 	unsigned char handle[FUN_DIR_HANDLE_SIZE];
 } FunWalkFrame;
@@ -36,11 +33,6 @@ typedef struct {
 
 typedef char
 	_walk_mem_size_check[FUN_WALK_MEMORY_SIZE >= sizeof(WalkMem) ? 1 : -1];
-
-_Static_assert(sizeof(((FunWalkFrame *)0)->components) /
-					   sizeof((((FunWalkFrame *)0)->components)[0]) ==
-				   FUN_WALK_MAX_COMPONENTS,
-			   "components must match FUN_WALK_MAX_COMPONENTS");
 
 /* ===================================================================
  * Private Helpers
@@ -75,7 +67,8 @@ static size_t walk_str_len(const char *s)
 	return n;
 }
 
-/* Build child_path = base_raw + sep + name into out[out_size].
+/* Build child_path = base + sep + name into out[out_size]; when base already
+ * ends with a separator (root-only base) only one separator is emitted.
  * Returns 0 on success, -1 if buffer too small. */
 static int walk_build_child_path(const char *base, const char *name, char *out,
 								 size_t out_size)
@@ -83,62 +76,21 @@ static int walk_build_child_path(const char *base, const char *name, char *out,
 	char sep = fun_path_separator();
 	size_t base_len = walk_str_len(base);
 	size_t name_len = walk_str_len(name);
-	size_t need = base_len + 1 + name_len + 1;
+	bool base_has_sep = base_len > 0 &&
+						fun_platform_path_is_separator(base[base_len - 1]);
+	size_t extra_sep = base_has_sep ? 0 : 1;
+	size_t need = base_len + extra_sep + name_len + 1;
 	if (need > out_size)
 		return -1;
 	size_t i = 0;
 	for (size_t j = 0; j < base_len; j++)
 		out[i++] = base[j];
-	out[i++] = sep;
+	if (!base_has_sep)
+		out[i++] = sep;
 	for (size_t j = 0; j < name_len; j++)
 		out[i++] = name[j];
 	out[i] = '\0';
 	return 0;
-}
-
-/* Parse path_tok (modified in-place) into comps[max_comps].
- * Sets *count and *abs_out. */
-static void walk_parse_components(char *path_tok, const char **comps,
-								  int max_comps, int *count, int *abs_out)
-{
-	*count = 0;
-	*abs_out = 0;
-
-	if (path_tok == NULL || path_tok[0] == '\0')
-		return;
-
-	/* Detect absolute */
-	if (path_tok[0] == '/') {
-		*abs_out = 1;
-	} else if (path_tok[1] == ':' &&
-			   (path_tok[2] == '/' || path_tok[2] == '\\')) {
-		*abs_out = 1;
-	}
-
-	char *p = path_tok;
-	char *comp_start = p;
-
-	/* Skip leading separator on Unix */
-	if (*p == '/') {
-		p++;
-		comp_start = p;
-	}
-
-	while (1) {
-		bool at_end = (*p == '\0');
-		bool is_sep = (*p == '/' || *p == '\\');
-
-		if (is_sep || at_end) {
-			if (p > comp_start && *count < max_comps) {
-				*p = '\0';
-				comps[(*count)++] = comp_start;
-			}
-			if (at_end)
-				break;
-			comp_start = p + 1;
-		}
-		p++;
-	}
 }
 
 /* Open a new frame at index new_top for dir_path. */
@@ -149,9 +101,6 @@ static bool walk_push_frame(WalkMem *mem, int new_top, const char *dir_path)
 	if (fun_platform_dir_open(f->path_raw, f->handle) != 0)
 		return false;
 	f->handle_open = 1;
-	walk_str_copy(f->path_raw, f->path_tok, FUN_WALK_PATH_SIZE);
-	walk_parse_components(f->path_tok, f->components, FUN_WALK_MAX_COMPONENTS,
-						  &f->component_count, &f->is_absolute);
 	return true;
 }
 
@@ -167,17 +116,22 @@ size_t fun_filesystem_walk_memory_size(void)
 ErrorResult fun_filesystem_walk_init(FunWalkState *state, Memory work_mem,
 									 Path root)
 {
-	if (state == NULL || work_mem == NULL)
+	if (state == NULL)
 		return ERROR_RESULT_NULL_POINTER;
 
-	if (root.count > 0 && root.components == NULL)
+	state->_mem = NULL;
+	state->_top = -1;
+	state->_has_pend = false;
+
+	if (work_mem == NULL)
 		return ERROR_RESULT_NULL_POINTER;
 
-	if (root.count > root.capacity)
+	ErrorResult validation = fun_path_validate_input(root, true);
+	if (fun_error_is_error(validation))
+		return validation;
+
+	if (root.count == 0 && root.root == NULL && !root.is_absolute)
 		return ERROR_RESULT_PATH_INVALID;
-
-	if (root.components == NULL || root.count == 0)
-		return ERROR_RESULT_NULL_POINTER;
 
 	walk_zero(work_mem, FUN_WALK_MEMORY_SIZE);
 
@@ -185,19 +139,18 @@ ErrorResult fun_filesystem_walk_init(FunWalkState *state, Memory work_mem,
 	state->_mem = work_mem;
 	state->_has_pend = false;
 
-	/* Convert root Path to string */
+	/* Convert root Path to string using the shared root-aware renderer. */
 	FunWalkFrame *f0 = &mem->frames[0];
-	ErrorResult to_str =
-		fun_path_to_string(root, f0->path_raw, FUN_WALK_PATH_SIZE);
+	ErrorResult to_str = fun_path_render_shared(root, f0->path_raw,
+												FUN_WALK_PATH_SIZE, true, NULL);
 	if (fun_error_is_error(to_str)) {
 		state->_top = -1;
 		return to_str;
 	}
-
-	/* Parse root path components */
-	walk_str_copy(f0->path_raw, f0->path_tok, FUN_WALK_PATH_SIZE);
-	walk_parse_components(f0->path_tok, f0->components, FUN_WALK_MAX_COMPONENTS,
-						  &f0->component_count, &f0->is_absolute);
+	if (f0->path_raw[0] == '\0') {
+		state->_top = -1;
+		return ERROR_RESULT_PATH_INVALID;
+	}
 
 	/* Open root directory handle */
 	if (fun_platform_dir_open(f0->path_raw, f0->handle) != 0) {
@@ -255,24 +208,39 @@ boolResult fun_filesystem_walk_next(FunWalkState *state, FileEntry *entry,
 			continue;
 		}
 
-		/* Build child path. Skip if child path exceeds FUN_WALK_PATH_SIZE */
+		/* Build child path; failing to represent it is a terminal error rather
+		 * than a silent entry/subtree omission. */
 		if (walk_build_child_path(frame->path_raw, name_buf, mem->entry_path,
-								  FUN_WALK_PATH_SIZE) != 0)
-			continue;
+								  FUN_WALK_PATH_SIZE) != 0) {
+			result.value = false;
+			result.error = ERROR_RESULT_PATH_TOO_LONG;
+			fun_filesystem_walk_close(state);
+			state->_has_pend = false;
+			return result;
+		}
 
-		/* Parse child path into components */
+		/* Parse child path into components and root using the shared
+		 * parser on the work-memory token buffer. */
 		walk_str_copy(mem->entry_path, mem->entry_path_tok, FUN_WALK_PATH_SIZE);
-		int comp_count = 0;
-		int is_abs = 0;
-		walk_parse_components(mem->entry_path_tok, mem->entry_comps,
-							  FUN_WALK_MAX_COMPONENTS, &comp_count, &is_abs);
+		Path parsed = { .components = mem->entry_comps,
+						.count = 0,
+						.is_absolute = false,
+						.capacity = FUN_WALK_MAX_COMPONENTS,
+						.root = NULL };
+		ErrorResult parse_error =
+			fun_path_from_string(mem->entry_path_tok, &parsed);
+		if (fun_error_is_error(parse_error)) {
+			result.value = false;
+			result.error = parse_error;
+			fun_filesystem_walk_close(state);
+			state->_has_pend = false;
+			return result;
+		}
 
 		/* Populate FileEntry */
-		entry->path.components = mem->entry_comps;
-		entry->path.count = (size_t)comp_count;
-		entry->path.is_absolute = (bool)is_abs;
-		entry->path.capacity = FUN_WALK_MAX_COMPONENTS;
-		entry->name = (comp_count > 0) ? mem->entry_comps[comp_count - 1] : "";
+		entry->path = parsed;
+		entry->name = (parsed.count > 0) ? parsed.components[parsed.count - 1] :
+										   "";
 		entry->is_directory = (type == 'D');
 		entry->depth = state->_top;
 

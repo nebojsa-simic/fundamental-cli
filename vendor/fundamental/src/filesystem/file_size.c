@@ -1,4 +1,5 @@
 #include "fundamental/filesystem/filesystem.h"
+#include "pathInternal.h"
 
 // Platform-specific function (implemented in arch/filesystem/*/file_size.c)
 bool fun_platform_file_size(const char *path, uint64_t *size);
@@ -17,8 +18,8 @@ CanReturnError(void) fun_file_size(Path path, uint64_t *size)
 	}
 
 	char path_string[512];
-	ErrorResult conv =
-		fun_path_to_string(path, path_string, sizeof(path_string));
+	ErrorResult conv = fun_path_render_shared(path, path_string,
+											  sizeof(path_string), true, NULL);
 	if (fun_error_is_error(conv)) {
 		result.error = conv;
 		return result;
