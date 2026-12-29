@@ -49,6 +49,7 @@ gcc \
     src/package/copy.c \
     src/package/git.c \
     src/package/github.c \
+    src/package/manifest.c \
     src/package/spec.c \
     src/test/discovery.c \
     src/test/module_map.c \
