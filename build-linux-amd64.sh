@@ -36,10 +36,14 @@ gcc \
     src/build/executor.c \
     src/build/generator.c \
     src/cli/cli.c \
+    src/commands/cmd_add.c \
     src/commands/cmd_build.c \
     src/commands/cmd_clean.c \
     src/commands/cmd_help.c \
     src/commands/cmd_init.c \
+    src/commands/cmd_install.c \
+    src/commands/cmd_list.c \
+    src/commands/cmd_remove.c \
     src/commands/cmd_test.c \
     src/commands/cmd_test_add.c \
     src/commands/cmd_update.c \
@@ -47,9 +51,11 @@ gcc \
     src/fun/vendor.c \
     src/main.c \
     src/package/copy.c \
+    src/package/dependency.c \
     src/package/git.c \
     src/package/github.c \
     src/package/manifest.c \
+    src/package/marker.c \
     src/package/spec.c \
     src/test/discovery.c \
     src/test/module_map.c \

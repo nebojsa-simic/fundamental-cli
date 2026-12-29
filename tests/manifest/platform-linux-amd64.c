@@ -131,6 +131,21 @@ TestStatus test_platform_file_exists(const char *path, int *exists)
 	return TEST_STATUS_FAIL;
 }
 
+TestCreateResult test_platform_create_dir_link(const char *link_path,
+											   const char *target)
+{
+	TestCreateResult result;
+	if (symlink(target, link_path) == 0) {
+		result.status = TEST_STATUS_OK;
+	} else if (errno == EPERM || errno == EACCES || errno == ENOSYS ||
+			   errno == EOPNOTSUPP) {
+		result.status = TEST_STATUS_SKIP;
+	} else {
+		result.status = TEST_STATUS_FAIL;
+	}
+	return result;
+}
+
 TestStatus test_platform_write_file(const char *path, const void *data,
 									size_t size)
 {

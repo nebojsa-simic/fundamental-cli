@@ -1,12 +1,17 @@
-#include "cmd_update.h"
-#include "fun/vendor.h"
-#include "fundamental/console/console.h"
+#include "commands/cmd_update.h"
+
+#include "fundamental/async/async.h"
+#include "fundamental/config/config.h"
+#include "package/dependency.h"
 
 int cmd_update_execute(int argc, const char **argv)
 {
-	(void)argc;
-	(void)argv;
-
-	fun_console_write_line("Updating vendored fundamental library...");
-	return fun_vendor_fundamental() == 0 ? 0 : 1;
+	Config cfg;
+	bool cfg_ok = !fun_error_is_error(fun_async_await_result(
+		fun_config_init(&cfg, (String) "fun", argc, argv), -1));
+	int result =
+		fun_dependency_update(&cfg, argc, argv, fun_dependency_default_ops());
+	if (cfg_ok)
+		fun_config_destroy(&cfg);
+	return result;
 }

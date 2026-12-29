@@ -1,7 +1,6 @@
-#include "cmd_init.h"
+#include "commands/cmd_init.h"
 #include "cli/cli.h"
 #include "build/generator.h"
-#include "fun/vendor.h"
 #include "fundamental/async/async.h"
 #include "fundamental/config/config.h"
 #include "fundamental/console/console.h"
@@ -9,6 +8,7 @@
 #include "fundamental/filesystem/filesystem.h"
 #include "fundamental/memory/memory.h"
 #include "fundamental/string/string.h"
+#include "package/dependency.h"
 
 static const char *T_MAIN =
 	"#include \"src/commands/cmd_version.h\"\n#include "
@@ -106,11 +106,6 @@ static const char *T_SH =
 	"vendor/fundamental/arch/memory/linux-amd64/memory.c -o "
 	"build/app-linux-amd64\nstrip --strip-unneeded "
 	"build/app-linux-amd64\necho Build complete: build/app-linux-amd64\n";
-static const char *T_INI =
-	"name = my-project\nversion = 0.1.0\ndescription = My fundamental CLI "
-	"app\nentry = src/main.c\noutput = app.exe\n\n[dependencies]\nfundamental "
-	"= local\n\n[build]\nstandard = -nostdlib\nflags = -fno-builtin "
-	"-fno-exceptions\ncpu = ${cpu}\n";
 static const char *T_README =
 	"# my-project\n\nA CLI built with the "
 	"[fundamental](https://github.com/nebojsa-simic/fundamental) "
@@ -156,46 +151,70 @@ static ErrorResult write_file(const char *path, const char *content)
 			   ERROR_RESULT_NO_ERROR;
 }
 
+static void init_stdout_line(const FunDependencyOps *ops, const char *line)
+{
+	if (ops != NULL && ops->write_stdout != NULL)
+		ops->write_stdout(line, ops->context);
+	else
+		fun_console_write_line(line);
+}
+
+static void init_stderr_line(const FunDependencyOps *ops, const char *line)
+{
+	if (ops != NULL && ops->write_stderr != NULL)
+		ops->write_stderr(line, ops->context);
+	else
+		fun_console_error_line(line);
+}
+
 int cmd_init_execute(int argc, const char **argv)
 {
 	Config cfg;
 	bool cfg_ok = !fun_error_is_error(fun_async_await_result(
 		fun_config_init(&cfg, (String) "fun", argc, argv), -1));
+	int result =
+		cmd_init_execute_with_config(&cfg, fun_dependency_default_ops());
+	if (cfg_ok)
+		fun_config_destroy(&cfg);
+	return result;
+}
+
+int cmd_init_execute_with_config(Config *config, const FunDependencyOps *ops)
+{
+	if (ops == NULL)
+		ops = fun_dependency_default_ops();
 	String cpu = (String) "avx512";
-	if (cfg_ok) {
-		StringResult sr = fun_config_get_string_or_default(&cfg, (String) "cpu",
-														   (String) "avx512");
-		cpu = sr.value;
+	if (config != NULL) {
+		StringResult sr = fun_config_get_string_or_default(
+			config, (String) "cpu", (String) "avx512");
+		if (fun_error_is_ok(sr.error) && sr.value != NULL)
+			cpu = sr.value;
 	}
 
 	if (build_cpu_target_parse(cpu) == BUILD_CPU_INVALID) {
-		fun_console_error_line(
+		init_stderr_line(
+			ops,
 			"Error: invalid --config:cpu value (expected scalar, avx2, or avx512)");
-		if (cfg_ok)
-			fun_config_destroy(&cfg);
+		return 1;
+	}
+	if (config == NULL || !config->ini_path_valid ||
+		config->ini_path_buf[0] == '\0') {
+		init_stderr_line(ops, "Error: cannot resolve fun.ini path");
 		return 1;
 	}
 
-	char ini_buf[512];
-	StringTemplateParam params[] = { { .key = (String) "cpu",
-									   .value = { .stringValue = cpu } } };
-	fun_string_template((String)T_INI, params, 1, ini_buf, sizeof(ini_buf));
+	init_stdout_line(ops, "Initializing fundamental project...\n");
 
-	if (cfg_ok)
-		fun_config_destroy(&cfg);
-
-	fun_console_write_line("Initializing fundamental project...\n");
-
-	fun_console_write_line("Creating directories...\n");
+	init_stdout_line(ops, "Creating directories...\n");
 	mkdir_str("src");
 	mkdir_str("src/commands");
 	mkdir_str(".opencode/skills/fundamental-expert");
 	mkdir_str("arch");
 	mkdir_str("arch/build/windows-amd64");
 	mkdir_str("arch/build/linux-amd64");
-	fun_console_write_line("✓ Created directories\n");
+	init_stdout_line(ops, "✓ Created directories\n");
 
-	fun_console_write_line("Writing source files...\n");
+	init_stdout_line(ops, "Writing source files...\n");
 	write_file("src/main.c", T_MAIN);
 	write_file("src/cli.h", T_CLI_H);
 	write_file("src/cli.c", T_CLI_C);
@@ -203,39 +222,38 @@ int cmd_init_execute(int argc, const char **argv)
 	write_file("src/commands/cmd_version.c", T_VC);
 	write_file("src/commands/cmd_help.h", T_HH);
 	write_file("src/commands/cmd_help.c", T_HC);
-	fun_console_write_line("✓ Created source files\n");
+	init_stdout_line(ops, "✓ Created source files\n");
 
-	fun_console_write_line("Writing build scripts...\n");
+	init_stdout_line(ops, "Writing build scripts...\n");
 	write_file("build-windows-amd64.bat", T_BAT);
 	write_file("build-linux-amd64.sh", T_SH);
-	fun_console_write_line("✓ Created build scripts\n");
+	init_stdout_line(ops, "✓ Created build scripts\n");
 
-	fun_console_write_line("Writing configuration...\n");
-	write_file("fun.ini", ini_buf);
+	init_stdout_line(ops, "Writing configuration...\n");
 	write_file("README.md", T_README);
-	fun_console_write_line("✓ Created configuration\n");
+	init_stdout_line(ops, "✓ Created configuration\n");
 
-	fun_console_write_line("Writing fundamental-expert skill...\n");
+	init_stdout_line(ops, "Writing fundamental-expert skill...\n");
 	write_file(".opencode/skills/fundamental-expert/SKILL.md", T_SKILL);
-	fun_console_write_line("✓ Created skill\n");
+	init_stdout_line(ops, "✓ Created skill\n");
 
-	fun_console_write_line("\n================================\n");
-	fun_console_write_line("✓ Project initialized successfully!\n");
-	fun_console_write_line("================================\n\n");
+	FunManifestSettings settings;
+	fun_dependency_init_settings(cpu, &settings);
+	if (fun_dependency_init_project(config, ops, &settings) != 0)
+		return 1;
 
-	fun_console_write_line("Vendoring fundamental library...\n");
-	if (fun_vendor_fundamental() != 0) {
-		fun_console_error_line(
-			"Warning: vendoring failed. Run 'fun update' to retry.\n");
-	}
+	init_stdout_line(ops, "\n================================\n");
+	init_stdout_line(ops, "✓ Project initialized successfully!\n");
+	init_stdout_line(ops, "================================\n\n");
 
-	fun_console_write_line("Next steps:\n\n");
-	fun_console_write_line(
+	init_stdout_line(ops, "Next steps:\n\n");
+	init_stdout_line(
+		ops,
 		"  1. Build: .\\build-windows-amd64.bat or ./build-linux-amd64.sh\n\n");
-	fun_console_write_line(
+	init_stdout_line(
+		ops,
 		"  2. Run: .\\build\\app-windows-amd64.exe or ./build/app-linux-amd64\n\n");
-	fun_console_write_line(
-		"  Re-vendor fundamental later with: fun update\n\n");
+	init_stdout_line(ops, "  Re-vendor fundamental later with: fun update\n\n");
 
 	return 0;
 }

@@ -21,6 +21,10 @@ typedef enum {
 	TEST_STATUS_FAIL
 } TestStatus;
 
+typedef struct {
+	TestStatus status;
+} TestCreateResult;
+
 /* Config get_exe_dir callback pointing at the isolated scratch directory. */
 bool test_platform_get_exe_dir(char *out_dir, size_t buf_size, void *context);
 
@@ -37,6 +41,8 @@ TestStatus test_platform_read_file(const char *path, char *out, size_t cap,
 TestStatus test_platform_file_equals_bytes(const char *path, const void *data,
 										   size_t size, int *equal);
 TestStatus test_platform_file_exists(const char *path, int *exists);
+TestCreateResult test_platform_create_dir_link(const char *link_path,
+											   const char *target);
 
 /* Entry point shared between test.c and the platform helper entry wrapper. */
 int test_main(void);

@@ -1,7 +1,11 @@
+#include "commands/cmd_add.h"
 #include "commands/cmd_build.h"
 #include "commands/cmd_clean.h"
 #include "commands/cmd_help.h"
 #include "commands/cmd_init.h"
+#include "commands/cmd_install.h"
+#include "commands/cmd_list.h"
+#include "commands/cmd_remove.h"
 #include "commands/cmd_test.h"
 #include "commands/cmd_test_add.h"
 #include "commands/cmd_update.h"
@@ -34,8 +38,25 @@ int cli_main(int argc, const char **argv)
 							.description = "Remove build artifacts",
 							.execute = cmd_clean_execute });
 
+	cli_register((Command){ .name = "add",
+							.description = "Add a dependency to fun.ini",
+							.execute = cmd_add_execute });
+
+	cli_register((Command){ .name = "install",
+							.description = "Install dependencies from fun.ini",
+							.execute = cmd_install_execute });
+
+	cli_register((Command){ .name = "remove",
+							.description = "Remove a dependency",
+							.execute = cmd_remove_execute });
+
+	cli_register(
+		(Command){ .name = "list",
+				   .description = "List dependencies and installed state",
+				   .execute = cmd_list_execute });
+
 	cli_register((Command){ .name = "update",
-							.description = "Update vendored fundamental library",
+							.description = "Update dependencies in fun.ini",
 							.execute = cmd_update_execute });
 
 	cli_register((Command){ .name = "test",

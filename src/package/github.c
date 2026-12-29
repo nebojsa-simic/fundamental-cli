@@ -589,8 +589,10 @@ FunPackageGithubError fun_package_install_github_at(
 	const FunPackageGithubOps *github_ops, const FunPackageOps *fs_ops,
 	const FunPackageGithubLimits *limits)
 {
-	if (result != NULL)
+	if (result != NULL) {
 		result->resolved_tag[0] = '\0';
+		result->archive_sha256[0] = '\0';
+	}
 	if (github_ops == NULL || fs_ops == NULL || vendor == NULL ||
 		spec == NULL || name == NULL || result == NULL)
 		return FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT;
@@ -684,6 +686,16 @@ FunPackageGithubError fun_package_install_github_at(
 		return FUN_PACKAGE_GITHUB_ERR_DOWNLOAD;
 	}
 
+	static const char hex_digits[] = "0123456789abcdef";
+	unsigned char actual[32];
+	fun_crypto_sha256((const uint8_t *)archive, archive_length, actual);
+	char archive_sha256[65];
+	for (size_t i = 0; i < 32; i++) {
+		archive_sha256[i * 2] = hex_digits[(actual[i] >> 4) & 0x0F];
+		archive_sha256[i * 2 + 1] = hex_digits[actual[i] & 0x0F];
+	}
+	archive_sha256[64] = '\0';
+
 	if (spec->has_digest) {
 		unsigned char expected[32];
 		for (size_t i = 0; i < 32; i++) {
@@ -691,8 +703,6 @@ FunPackageGithubError fun_package_install_github_at(
 				(unsigned char)((github_hex_value(spec->digest[i * 2]) << 4) |
 								github_hex_value(spec->digest[i * 2 + 1]));
 		}
-		unsigned char actual[32];
-		fun_crypto_sha256((const uint8_t *)archive, archive_length, actual);
 		int matches = 1;
 		for (size_t i = 0; i < 32; i++) {
 			if (expected[i] != actual[i]) {
@@ -826,6 +836,8 @@ FunPackageGithubError fun_package_install_github_at(
 	for (size_t i = 0; i < resolved_tag_length; i++)
 		result->resolved_tag[i] = resolved_tag[i];
 	result->resolved_tag[resolved_tag_length] = '\0';
+	for (size_t i = 0; i < 65; i++)
+		result->archive_sha256[i] = archive_sha256[i];
 	return FUN_PACKAGE_GITHUB_OK;
 }
 

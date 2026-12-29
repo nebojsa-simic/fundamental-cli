@@ -7,6 +7,16 @@
 
 extern int test_main(void);
 
+#ifndef SYMBOLIC_LINK_FLAG_DIRECTORY
+#define SYMBOLIC_LINK_FLAG_DIRECTORY 0x1
+#endif
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+#ifndef FSCTL_SET_REPARSE_POINT
+#define FSCTL_SET_REPARSE_POINT 0x000900A4u
+#endif
+
 static void *win_halloc(size_t bytes)
 {
 	return HeapAlloc(GetProcessHeap(), 0, bytes);
@@ -33,7 +43,15 @@ static wchar_t *win_wide_from_utf8(const char *text)
 	return out;
 }
 
-static wchar_t *win_ext_from_utf8(const char *text)
+static size_t win_wlen(const wchar_t *text)
+{
+	size_t length = 0;
+	while (text[length] != L'\0')
+		length++;
+	return length;
+}
+
+static wchar_t *win_full_from_utf8(const char *text)
 {
 	wchar_t *input = win_wide_from_utf8(text);
 	if (input == NULL)
@@ -51,6 +69,15 @@ static wchar_t *win_ext_from_utf8(const char *text)
 		return NULL;
 	}
 	full[length] = L'\0';
+	return full;
+}
+
+static wchar_t *win_ext_from_utf8(const char *text)
+{
+	wchar_t *full = win_full_from_utf8(text);
+	if (full == NULL)
+		return NULL;
+	size_t length = win_wlen(full);
 	int is_unc = length >= 2 && full[0] == L'\\' && full[1] == L'\\';
 	const wchar_t *prefix = is_unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
 	size_t prefix_length = lstrlenW(prefix);
@@ -65,6 +92,130 @@ static wchar_t *win_ext_from_utf8(const char *text)
 	lstrcatW(ext, full + body_start);
 	win_hfree(full);
 	return ext;
+}
+
+static TestCreateResult win_create_dir_symlink(const char *link_path,
+											   const char *target)
+{
+	TestCreateResult result;
+	result.status = TEST_STATUS_FAIL;
+	wchar_t *link_ext = win_ext_from_utf8(link_path);
+	wchar_t *target_wide = win_wide_from_utf8(target);
+	if (link_ext == NULL || target_wide == NULL) {
+		win_hfree(link_ext);
+		win_hfree(target_wide);
+		return result;
+	}
+	BOOL ok =
+		CreateSymbolicLinkW(link_ext, target_wide,
+							SYMBOLIC_LINK_FLAG_DIRECTORY |
+								SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+	DWORD last = ok ? 0 : GetLastError();
+	if (!ok && last == ERROR_INVALID_PARAMETER) {
+		ok = CreateSymbolicLinkW(link_ext, target_wide,
+								 SYMBOLIC_LINK_FLAG_DIRECTORY);
+		last = ok ? 0 : GetLastError();
+	}
+	win_hfree(link_ext);
+	win_hfree(target_wide);
+	if (ok)
+		result.status = TEST_STATUS_OK;
+	else if (last == ERROR_PRIVILEGE_NOT_HELD)
+		result.status = TEST_STATUS_SKIP;
+	return result;
+}
+
+static TestCreateResult win_create_junction(const char *junction_path,
+											const char *target)
+{
+	TestCreateResult result;
+	result.status = TEST_STATUS_FAIL;
+	wchar_t *junction_ext = win_ext_from_utf8(junction_path);
+	wchar_t *target_full = win_full_from_utf8(target);
+	if (junction_ext == NULL || target_full == NULL) {
+		win_hfree(junction_ext);
+		win_hfree(target_full);
+		return result;
+	}
+	if (!CreateDirectoryW(junction_ext, NULL)) {
+		DWORD last = GetLastError();
+		if (last != ERROR_ALREADY_EXISTS && last != ERROR_FILE_EXISTS) {
+			win_hfree(junction_ext);
+			win_hfree(target_full);
+			return result;
+		}
+	}
+	HANDLE handle = CreateFileW(
+		junction_ext, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+		FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	if (handle == INVALID_HANDLE_VALUE) {
+		win_hfree(junction_ext);
+		win_hfree(target_full);
+		return result;
+	}
+	size_t target_chars = win_wlen(target_full);
+	size_t substitute_chars = 4 + target_chars;
+	size_t print_chars = target_chars;
+	size_t path_chars = substitute_chars + 1 + print_chars + 1;
+	size_t reparse_data_length = 8 + path_chars * sizeof(wchar_t);
+	size_t total = 8 + reparse_data_length;
+	unsigned char *buffer =
+		(unsigned char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total);
+	int ok = 0;
+	if (buffer != NULL) {
+		buffer[0] = 0x03;
+		buffer[1] = 0x00;
+		buffer[2] = 0x00;
+		buffer[3] = 0xA0;
+		buffer[4] = (unsigned char)(reparse_data_length & 0xFF);
+		buffer[5] = (unsigned char)((reparse_data_length >> 8) & 0xFF);
+		buffer[6] = 0;
+		buffer[7] = 0;
+		buffer[8] = 0;
+		buffer[9] = 0;
+		unsigned short substitute_bytes =
+			(unsigned short)(substitute_chars * 2);
+		buffer[10] = (unsigned char)(substitute_bytes & 0xFF);
+		buffer[11] = (unsigned char)((substitute_bytes >> 8) & 0xFF);
+		unsigned short print_offset =
+			(unsigned short)((substitute_chars + 1) * 2);
+		buffer[12] = (unsigned char)(print_offset & 0xFF);
+		buffer[13] = (unsigned char)((print_offset >> 8) & 0xFF);
+		unsigned short print_bytes = (unsigned short)(print_chars * 2);
+		buffer[14] = (unsigned char)(print_bytes & 0xFF);
+		buffer[15] = (unsigned char)((print_bytes >> 8) & 0xFF);
+		wchar_t *path_buffer = (wchar_t *)(buffer + 16);
+		size_t position = 0;
+		path_buffer[position++] = L'\\';
+		path_buffer[position++] = L'?';
+		path_buffer[position++] = L'?';
+		path_buffer[position++] = L'\\';
+		for (size_t i = 0; i < target_chars; i++)
+			path_buffer[position++] = target_full[i];
+		path_buffer[position++] = L'\0';
+		for (size_t i = 0; i < target_chars; i++)
+			path_buffer[position++] = target_full[i];
+		path_buffer[position++] = L'\0';
+		DWORD returned = 0;
+		ok = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer,
+							 (DWORD)total, NULL, 0, &returned, NULL) != 0;
+		HeapFree(GetProcessHeap(), 0, buffer);
+	}
+	CloseHandle(handle);
+	win_hfree(junction_ext);
+	win_hfree(target_full);
+	if (ok)
+		result.status = TEST_STATUS_OK;
+	return result;
+}
+
+TestCreateResult test_platform_create_dir_link(const char *link_path,
+											   const char *target)
+{
+	TestCreateResult result = win_create_dir_symlink(link_path, target);
+	if (result.status == TEST_STATUS_OK)
+		return result;
+	return win_create_junction(link_path, target);
 }
 
 bool test_platform_get_exe_dir(char *out_dir, size_t buf_size, void *context)

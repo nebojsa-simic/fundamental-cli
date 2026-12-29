@@ -45,12 +45,15 @@ typedef enum {
 
 typedef struct {
 	char resolved_tag[FUN_PACKAGE_GITHUB_TAG_MAX_BYTES + 1];
+	char archive_sha256[65]; /* lowercase 64 hex on success; empty on failure */
 } FunPackageGithubResult;
 
 /*
  * Install a GitHub release-archive dependency into vendor/<name>. `result` is
- * mandatory; on failure its resolved_tag is cleared. resolved_tag is empty for
- * commit-hash references.
+ * mandatory; on entry and on failure both resolved_tag and archive_sha256 are
+ * cleared. resolved_tag is empty for commit-hash references; archive_sha256
+ * reports the lowercase SHA-256 digest of the downloaded compressed archive on
+ * success whether or not the specification supplied a digest.
  */
 FunPackageGithubError
 fun_package_install_github(const FunDepSpec *spec, const char *name,

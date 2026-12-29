@@ -24,6 +24,13 @@ typedef enum {
 	FUN_PACKAGE_ENTRY_OTHER
 } FunPackageEntryKind;
 
+typedef enum {
+	FUN_PACKAGE_MARKER_READ_OK = 0, /* regular file, bytes read <= capacity */
+	FUN_PACKAGE_MARKER_READ_MISSING, /* path absent */
+	FUN_PACKAGE_MARKER_READ_TOO_LARGE, /* regular file size > capacity */
+	FUN_PACKAGE_MARKER_READ_UNREADABLE /* link/reparse/non-regular/open/read error */
+} FunPackageMarkerReadStatus;
+
 /*
  * Directory listing callback. `name` is raw UTF-8/raw byte name (not
  * NUL-terminated); it may be invalid UTF-8 on Linux and is validated by the
@@ -54,6 +61,14 @@ typedef struct FunPackageOps {
 	FunPackageCopyError (*same_directory)(const char *a, size_t a_length,
 										  const char *b, size_t b_length,
 										  int *same);
+	FunPackageCopyError (*write_marker_file)(const char *path,
+											 size_t path_length,
+											 const char *bytes,
+											 size_t bytes_length);
+	FunPackageCopyError (*read_marker_file)(const char *path,
+											size_t path_length, char *buffer,
+											size_t capacity, size_t *length,
+											FunPackageMarkerReadStatus *status);
 } FunPackageOps;
 
 /* Backend contract implemented by exactly one arch/package/<platform>/copy.c. */
@@ -84,7 +99,16 @@ FunPackageCopyError fun_package_arch_same_directory(const char *a,
 													size_t a_length,
 													const char *b,
 													size_t b_length, int *same);
+FunPackageCopyError fun_package_arch_write_marker_file(const char *path,
+													   size_t path_length,
+													   const char *bytes,
+													   size_t bytes_length);
+FunPackageCopyError
+fun_package_arch_read_marker_file(const char *path, size_t path_length,
+								  char *buffer, size_t capacity, size_t *length,
+								  FunPackageMarkerReadStatus *status);
 
+extern const FunPackageOps fun_package_default_ops_table;
 const FunPackageOps *fun_package_default_ops(void);
 
 FunPackageCopyError fun_package_copy_tree_with_ops(const FunPackageOps *ops,

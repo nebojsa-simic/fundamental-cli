@@ -312,17 +312,24 @@ static FunPackageCopyError copy_map_source_kind(FunPackageEntryKind kind)
 
 /* ─── Default ops table ──────────────────────────────────────────── */
 
-static const FunPackageOps g_default_ops = {
-	fun_package_arch_validate_path,	   fun_package_arch_entry_kind,
-	fun_package_arch_source_kind,	   fun_package_arch_list_directory,
-	fun_package_arch_create_directory, fun_package_arch_remove_empty_directory,
-	fun_package_arch_copy_file,		   fun_package_arch_remove_tree,
-	fun_package_arch_rename,		   fun_package_arch_same_directory,
+const FunPackageOps fun_package_default_ops_table = {
+	fun_package_arch_validate_path,
+	fun_package_arch_entry_kind,
+	fun_package_arch_source_kind,
+	fun_package_arch_list_directory,
+	fun_package_arch_create_directory,
+	fun_package_arch_remove_empty_directory,
+	fun_package_arch_copy_file,
+	fun_package_arch_remove_tree,
+	fun_package_arch_rename,
+	fun_package_arch_same_directory,
+	fun_package_arch_write_marker_file,
+	fun_package_arch_read_marker_file,
 };
 
 const FunPackageOps *fun_package_default_ops(void)
 {
-	return &g_default_ops;
+	return &fun_package_default_ops_table;
 }
 
 /* ─── Generic recursive copy ─────────────────────────────────────── */

@@ -659,6 +659,82 @@ FunManifestError fun_manifest_read(Config *config, FunManifestEntryFn each,
 	return FUN_MANIFEST_OK;
 }
 
+FunManifestError fun_manifest_validate_name(String name)
+{
+	if (name == NULL)
+		return FUN_MANIFEST_ERR_NULL_ARGUMENT;
+	size_t length = 0;
+	if (!manifest_validate_name(name, &length))
+		return FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME;
+	return FUN_MANIFEST_OK;
+}
+
+static FunManifestError
+manifest_validate_add_request(Config *config, String name, String spec,
+							  FunManifestDiagnostic *diagnostic,
+							  char *canonical, size_t canonical_size)
+{
+	int exists = 0;
+	FunManifestError error =
+		manifest_validate_existing(config, name, &exists, diagnostic);
+	if (error != FUN_MANIFEST_OK)
+		return error;
+
+	size_t name_length = (size_t)fun_string_length(name);
+	size_t valid_length = 0;
+	if (!manifest_validate_name(name, &valid_length))
+		return manifest_diag_fail_name(diagnostic,
+									   FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME,
+									   0, name, name_length);
+	if (fun_manifest_is_setting(name))
+		return manifest_diag_fail_name(diagnostic,
+									   FUN_MANIFEST_ERR_NAME_IS_SETTING, 0,
+									   name, valid_length);
+
+	if (exists)
+		return manifest_diag_fail_name(diagnostic,
+									   FUN_MANIFEST_ERR_DEPENDENCY_EXISTS, 0,
+									   name, valid_length);
+
+	size_t canonical_length = 0;
+	size_t spec_length = (size_t)fun_string_length(spec);
+	return manifest_prepare_spec(name, valid_length, spec, spec_length, 0,
+								 canonical, canonical_size, &canonical_length,
+								 diagnostic);
+}
+
+FunManifestError fun_manifest_precheck_add(Config *config, String name,
+										   String spec,
+										   FunManifestDiagnostic *diagnostic)
+{
+	manifest_diag_clear(diagnostic);
+	if (config == NULL || name == NULL || spec == NULL)
+		return manifest_diag_fail_plain(diagnostic,
+										FUN_MANIFEST_ERR_NULL_ARGUMENT);
+
+	char canonical[FUN_MANIFEST_VALUE_MAX + 1];
+	FunManifestError error = manifest_validate_add_request(
+		config, name, spec, diagnostic, canonical, sizeof(canonical));
+	if (error != FUN_MANIFEST_OK)
+		return error;
+
+	if (!config->ini_path_valid || config->ini_path_buf[0] == '\0')
+		return manifest_diag_fail_plain(diagnostic, FUN_MANIFEST_ERR_NOT_FOUND);
+	size_t path_length = (size_t)fun_string_length(config->ini_path_buf);
+	FunPackageEntryKind kind = FUN_PACKAGE_ENTRY_MISSING;
+	FunPackageCopyError probe = fun_package_entry_kind(
+		fun_package_default_ops(), config->ini_path_buf, path_length, &kind);
+	if (probe != FUN_PACKAGE_COPY_OK)
+		return manifest_diag_fail_plain(diagnostic,
+										FUN_MANIFEST_ERR_CONFIG_WRITE);
+	if (kind == FUN_PACKAGE_ENTRY_MISSING ||
+		kind == FUN_PACKAGE_ENTRY_SYMLINK_OR_REPARSE)
+		return manifest_diag_fail_plain(diagnostic, FUN_MANIFEST_ERR_NOT_FOUND);
+	if (kind == FUN_PACKAGE_ENTRY_REGULAR_FILE)
+		return FUN_MANIFEST_OK;
+	return manifest_diag_fail_plain(diagnostic, FUN_MANIFEST_ERR_CONFIG_WRITE);
+}
+
 /* ---------------------------------------------------------------------
  * One-line edits
  * --------------------------------------------------------------------- */
@@ -682,34 +758,9 @@ FunManifestError fun_manifest_add_dependency(Config *config, String name,
 		return manifest_diag_fail_plain(diagnostic,
 										FUN_MANIFEST_ERR_NULL_ARGUMENT);
 
-	int exists = 0;
-	FunManifestError error =
-		manifest_validate_existing(config, name, &exists, diagnostic);
-	if (error != FUN_MANIFEST_OK)
-		return error;
-
-	size_t name_length = (size_t)fun_string_length(name);
-	size_t valid_length = 0;
-	if (!manifest_validate_name(name, &valid_length))
-		return manifest_diag_fail_name(diagnostic,
-									   FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME,
-									   0, name, name_length);
-	if (fun_manifest_is_setting(name))
-		return manifest_diag_fail_name(diagnostic,
-									   FUN_MANIFEST_ERR_NAME_IS_SETTING, 0,
-									   name, valid_length);
-
-	if (exists)
-		return manifest_diag_fail_name(diagnostic,
-									   FUN_MANIFEST_ERR_DEPENDENCY_EXISTS, 0,
-									   name, valid_length);
-
 	char canonical[FUN_MANIFEST_VALUE_MAX + 1];
-	size_t canonical_length = 0;
-	size_t spec_length = (size_t)fun_string_length(spec);
-	error = manifest_prepare_spec(name, valid_length, spec, spec_length, 0,
-								  canonical, sizeof(canonical),
-								  &canonical_length, diagnostic);
+	FunManifestError error = manifest_validate_add_request(
+		config, name, spec, diagnostic, canonical, sizeof(canonical));
 	if (error != FUN_MANIFEST_OK)
 		return error;
 

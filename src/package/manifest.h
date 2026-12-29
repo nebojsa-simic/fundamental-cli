@@ -100,6 +100,26 @@ int fun_manifest_is_setting(String key);
 const char *fun_manifest_setting_key(size_t index); /* NULL past end */
 
 /*
+ * Pure validation of a requested dependency name against the shared package
+ * name rules plus flat INI key representability. Performs no I/O. NULL name ->
+ * NULL_ARGUMENT, invalid/unrepresentable -> INVALID_DEPENDENCY_NAME, valid ->
+ * OK.
+ */
+FunManifestError fun_manifest_validate_name(String name);
+
+/*
+ * Validate adding a dependency exactly like fun_manifest_add_dependency
+ * (existing manifest, requested name, setting conflict, duplicate, spec parse
+ * and canonical rendering/storability/limits) and then probe the Config-resolved
+ * manifest location read-only: missing/linked/uncaptured -> NOT_FOUND,
+ * directory/other non-regular/probe error -> CONFIG_WRITE, regular file ->
+ * success. Never invokes a config writer and leaves fun.ini unchanged.
+ */
+FunManifestError fun_manifest_precheck_add(Config *config, String name,
+										   String spec,
+										   FunManifestDiagnostic *diagnostic);
+
+/*
  * Validate and enumerate the manifest in physical file order. With each ==
  * NULL this is validate-only. Missing, linked, and non-regular targets read as
  * an empty manifest. The whole manifest is validated before any entry is

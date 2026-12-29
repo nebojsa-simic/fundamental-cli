@@ -584,6 +584,34 @@ static void test_compute_digest_hex(const unsigned char *data, size_t length,
 	out[64] = '\0';
 }
 
+static void test_set_stale_result(FunPackageGithubResult *result)
+{
+	test_copy(result->resolved_tag, "stale");
+	test_copy(result->archive_sha256, "stale");
+}
+
+static void test_expect_result_cleared(const FunPackageGithubResult *result,
+									   const char *label)
+{
+	test_check(result->resolved_tag[0] == '\0' &&
+				   result->archive_sha256[0] == '\0',
+			   label, "result fields not cleared");
+}
+
+static void test_expect_archive_digest(const FunPackageGithubResult *result,
+									   const char *expected, const char *label)
+{
+	test_check(test_streq(result->archive_sha256, expected), label,
+			   result->archive_sha256);
+}
+
+#define TEST_STALE_FAILURE(call_expression, expected_error, label)        \
+	do {                                                                  \
+		test_set_stale_result(&result);                                   \
+		test_expect_github((call_expression), (expected_error), (label)); \
+		test_expect_result_cleared(&result, (label));                     \
+	} while (0)
+
 /* ─── Group: error messages and diagnostics ──────────────────────── */
 
 static void test_github_messages_and_format_error(void)
@@ -708,13 +736,14 @@ static void test_github_validation(void)
 
 	for (size_t i = 0; i < sizeof(result.resolved_tag); i++)
 		result.resolved_tag[i] = 'x';
+	for (size_t i = 0; i < sizeof(result.archive_sha256); i++)
+		result.archive_sha256[i] = 'x';
 	test_expect_github(
 		fun_package_install_github_at(NULL, "dep", &result, "vendor", 6, &ops,
 									  fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT, "NULL spec rejected");
-	test_check(result.resolved_tag[0] == '\0', "failure clears result tag",
-			   "result tag not cleared");
-	test_expect_github(
+	test_expect_result_cleared(&result, "failure clears result fields");
+	TEST_STALE_FAILURE(
 		fun_package_install_github_at(&valid, NULL, &result, "vendor", 6, &ops,
 									  fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT, "NULL name rejected");
@@ -722,19 +751,19 @@ static void test_github_validation(void)
 		fun_package_install_github_at(&valid, "dep", NULL, "vendor", 6, &ops,
 									  fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT, "NULL result rejected");
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		fun_package_install_github_at(&valid, "dep", &result, NULL, 6, &ops,
 									  fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT, "NULL vendor rejected");
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		fun_package_install_github_at(&valid, "dep", &result, "vendor", 6, NULL,
 									  fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT, "NULL transport ops rejected");
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		fun_package_install_github_at(&valid, "dep", &result, "vendor", 6, &ops,
 									  NULL, NULL),
 		FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT, "NULL fs ops rejected");
-	test_expect_github(fun_package_install_github(NULL, "dep", &result),
+	TEST_STALE_FAILURE(fun_package_install_github(NULL, "dep", &result),
 					   FUN_PACKAGE_GITHUB_ERR_NULL_ARGUMENT,
 					   "public NULL spec rejected");
 
@@ -746,7 +775,7 @@ static void test_github_validation(void)
 	for (size_t i = 0; i < sizeof(non_github) / sizeof(non_github[0]); i++) {
 		FunDepSpec spec;
 		test_parse_github_spec(non_github[i], &spec, "parse non-GitHub spec");
-		test_expect_github(test_install_at(&spec, "dep", &result,
+		TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 										   fun_package_default_ops(), NULL),
 						   FUN_PACKAGE_GITHUB_ERR_UNSUPPORTED_TRANSPORT,
 						   "non-GitHub transport rejected");
@@ -768,18 +797,18 @@ static void test_github_validation(void)
 					 "direct valid spec extracted tree");
 
 	test_direct_github_spec(&spec, "github://", 0, NULL, 0, 0, NULL);
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC, "empty payload source rejected");
 	test_direct_github_spec(&spec, "github:/", 0, NULL, 0, 0, NULL);
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC,
 					   "source shorter than github:// rejected");
 	/* Direct spec with NULL source. */
 	test_direct_github_spec(&spec, "github://owner/repo", 0, NULL, 0, 0, NULL);
 	spec.source = NULL;
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC, "NULL source rejected");
 	const char *bad_sources[] = {
@@ -792,7 +821,7 @@ static void test_github_validation(void)
 	};
 	for (size_t i = 0; i < sizeof(bad_sources) / sizeof(bad_sources[0]); i++) {
 		test_direct_github_spec(&spec, bad_sources[i], 0, NULL, 0, 0, NULL);
-		test_expect_github(test_install_at(&spec, "dep", &result,
+		TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 										   fun_package_default_ops(), NULL),
 						   FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC,
 						   "malformed source rejected");
@@ -803,7 +832,7 @@ static void test_github_validation(void)
 	test_append(owner_source, owner256);
 	test_append(owner_source, "/repo");
 	test_direct_github_spec(&spec, owner_source, 0, NULL, 0, 0, NULL);
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC, "overlong owner rejected");
 	char repo256[257];
@@ -811,7 +840,7 @@ static void test_github_validation(void)
 	test_copy(owner_source, "github://owner/");
 	test_append(owner_source, repo256);
 	test_direct_github_spec(&spec, owner_source, 0, NULL, 0, 0, NULL);
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC, "overlong repo rejected");
 
@@ -820,7 +849,7 @@ static void test_github_validation(void)
 	spec.has_ref = 1;
 	spec.ref = NULL;
 	spec.ref_length = 0;
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC,
 					   "has_ref=1 with NULL ref rejected");
@@ -828,7 +857,7 @@ static void test_github_validation(void)
 	spec.has_ref = 1;
 	spec.ref = (String) "v1";
 	spec.ref_length = 0;
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC,
 					   "has_ref=1 with zero ref_length rejected");
@@ -836,7 +865,7 @@ static void test_github_validation(void)
 	spec.has_ref = 0;
 	spec.ref = (String) "v1.2.3";
 	spec.ref_length = 6;
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC,
 					   "has_ref=0 with non-NULL non-zero ref rejected");
@@ -846,7 +875,7 @@ static void test_github_validation(void)
 	test_fill_repeat(ref256, "a", 1, 256);
 	test_direct_github_spec(&spec, "github://owner/repo", 1, ref256, 256, 0,
 							NULL);
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC, "overlong reference rejected");
 	const char *bad_refs[] = { "bad..ref",	 ".hidden",	   "trail.",
@@ -855,7 +884,7 @@ static void test_github_validation(void)
 	for (size_t i = 0; i < sizeof(bad_refs) / sizeof(bad_refs[0]); i++) {
 		test_direct_github_spec(&spec, "github://owner/repo", 1, bad_refs[i],
 								test_strlen(bad_refs[i]), 0, NULL);
-		test_expect_github(test_install_at(&spec, "dep", &result,
+		TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 										   fun_package_default_ops(), NULL),
 						   FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC,
 						   "invalid reference rejected");
@@ -870,7 +899,7 @@ static void test_github_validation(void)
 		upper_digest[i] = 'A';
 	test_direct_github_spec(&spec, "github://owner/repo", 0, NULL, 0, 1,
 							upper_digest);
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC,
 					   "uppercase direct digest rejected");
@@ -880,7 +909,7 @@ static void test_github_validation(void)
 	bad_digest[10] = 'g';
 	test_direct_github_spec(&spec, "github://owner/repo", 0, NULL, 0, 1,
 							bad_digest);
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_SPEC, "non-hex direct digest rejected");
 
@@ -893,17 +922,16 @@ static void test_github_validation(void)
 	test_set_basic_fake();
 	for (size_t i = 0; i < sizeof(invalid_names) / sizeof(invalid_names[0]);
 		 i++) {
-		result.resolved_tag[0] = 'x';
+		test_set_stale_result(&result);
 		test_expect_github(test_install_at(&valid, invalid_names[i], &result,
 										   fun_package_default_ops(), NULL),
 						   FUN_PACKAGE_GITHUB_ERR_INVALID_NAME,
 						   "invalid name rejected");
-		test_check(result.resolved_tag[0] == '\0', "name failure clears result",
-				   "tag not cleared");
+		test_expect_result_cleared(&result, "name failure clears result");
 	}
 	char name256[257];
 	test_fill_repeat(name256, "a", 1, 256);
-	test_expect_github(test_install_at(&valid, name256, &result,
+	TEST_STALE_FAILURE(test_install_at(&valid, name256, &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_NAME,
 					   "overlong name rejected");
@@ -911,7 +939,7 @@ static void test_github_validation(void)
 	bad_utf8_name[0] = (char)0xC0;
 	bad_utf8_name[1] = (char)0xAF;
 	bad_utf8_name[2] = '\0';
-	test_expect_github(test_install_at(&valid, bad_utf8_name, &result,
+	TEST_STALE_FAILURE(test_install_at(&valid, bad_utf8_name, &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_NAME,
 					   "invalid UTF-8 name rejected");
@@ -927,19 +955,19 @@ static void test_github_validation(void)
 
 	/* Vendor slice path validation. */
 	test_direct_github_spec(&spec, "github://owner/repo", 0, NULL, 0, 0, NULL);
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		fun_package_install_github_at(&spec, "dep", &result, "", 0, &ops,
 									  fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_PATH, "empty vendor rejected");
 	char embedded_nul[7] = { 'v', 'e', 'n', '\0', 'd', 'o', 'r' };
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		fun_package_install_github_at(&spec, "dep", &result, embedded_nul, 6,
 									  &ops, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_PATH,
 		"vendor with embedded NUL rejected");
 	char long_vendor[4100];
 	test_fill_repeat(long_vendor, "v", 1, 4096);
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		fun_package_install_github_at(&spec, "dep", &result, long_vendor, 4096,
 									  &ops, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_PATH_TOO_LONG, "overlong vendor rejected");
@@ -954,6 +982,8 @@ static void test_github_transport_and_references(void)
 	test_build_basic_gzip(0, 0, 0, 0, g_basic_entries,
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	test_enter_case("work/gh_transport");
+	char digest_hex[65];
+	test_compute_digest_hex(g_gzip_buffer, g_gzip_length, digest_hex);
 	FunPackageGithubResult result;
 	FunPackageGithubLimits limits = fun_package_github_default_limits();
 
@@ -973,6 +1003,8 @@ static void test_github_transport_and_references(void)
 		"explicit tag archive endpoint", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, "v0.2.0"),
 			   "explicit tag reported", result.resolved_tag);
+	test_expect_archive_digest(
+		&result, digest_hex, "success without supplied digest reports digest");
 
 	/* Absent reference resolves latest via API and reports tag. */
 	test_parse_github_spec("github://owner/repo", &spec, "parse absent ref");
@@ -993,6 +1025,8 @@ static void test_github_transport_and_references(void)
 			   "latest archive uses resolved tag", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, "v0.2.0"),
 			   "latest resolved tag reported", result.resolved_tag);
+	test_expect_archive_digest(&result, digest_hex,
+							   "latest resolution reports archive digest");
 
 	/* Literal latest behaves like absent ref. */
 	test_parse_github_spec("github://owner/repo@latest", &spec,
@@ -1042,6 +1076,8 @@ static void test_github_transport_and_references(void)
 			   "commit path normalized lowercase", g_fake.archive_path);
 	test_check(result.resolved_tag[0] == '\0', "commit resolved tag empty",
 			   result.resolved_tag);
+	test_expect_archive_digest(&result, digest_hex,
+							   "commit archive reports empty tag and digest");
 	test_copy(commit_spec_text, "github://owner/repo@");
 	test_append(commit_spec_text, lower_commit);
 	test_parse_github_spec(commit_spec_text, &spec, "parse lowercase commit");
@@ -1159,7 +1195,7 @@ static void test_github_transport_and_references(void)
 		test_set_basic_fake();
 		g_fake.metadata_body = metadata_failures[i];
 		g_fake.metadata_length = test_strlen(metadata_failures[i]);
-		test_expect_github(test_install_at(&spec, "dep", &result,
+		TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 										   fun_package_default_ops(), NULL),
 						   FUN_PACKAGE_GITHUB_ERR_RELEASE_METADATA,
 						   "metadata failure rejected");
@@ -1175,7 +1211,7 @@ static void test_github_transport_and_references(void)
 	test_set_basic_fake();
 	g_fake.metadata_body = long_tag_json;
 	g_fake.metadata_length = test_strlen(long_tag_json);
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_RELEASE_METADATA,
 					   "overlong metadata tag rejected");
@@ -1185,14 +1221,13 @@ static void test_github_transport_and_references(void)
 	/* Metadata 404. */
 	test_set_basic_fake();
 	g_fake.metadata_status = 404;
-	test_copy(result.resolved_tag, "stale");
+	test_set_stale_result(&result);
 	test_expect_github(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_RELEASE_METADATA, "metadata 404 rejected");
 	test_check(g_fake.metadata_calls == 1 && g_fake.archive_calls == 0,
 			   "metadata 404 requests no archive", "archive requested");
-	test_check(result.resolved_tag[0] == '\0',
-			   "resolution failure clears resolved tag", result.resolved_tag);
+	test_expect_result_cleared(&result, "resolution failure clears result");
 
 	/* Retries: transient failures retried, exact bound, no retry on 404. */
 	test_parse_github_spec(commit_spec_text, &spec, "parse commit spec");
@@ -1205,7 +1240,7 @@ static void test_github_transport_and_references(void)
 			   "unexpected attempt count");
 	test_set_basic_fake();
 	g_fake.network_failures = 100;
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_NETWORK, "retry exhaustion fails network");
 	test_check(g_fake.attempts == FUN_PACKAGE_GITHUB_MAX_ATTEMPTS,
@@ -1214,7 +1249,7 @@ static void test_github_transport_and_references(void)
 	g_fake.archive_status = 404;
 	g_fake.archive_length = 0;
 	g_fake.archive_body = NULL;
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_DOWNLOAD, "archive 404 fails");
 	test_check(g_fake.attempts == 1, "non-200 archive response not retried",
@@ -1237,7 +1272,7 @@ static void test_github_transport_and_references(void)
 	g_fake.metadata_body = latest_json;
 	g_fake.metadata_length = metadata_len;
 	meta_limits.metadata_max_bytes = metadata_len - 1;
-	test_expect_github(test_install_at(&spec, "metacap", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "metacap", &result,
 									   fun_package_default_ops(), &meta_limits),
 					   FUN_PACKAGE_GITHUB_ERR_RELEASE_METADATA,
 					   "metadata over cap rejected");
@@ -1251,7 +1286,7 @@ static void test_github_transport_and_references(void)
 	/* Out-of-memory transport error propagates immediately. */
 	test_set_basic_fake();
 	g_fake.immediate_error = FUN_PACKAGE_GITHUB_ERR_OUT_OF_MEMORY;
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_OUT_OF_MEMORY, "transport OOM propagated");
 	test_check(g_fake.attempts == 1, "OOM not retried", "attempt count");
@@ -1318,6 +1353,8 @@ static void test_github_digest_and_decompression(void)
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_OK,
 					   "parsed uppercase digest installs");
+	test_expect_archive_digest(&result, digest_hex,
+							   "uppercase supplied digest reports lowercase");
 	test_expect_file_equals("vendor/parsed_digest/src/s.c", "src",
 							"parsed digest install extracted tree");
 
@@ -1329,7 +1366,7 @@ static void test_github_digest_and_decompression(void)
 							wrong_digest);
 	test_set_basic_fake();
 	small.compressed_max_bytes = g_gzip_length - 1;
-	test_expect_github(test_install_at(&spec, "capcheck", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "capcheck", &result,
 									   fun_package_default_ops(), &small),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_TOO_LARGE,
 					   "compressed cap checked before digest");
@@ -1342,15 +1379,14 @@ static void test_github_digest_and_decompression(void)
 	const unsigned char not_gzip[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
 	g_fake.archive_body = not_gzip;
 	g_fake.archive_length = sizeof(not_gzip);
-	test_copy(result.resolved_tag, "stale");
+	test_set_stale_result(&result);
 	test_expect_github(test_install_at(&spec, "mismatch", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_DIGEST_MISMATCH,
 					   "digest mismatch before archive parsing");
 	test_check(g_fake.archive_calls == 1, "archive requested once",
 			   "bad call count");
-	test_check(result.resolved_tag[0] == '\0',
-			   "verification failure clears resolved tag", result.resolved_tag);
+	test_expect_result_cleared(&result, "verification failure clears result");
 	test_expect_file_equals("vendor/mismatch/old.txt", "oldtree",
 							"existing destination preserved on mismatch");
 	test_expect_kind("vendor/mismatch/src/s.c", TEST_PATH_MISSING,
@@ -1382,7 +1418,7 @@ static void test_github_digest_and_decompression(void)
 	test_set_basic_fake();
 	g_fake.archive_body = not_gzip;
 	g_fake.archive_length = sizeof(not_gzip);
-	test_expect_github(test_install_at(&spec, "bad1", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "bad1", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID,
 					   "non-gzip archive rejected");
@@ -1392,14 +1428,14 @@ static void test_github_digest_and_decompression(void)
 	test_set_basic_fake();
 	g_fake.archive_body = bad_magic;
 	g_fake.archive_length = sizeof(bad_magic);
-	test_expect_github(test_install_at(&spec, "bad2", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "bad2", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID,
 					   "bad gzip magic rejected");
 	test_build_basic_gzip(0, 0, 1, 0, g_basic_entries,
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	test_set_basic_fake();
-	test_expect_github(test_install_at(&spec, "bad3", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "bad3", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID,
 					   "gzip CRC mismatch rejected");
@@ -1414,7 +1450,7 @@ static void test_github_digest_and_decompression(void)
 	test_set_basic_fake();
 	g_fake.archive_body = truncated_gzip;
 	g_fake.archive_length = truncated_length;
-	test_expect_github(test_install_at(&spec, "bad4", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "bad4", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID,
 					   "truncated gzip rejected");
@@ -1426,14 +1462,12 @@ static void test_github_digest_and_decompression(void)
 	/* Genuine over-cap (true ISIZE above cap). */
 	dlimits.decompressed_max_bytes = g_tar_length - 1;
 	test_set_basic_fake();
-	test_copy(result.resolved_tag, "stale");
+	test_set_stale_result(&result);
 	test_expect_github(test_install_at(&spec, "over1", &result,
 									   fun_package_default_ops(), &dlimits),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_TOO_LARGE,
 					   "genuine decompressed over-cap rejected");
-	test_check(result.resolved_tag[0] == '\0',
-			   "decompression failure clears resolved tag",
-			   result.resolved_tag);
+	test_expect_result_cleared(&result, "decompression failure clears result");
 	test_expect_kind("vendor/over1", TEST_PATH_MISSING,
 					 "over-cap creates no destination");
 	/* Hinted ISIZE above cap with actual output under cap. */
@@ -1441,7 +1475,7 @@ static void test_github_digest_and_decompression(void)
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	dlimits.decompressed_max_bytes = g_tar_length + 128;
 	test_set_basic_fake();
-	test_expect_github(test_install_at(&spec, "over2", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "over2", &result,
 									   fun_package_default_ops(), &dlimits),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_TOO_LARGE,
 					   "hinted ISIZE above cap rejected");
@@ -1450,7 +1484,7 @@ static void test_github_digest_and_decompression(void)
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	dlimits.decompressed_max_bytes = g_tar_length - 1;
 	test_set_basic_fake();
-	test_expect_github(test_install_at(&spec, "over3", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "over3", &result,
 									   fun_package_default_ops(), &dlimits),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_TOO_LARGE,
 					   "forged small ISIZE actual over-cap rejected");
@@ -1459,7 +1493,7 @@ static void test_github_digest_and_decompression(void)
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	dlimits.decompressed_max_bytes = g_tar_length + 256;
 	test_set_basic_fake();
-	test_expect_github(test_install_at(&spec, "bad5", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "bad5", &result,
 									   fun_package_default_ops(), &dlimits),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID,
 					   "forged small ISIZE under cap fails invalid");
@@ -1469,7 +1503,7 @@ static void test_github_digest_and_decompression(void)
 						  g_basic_entries,
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	test_set_basic_fake();
-	test_expect_github(test_install_at(&spec, "bad6", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "bad6", &result,
 									   fun_package_default_ops(), &dlimits),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID,
 					   "forged large ISIZE under cap fails invalid");
@@ -1486,7 +1520,7 @@ static void test_github_digest_and_decompression(void)
 	test_set_basic_fake();
 	g_fake.archive_body = tar_bad_gzip;
 	g_fake.archive_length = tar_bad_len;
-	test_expect_github(test_install_at(&spec, "bad7", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "bad7", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID,
 					   "malformed tar rejected");
@@ -1592,12 +1626,11 @@ static void test_github_extraction_and_staging(void)
 	};
 	test_build_basic_gzip(0, 0, 0, 0, traversal_selected, 2);
 	test_set_basic_fake();
-	test_copy(result.resolved_tag, "stale");
+	test_set_stale_result(&result);
 	test_expect_github(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_ARCHIVE_INVALID, "selected traversal rejected");
-	test_check(result.resolved_tag[0] == '\0',
-			   "extraction failure clears resolved tag", result.resolved_tag);
+	test_expect_result_cleared(&result, "extraction failure clears result");
 	test_expect_file_equals("vendor/dep/old.txt", "keep",
 							"old destination intact after traversal failure");
 	test_expect_kind("vendor/evil", TEST_PATH_MISSING,
@@ -1629,7 +1662,7 @@ static void test_github_extraction_and_staging(void)
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	test_write_text("vendor", "not a directory");
 	test_set_basic_fake();
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, fun_package_default_ops(), NULL),
 		FUN_PACKAGE_GITHUB_ERR_INVALID_DESTINATION, "vendor as file rejected");
 	test_expect_file_equals("vendor", "not a directory",
@@ -1639,7 +1672,7 @@ static void test_github_extraction_and_staging(void)
 			   "make vendor", "mkdir failed");
 	test_write_text("vendor/dep", "file destination");
 	test_set_basic_fake();
-	test_expect_github(test_install_at(&spec, "dep", &result,
+	TEST_STALE_FAILURE(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_INVALID_DESTINATION,
 					   "destination as file rejected");
@@ -1656,12 +1689,11 @@ static void test_github_extraction_and_staging(void)
 	g_fail_stage_to_dest = 1;
 	g_fail_backup_to_dest = 0;
 	test_set_basic_fake();
-	test_copy(result.resolved_tag, "stale");
+	test_set_stale_result(&result);
 	test_expect_github(test_install_at(&spec, "dep", &result, &custom_ops,
 									   NULL),
 					   FUN_PACKAGE_GITHUB_ERR_IO, "swap failure returns IO");
-	test_check(result.resolved_tag[0] == '\0',
-			   "swap failure clears resolved tag", result.resolved_tag);
+	test_expect_result_cleared(&result, "swap failure clears result");
 	g_fail_stage_to_dest = 0;
 	test_expect_file_equals("vendor/dep/old.txt", "oldtree",
 							"rollback restores old destination");
@@ -1675,7 +1707,7 @@ static void test_github_extraction_and_staging(void)
 	g_fail_stage_to_dest = 1;
 	g_fail_backup_to_dest = 1;
 	test_set_basic_fake();
-	test_expect_github(
+	TEST_STALE_FAILURE(
 		test_install_at(&spec, "dep", &result, &custom_ops, NULL),
 		FUN_PACKAGE_GITHUB_ERR_ROLLBACK_FAILED, "rollback failure reported");
 	g_fail_stage_to_dest = 0;
@@ -1723,12 +1755,11 @@ static void test_github_extraction_and_staging(void)
 						  sizeof(g_basic_entries) / sizeof(g_basic_entries[0]));
 	test_set_basic_fake();
 	g_fake.archive_status = 404;
-	test_copy(result.resolved_tag, "stale");
+	test_set_stale_result(&result);
 	test_expect_github(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
 					   FUN_PACKAGE_GITHUB_ERR_DOWNLOAD, "download fail");
-	test_check(result.resolved_tag[0] == '\0', "failure clears resolved tag",
-			   result.resolved_tag);
+	test_expect_result_cleared(&result, "download failure clears result");
 	test_group_end("GitHub extraction, staging, rollback, manifest");
 }
 

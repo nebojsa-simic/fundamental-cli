@@ -26,6 +26,7 @@
 #define LINUX_O_WRONLY 1
 #define LINUX_O_CREAT 0100
 #define LINUX_O_EXCL 0200
+#define LINUX_O_TRUNC 01000
 #define LINUX_O_NOFOLLOW 0400000
 #define LINUX_O_DIRECTORY 0200000
 
@@ -38,6 +39,7 @@
 #define LINUX_EINTR 4
 #define LINUX_EEXIST 17
 #define LINUX_ENOTDIR 20
+#define LINUX_EISDIR 21
 #define LINUX_EINVAL 22
 #define LINUX_ENAMETOOLONG 36
 #define LINUX_ENOSYS 38
@@ -780,6 +782,138 @@ FunPackageCopyError fun_package_arch_rename(const char *from,
 	if (err == LINUX_ENAMETOOLONG)
 		return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
 	return FUN_PACKAGE_COPY_ERR_IO;
+}
+
+static FunPackageCopyError linux_marker_path(const char *path, size_t length,
+											 char *out)
+{
+	if (path == NULL || length == 0)
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	for (size_t i = 0; i < length; i++) {
+		if (path[i] == '\0')
+			return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	}
+	return linux_copy_path(path, length, out);
+}
+
+FunPackageCopyError fun_package_arch_write_marker_file(const char *path,
+													   size_t path_length,
+													   const char *bytes,
+													   size_t bytes_length)
+{
+	if (bytes == NULL && bytes_length > 0)
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	char buffer[FUN_PACKAGE_PATH_MAX_BYTES];
+	FunPackageCopyError error = linux_marker_path(path, path_length, buffer);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	long fd = linux_syscall3(SYS_open, (long)buffer,
+							 LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_TRUNC |
+								 LINUX_O_NOFOLLOW,
+							 0644);
+	if (fd < 0) {
+		long err = -fd;
+		if (err == LINUX_ELOOP || err == LINUX_EISDIR)
+			return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+		if (err == LINUX_ENAMETOOLONG)
+			return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
+		return FUN_PACKAGE_COPY_ERR_IO;
+	}
+	struct linux_stat_t st;
+	if (linux_syscall2(SYS_fstat, fd, (long)&st) < 0) {
+		linux_syscall1(SYS_close, fd);
+		return FUN_PACKAGE_COPY_ERR_IO;
+	}
+	if ((st.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG) {
+		linux_syscall1(SYS_close, fd);
+		return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+	}
+	size_t offset = 0;
+	FunPackageCopyError write_error = FUN_PACKAGE_COPY_OK;
+	while (offset < bytes_length) {
+		long written;
+		do {
+			written = linux_syscall3(SYS_write, fd, (long)(bytes + offset),
+									 (long)(bytes_length - offset));
+		} while (written < 0 && -written == LINUX_EINTR);
+		if (written <= 0) {
+			write_error = FUN_PACKAGE_COPY_ERR_IO;
+			break;
+		}
+		offset += (size_t)written;
+	}
+	long close_ret = linux_syscall1(SYS_close, fd);
+	if (write_error != FUN_PACKAGE_COPY_OK)
+		return write_error;
+	if (close_ret < 0)
+		return FUN_PACKAGE_COPY_ERR_IO;
+	return FUN_PACKAGE_COPY_OK;
+}
+
+FunPackageCopyError
+fun_package_arch_read_marker_file(const char *path, size_t path_length,
+								  char *buffer, size_t capacity, size_t *length,
+								  FunPackageMarkerReadStatus *status)
+{
+	if (buffer == NULL || length == NULL || status == NULL || capacity == 0)
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	*length = 0;
+	*status = FUN_PACKAGE_MARKER_READ_UNREADABLE;
+	char open_path[FUN_PACKAGE_PATH_MAX_BYTES];
+	FunPackageCopyError error = linux_marker_path(path, path_length, open_path);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	long fd = linux_syscall3(SYS_open, (long)open_path,
+							 LINUX_O_RDONLY | LINUX_O_NOFOLLOW, 0);
+	if (fd < 0) {
+		long err = -fd;
+		if (err == LINUX_ENOENT || err == LINUX_ENOTDIR) {
+			*status = FUN_PACKAGE_MARKER_READ_MISSING;
+			return FUN_PACKAGE_COPY_OK;
+		}
+		if (err == LINUX_ENAMETOOLONG)
+			return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
+		return FUN_PACKAGE_COPY_OK;
+	}
+	struct linux_stat_t st;
+	if (linux_syscall2(SYS_fstat, fd, (long)&st) < 0) {
+		linux_syscall1(SYS_close, fd);
+		return FUN_PACKAGE_COPY_OK;
+	}
+	if ((st.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG) {
+		linux_syscall1(SYS_close, fd);
+		return FUN_PACKAGE_COPY_OK;
+	}
+	if (st.st_size < 0) {
+		linux_syscall1(SYS_close, fd);
+		return FUN_PACKAGE_COPY_OK;
+	}
+	if ((unsigned long long)st.st_size > (unsigned long long)capacity) {
+		linux_syscall1(SYS_close, fd);
+		*status = FUN_PACKAGE_MARKER_READ_TOO_LARGE;
+		return FUN_PACKAGE_COPY_OK;
+	}
+	size_t total = (size_t)st.st_size;
+	size_t offset = 0;
+	while (offset < total) {
+		long got;
+		do {
+			got = linux_syscall3(SYS_read, fd, (long)(buffer + offset),
+								 (long)(total - offset));
+		} while (got < 0 && -got == LINUX_EINTR);
+		if (got < 0) {
+			linux_syscall1(SYS_close, fd);
+			*length = 0;
+			return FUN_PACKAGE_COPY_OK;
+		}
+		if (got == 0)
+			break;
+		offset += (size_t)got;
+	}
+	linux_syscall1(SYS_close, fd);
+	*length = offset;
+	*status = FUN_PACKAGE_MARKER_READ_OK;
+	return FUN_PACKAGE_COPY_OK;
 }
 
 FunPackageCopyError fun_package_arch_same_directory(const char *a,

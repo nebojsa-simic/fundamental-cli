@@ -961,6 +961,185 @@ FunPackageCopyError fun_package_arch_remove_tree(const char *path,
 	return result;
 }
 
+FunPackageCopyError fun_package_arch_write_marker_file(const char *path,
+													   size_t path_length,
+													   const char *bytes,
+													   size_t bytes_length)
+{
+	if (path == NULL || path_length == 0 || (bytes == NULL && bytes_length > 0))
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	wchar_t *ext = NULL;
+	size_t ext_length = 0;
+	FunPackageCopyError error =
+		win_prepare_extended(path, path_length, &ext, &ext_length);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	SetLastError(0);
+	DWORD attrs = GetFileAttributesW(ext);
+	if (attrs != INVALID_FILE_ATTRIBUTES) {
+		if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+			(attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+			win_free_memory(ext);
+			return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+		}
+	} else {
+		DWORD last = GetLastError();
+		if (last == ERROR_FILENAME_EXCED_RANGE) {
+			win_free_memory(ext);
+			return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
+		}
+		if (last == ERROR_INVALID_NAME) {
+			win_free_memory(ext);
+			return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+		}
+	}
+	SetLastError(0);
+	HANDLE handle =
+		CreateFileW(ext, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
+					FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	if (handle == INVALID_HANDLE_VALUE) {
+		DWORD last = GetLastError();
+		win_free_memory(ext);
+		if (last == ERROR_FILENAME_EXCED_RANGE)
+			return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
+		if (last == ERROR_INVALID_NAME)
+			return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+		if (last == ERROR_ACCESS_DENIED)
+			return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+		return FUN_PACKAGE_COPY_ERR_IO;
+	}
+	win_free_memory(ext);
+	BY_HANDLE_FILE_INFORMATION information;
+	if (!GetFileInformationByHandle(handle, &information)) {
+		CloseHandle(handle);
+		return FUN_PACKAGE_COPY_ERR_IO;
+	}
+	if ((information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+		(information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+		CloseHandle(handle);
+		return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+	}
+	LARGE_INTEGER zero;
+	zero.QuadPart = 0;
+	if (!SetFilePointerEx(handle, zero, NULL, FILE_BEGIN) ||
+		!SetEndOfFile(handle)) {
+		CloseHandle(handle);
+		return FUN_PACKAGE_COPY_ERR_IO;
+	}
+	size_t offset = 0;
+	while (offset < bytes_length) {
+		DWORD chunk = bytes_length - offset > 0x1000000u ?
+						  0x1000000u :
+						  (DWORD)(bytes_length - offset);
+		DWORD written = 0;
+		SetLastError(0);
+		if (!WriteFile(handle, bytes + offset, chunk, &written, NULL) ||
+			written == 0) {
+			CloseHandle(handle);
+			return FUN_PACKAGE_COPY_ERR_IO;
+		}
+		offset += written;
+	}
+	if (!CloseHandle(handle))
+		return FUN_PACKAGE_COPY_ERR_IO;
+	return FUN_PACKAGE_COPY_OK;
+}
+
+FunPackageCopyError
+fun_package_arch_read_marker_file(const char *path, size_t path_length,
+								  char *buffer, size_t capacity, size_t *length,
+								  FunPackageMarkerReadStatus *status)
+{
+	if (path == NULL || path_length == 0 || buffer == NULL || length == NULL ||
+		status == NULL || capacity == 0)
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	*length = 0;
+	*status = FUN_PACKAGE_MARKER_READ_UNREADABLE;
+	wchar_t *ext = NULL;
+	size_t ext_length = 0;
+	FunPackageCopyError error =
+		win_prepare_extended(path, path_length, &ext, &ext_length);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	SetLastError(0);
+	DWORD attrs = GetFileAttributesW(ext);
+	if (attrs == INVALID_FILE_ATTRIBUTES) {
+		DWORD last = GetLastError();
+		win_free_memory(ext);
+		if (win_error_is_missing(last)) {
+			*status = FUN_PACKAGE_MARKER_READ_MISSING;
+			return FUN_PACKAGE_COPY_OK;
+		}
+		if (last == ERROR_FILENAME_EXCED_RANGE)
+			return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
+		if (last == ERROR_INVALID_NAME)
+			return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+		return FUN_PACKAGE_COPY_OK;
+	}
+	if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+		(attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+		win_free_memory(ext);
+		return FUN_PACKAGE_COPY_OK;
+	}
+	SetLastError(0);
+	HANDLE handle =
+		CreateFileW(ext, GENERIC_READ,
+					FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+					NULL, OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	if (handle == INVALID_HANDLE_VALUE) {
+		DWORD last = GetLastError();
+		win_free_memory(ext);
+		if (win_error_is_missing(last)) {
+			*status = FUN_PACKAGE_MARKER_READ_MISSING;
+			return FUN_PACKAGE_COPY_OK;
+		}
+		if (last == ERROR_FILENAME_EXCED_RANGE)
+			return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
+		if (last == ERROR_INVALID_NAME)
+			return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+		return FUN_PACKAGE_COPY_OK;
+	}
+	win_free_memory(ext);
+	BY_HANDLE_FILE_INFORMATION information;
+	if (!GetFileInformationByHandle(handle, &information) ||
+		(information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+		(information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+		CloseHandle(handle);
+		return FUN_PACKAGE_COPY_OK;
+	}
+	LARGE_INTEGER size;
+	if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0) {
+		CloseHandle(handle);
+		return FUN_PACKAGE_COPY_OK;
+	}
+	if ((unsigned long long)size.QuadPart > (unsigned long long)capacity) {
+		CloseHandle(handle);
+		*status = FUN_PACKAGE_MARKER_READ_TOO_LARGE;
+		return FUN_PACKAGE_COPY_OK;
+	}
+	size_t total = (size_t)size.QuadPart;
+	size_t offset = 0;
+	while (offset < total) {
+		DWORD chunk = total - offset > 0x1000000u ? 0x1000000u :
+													(DWORD)(total - offset);
+		DWORD got = 0;
+		SetLastError(0);
+		if (!ReadFile(handle, buffer + offset, chunk, &got, NULL)) {
+			CloseHandle(handle);
+			*length = 0;
+			return FUN_PACKAGE_COPY_OK;
+		}
+		if (got == 0)
+			break;
+		offset += got;
+	}
+	CloseHandle(handle);
+	*length = offset;
+	*status = FUN_PACKAGE_MARKER_READ_OK;
+	return FUN_PACKAGE_COPY_OK;
+}
+
 FunPackageCopyError fun_package_arch_same_directory(const char *a,
 													size_t a_length,
 													const char *b,

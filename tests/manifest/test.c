@@ -4068,6 +4068,357 @@ static void test_diagnostic_formatting(void)
 	}
 }
 
+static void test_validate_name_helper(void)
+{
+	{
+		TestFixture fixture = { 0 };
+		case_reset_text(&fixture, "name = Demo\n");
+		test_expect_error(fun_manifest_validate_name("my-lib"), FUN_MANIFEST_OK,
+						  "validate_name valid my-lib");
+		test_expect_error(fun_manifest_validate_name(".hidden"),
+						  FUN_MANIFEST_OK, "validate_name valid .hidden");
+		char name255[256];
+		(void)test_fill_bytes(name255, 255, (unsigned char)'a');
+		name255[255] = '\0';
+		test_expect_error(fun_manifest_validate_name(name255), FUN_MANIFEST_OK,
+						  "validate_name valid 255 bytes");
+		const char *invalid_names[] = {
+			"",			 ".fun-stage", "CON",	 "com1",   "bad/name",
+			"bad\\name", "a\x01b",	   "trail.", "trail ", "bad\xFF",
+			"a=b",		 ";dep",	   "#dep",	 " dep",   "dep ",
+		};
+		for (size_t i = 0; i < sizeof(invalid_names) / sizeof(invalid_names[0]);
+			 i++) {
+			test_expect_error(fun_manifest_validate_name(invalid_names[i]),
+							  FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME,
+							  "validate_name invalid rejected");
+		}
+		char name256[257];
+		(void)test_fill_bytes(name256, 256, (unsigned char)'a');
+		name256[256] = '\0';
+		test_expect_error(fun_manifest_validate_name(name256),
+						  FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME,
+						  "validate_name overlong rejected");
+		test_expect_error(fun_manifest_validate_name(NULL),
+						  FUN_MANIFEST_ERR_NULL_ARGUMENT,
+						  "validate_name NULL rejected");
+		test_expect_file_text("validate_name leaves manifest untouched",
+							  "name = Demo\n");
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		case_reset_text(&fixture, NULL);
+		test_expect_error(fun_manifest_validate_name(".hidden"),
+						  FUN_MANIFEST_OK,
+						  "validate_name works with no manifest file");
+		test_expect_absent("validate_name creates no manifest");
+		case_end(&fixture);
+	}
+}
+
+static bool test_unavailable_exe_dir(char *out_dir, size_t buf_size,
+									 void *context)
+{
+	(void)out_dir;
+	(void)buf_size;
+	(void)context;
+	return false;
+}
+
+static void test_precheck_add(void)
+{
+	FunManifestDiagnostic diagnostic;
+	{
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\n";
+		case_reset_text(&fixture, manifest);
+		(void)test_fill_bytes(&diagnostic, sizeof(diagnostic), 0x5A);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "github://owner/repo@v1", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_OK,
+						  "precheck valid add succeeds");
+		test_check(
+			diagnostic.error == FUN_MANIFEST_OK && diagnostic.line == 0 &&
+				!diagnostic.has_key && !diagnostic.has_value,
+			"precheck valid clears diagnostic", "diagnostic not cleared");
+		test_expect_file_text("precheck valid leaves manifest byte-identical",
+							  manifest);
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\n"
+							   "existing = https://host/repo\n";
+		case_reset_text(&fixture, manifest);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "existing", "https://host/other", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_DEPENDENCY_EXISTS,
+						  "precheck duplicate rejected");
+		test_expect_diag_name("precheck duplicate diagnostic", &diagnostic,
+							  FUN_MANIFEST_ERR_DEPENDENCY_EXISTS, 0, "existing",
+							  test_len("existing"));
+		test_expect_file_text("precheck duplicate leaves manifest unchanged",
+							  manifest);
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\n";
+		case_reset_text(&fixture, manifest);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "name", "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_NAME_IS_SETTING,
+						  "precheck setting name rejected");
+		test_expect_diag_name("precheck setting diagnostic", &diagnostic,
+							  FUN_MANIFEST_ERR_NAME_IS_SETTING, 0, "name",
+							  test_len("name"));
+		test_expect_file_text("precheck setting leaves manifest unchanged",
+							  manifest);
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\n";
+		case_reset_text(&fixture, manifest);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, ".fun-stage", "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME,
+						  "precheck invalid name rejected");
+		test_expect_diag_name("precheck invalid name diagnostic", &diagnostic,
+							  FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME, 0,
+							  ".fun-stage", test_len(".fun-stage"));
+		test_expect_file_text("precheck invalid name leaves manifest unchanged",
+							  manifest);
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\n";
+		case_reset_text(&fixture, manifest);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "local", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_INVALID_DEPENDENCY_SPEC,
+						  "precheck invalid spec rejected");
+		test_expect_diag_spec_error("precheck invalid spec diagnostic",
+									&diagnostic,
+									FUN_MANIFEST_ERR_INVALID_DEPENDENCY_SPEC,
+									"dep", "local",
+									FUN_DEP_SPEC_ERR_MISSING_SCHEME);
+		test_expect_file_text("precheck invalid spec leaves manifest unchanged",
+							  manifest);
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\n";
+		case_reset_text(&fixture, manifest);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "file:///opt/lib ", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_INVALID_DEPENDENCY_VALUE,
+						  "precheck unrepresentable spec rejected");
+		test_expect_diag_spec_error("precheck unrepresentable diagnostic",
+									&diagnostic,
+									FUN_MANIFEST_ERR_INVALID_DEPENDENCY_VALUE,
+									"dep", "file:///opt/lib ", FUN_DEP_SPEC_OK);
+		test_expect_file_text(
+			"precheck unrepresentable leaves manifest unchanged", manifest);
+		case_end(&fixture);
+	}
+	{
+		char spec[2100];
+		const char *prefix = "https://example.com/";
+		size_t prefix_length = test_len(prefix);
+		size_t path_length = 2030;
+		(void)fun_memory_copy((void *)prefix, spec, prefix_length);
+		(void)test_fill_bytes(spec + prefix_length, path_length,
+							  (unsigned char)'a');
+		spec[prefix_length + path_length] = '\0';
+		size_t expected_length = prefix_length + path_length;
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\n";
+		case_reset_text(&fixture, manifest);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", spec, &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_VALUE_TOO_LONG,
+						  "precheck overlong spec rejected");
+		test_expect_diag_value_overlong("precheck overlong spec diagnostic",
+										&diagnostic,
+										FUN_MANIFEST_ERR_VALUE_TOO_LONG, "dep",
+										expected_length);
+		test_expect_file_text("precheck overlong leaves manifest unchanged",
+							  manifest);
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		const char *manifest = "name = Demo\ndep = local\n";
+		case_reset_text(&fixture, manifest);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "newdep", "https://host/repo", &diagnostic);
+		test_check(error == FUN_MANIFEST_ERR_INVALID_DEPENDENCY_SPEC &&
+					   diagnostic.line == 2 &&
+					   test_streq(diagnostic.key, "dep") &&
+					   test_streq(diagnostic.value, "local"),
+				   "precheck invalid manifest rejected", "error mismatch");
+		test_expect_file_text("precheck invalid manifest leaves unchanged",
+							  manifest);
+		case_end(&fixture);
+	}
+	/* Target probe: missing, uncaptured, directory, regular file. */
+	{
+		TestFixture fixture = { 0 };
+		case_reset_text(&fixture, NULL);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_NOT_FOUND,
+						  "precheck missing target rejected");
+		test_expect_diag_plain("precheck missing target diagnostic",
+							   &diagnostic, FUN_MANIFEST_ERR_NOT_FOUND);
+		test_expect_absent("precheck missing target creates nothing");
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		FunConfigInitOps ops = { 0 };
+		ops.get_exe_dir = test_unavailable_exe_dir;
+		case_reset_seams();
+		test_check(test_platform_prepare_work() == TEST_STATUS_OK,
+				   "prepare uncaptured work dir", "prepare failed");
+		const char *sentinel = "sentinel bytes\n";
+		test_check(test_platform_write_file(TEST_MANIFEST_PATH, sentinel,
+											test_len(sentinel)) ==
+					   TEST_STATUS_OK,
+				   "write uncaptured sentinel", "write failed");
+		AsyncResult init =
+			fun_config_init_with_ops(&fixture.config, "fun", 0, NULL, ops);
+		test_check(init.status == ASYNC_COMPLETED, "init uncaptured config",
+				   "config init failed");
+		fixture.active = 1;
+		test_check(!fixture.config.ini_path_valid &&
+					   fixture.config.ini_path_buf[0] == '\0',
+				   "uncaptured config has no manifest path",
+				   "path unexpectedly captured");
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_NOT_FOUND,
+						  "precheck uncaptured target rejected");
+		test_expect_diag_plain("precheck uncaptured diagnostic", &diagnostic,
+							   FUN_MANIFEST_ERR_NOT_FOUND);
+		test_expect_file_text("precheck uncaptured leaves sentinel unchanged",
+							  sentinel);
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		case_reset_directory(&fixture);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_CONFIG_WRITE,
+						  "precheck directory target rejected");
+		test_expect_diag_plain("precheck directory target diagnostic",
+							   &diagnostic, FUN_MANIFEST_ERR_CONFIG_WRITE);
+		test_expect_directory("precheck directory target untouched");
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		test_check(test_platform_prepare_work() == TEST_STATUS_OK,
+				   "prepare link target work dir", "prepare failed");
+		test_check(test_platform_make_dir("work/link-target") == TEST_STATUS_OK,
+				   "create link target dir", "mkdir failed");
+		TestCreateResult link = test_platform_create_dir_link(
+			TEST_MANIFEST_PATH, "work/link-target");
+		if (link.status == TEST_STATUS_OK) {
+			test_check(fixture_init(&fixture), "init config for link target",
+					   "config init failed");
+			FunManifestError error = fun_manifest_precheck_add(
+				&fixture.config, "dep", "https://host/repo", &diagnostic);
+			test_expect_error(error, FUN_MANIFEST_ERR_NOT_FOUND,
+							  "precheck linked target rejected");
+			test_expect_diag_plain("precheck linked target diagnostic",
+								   &diagnostic, FUN_MANIFEST_ERR_NOT_FOUND);
+			int target_is_dir = 0;
+			test_platform_is_directory("work/link-target", &target_is_dir);
+			test_check(target_is_dir == 1,
+					   "precheck link target directory untouched",
+					   "target directory missing");
+			(void)test_platform_remove_tree(TEST_MANIFEST_PATH);
+			case_end(&fixture);
+		} else if (link.status == TEST_STATUS_SKIP) {
+			(void)test_platform_remove_tree("work/link-target");
+			(void)test_platform_cleanup_work();
+		} else {
+			test_check(0, "create directory link fixture", "helper failed");
+			(void)test_platform_cleanup_work();
+		}
+	}
+	/* Validation precedes the target probe. */
+	{
+		TestFixture fixture = { 0 };
+		case_reset_text(&fixture, NULL);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "local", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_INVALID_DEPENDENCY_SPEC,
+						  "missing target invalid spec precedence");
+		test_expect_diag_spec_error("missing target invalid spec diagnostic",
+									&diagnostic,
+									FUN_MANIFEST_ERR_INVALID_DEPENDENCY_SPEC,
+									"dep", "local",
+									FUN_DEP_SPEC_ERR_MISSING_SCHEME);
+		error = fun_manifest_precheck_add(&fixture.config, ".fun-stage",
+										  "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME,
+						  "missing target invalid name precedence");
+		test_expect_absent("missing target precedence creates nothing");
+		case_end(&fixture);
+	}
+	{
+		TestFixture fixture = { 0 };
+		case_reset_directory(&fixture);
+		FunManifestError error = fun_manifest_precheck_add(
+			&fixture.config, "dep", "local", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_INVALID_DEPENDENCY_SPEC,
+						  "directory target invalid spec precedence");
+		error = fun_manifest_precheck_add(&fixture.config, ".fun-stage",
+										  "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_INVALID_DEPENDENCY_NAME,
+						  "directory target invalid name precedence");
+		test_expect_directory("directory target precedence leaves directory");
+		case_end(&fixture);
+	}
+	/* NULL arguments with line-0 diagnostics and no file access. */
+	{
+		TestFixture fixture = { 0 };
+		case_reset_text(&fixture, NULL);
+		(void)test_fill_bytes(&diagnostic, sizeof(diagnostic), 0x5A);
+		FunManifestError error = fun_manifest_precheck_add(
+			NULL, "dep", "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_NULL_ARGUMENT,
+						  "precheck NULL config rejected");
+		test_expect_diag_plain("precheck NULL config diagnostic", &diagnostic,
+							   FUN_MANIFEST_ERR_NULL_ARGUMENT);
+		error = fun_manifest_precheck_add(&fixture.config, NULL,
+										  "https://host/repo", &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_NULL_ARGUMENT,
+						  "precheck NULL name rejected");
+		test_expect_diag_plain("precheck NULL name diagnostic", &diagnostic,
+							   FUN_MANIFEST_ERR_NULL_ARGUMENT);
+		error = fun_manifest_precheck_add(&fixture.config, "dep", NULL,
+										  &diagnostic);
+		test_expect_error(error, FUN_MANIFEST_ERR_NULL_ARGUMENT,
+						  "precheck NULL spec rejected");
+		test_expect_diag_plain("precheck NULL spec diagnostic", &diagnostic,
+							   FUN_MANIFEST_ERR_NULL_ARGUMENT);
+		error = fun_manifest_precheck_add(&fixture.config, "dep",
+										  "https://host/repo", NULL);
+		test_expect_error(error, FUN_MANIFEST_ERR_NOT_FOUND,
+						  "precheck NULL diagnostic allowed");
+		test_expect_absent("precheck NULL arguments create nothing");
+		case_end(&fixture);
+	}
+}
+
 int test_main(void)
 {
 	test_setting_keys();
@@ -4093,6 +4444,8 @@ int test_main(void)
 	test_diagnostics_clearing_and_null();
 	test_diagnostic_copy_boundaries();
 	test_diagnostic_formatting();
+	test_validate_name_helper();
+	test_precheck_add();
 	fun_console_write("Checks: ");
 	test_write_int(g_checks);
 	fun_console_write(", Failures: ");
