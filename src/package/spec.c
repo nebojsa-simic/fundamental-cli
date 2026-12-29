@@ -1,4 +1,5 @@
 #include "package/spec.h"
+#include "package/spec_internal.h"
 
 /* ─── Byte helpers (no C stdlib) ─────────────────────────────────── */
 /* Local loops operate on length-bounded slices and keep the module self-contained. */
@@ -133,9 +134,9 @@ static int spec_ref_is_latest(const char *ref, size_t length)
 	return length == 6 && spec_bytes_equal(ref, "latest", 6);
 }
 
-static int spec_reference_format_valid(const char *ref, size_t length)
+int fun_dep_spec_reference_format_valid(const char *ref, size_t length)
 {
-	if (length == 0)
+	if (ref == NULL || length == 0)
 		return 0;
 	if (ref[0] == '/' || ref[length - 1] == '/' || ref[length - 1] == '.')
 		return 0;
@@ -343,7 +344,7 @@ FunDepSpecError fun_dep_spec_parse(String input, FunDepSpec *out)
 			return FUN_DEP_SPEC_ERR_EMPTY_REFERENCE;
 		if (ref_length > 255)
 			return FUN_DEP_SPEC_ERR_OVERLONG_REFERENCE;
-		if (!spec_reference_format_valid(ref_start, ref_length))
+		if (!fun_dep_spec_reference_format_valid(ref_start, ref_length))
 			return FUN_DEP_SPEC_ERR_INVALID_REFERENCE;
 		if (scheme != FUN_DEP_SPEC_SCHEME_GITHUB &&
 			spec_ref_is_latest(ref_start, ref_length))

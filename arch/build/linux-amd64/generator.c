@@ -52,8 +52,10 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 	for (size_t i = 0; i < scan_result.isa_count; i++) {
 		if (!build_append(&ptr,
 						  "gcc -c --std=c17 -Os -fno-math-errno -I ."
-						  " -I include -I src -I vendor/fundamental/include ",
+						  " -I include -I src",
 						  buf_end) ||
+			!build_append_vendor_includes(&ptr, buf_end, scan_result) ||
+			!build_append(&ptr, " ", buf_end) ||
 			!build_append(&ptr, scan_result.isa_sources[i].flags, buf_end) ||
 			!build_append(&ptr, " ", buf_end) ||
 			!build_append(&ptr, scan_result.isa_sources[i].path, buf_end) ||
@@ -66,9 +68,10 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 	if (!build_append(&ptr,
 					  "gcc --std=c17 -Os -nostdlib -ffreestanding -fno-builtin "
 					  "-fno-exceptions -fno-unwind-tables"
-					  " -I . -I include -I src -I vendor/fundamental/include"
-					  " ",
+					  " -I . -I include -I src",
 					  buf_end) ||
+		!build_append_vendor_includes(&ptr, buf_end, scan_result) ||
+		!build_append(&ptr, " ", buf_end) ||
 		!build_append(&ptr, sources_buffer, buf_end))
 		return build_generation_error("Generated build script too large");
 

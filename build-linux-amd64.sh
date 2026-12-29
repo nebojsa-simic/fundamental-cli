@@ -47,6 +47,7 @@ gcc \
     src/fun/vendor.c \
     src/main.c \
     src/package/copy.c \
+    src/package/github.c \
     src/package/spec.c \
     src/test/discovery.c \
     src/test/module_map.c \

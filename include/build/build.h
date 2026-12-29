@@ -143,6 +143,7 @@ BuildExecutionResult build_execute_current(int verbose);
 
 #define MAX_SOURCE_FILES 256
 #define MAX_SOURCES_LENGTH 16384
+#define MAX_VENDOR_DEPS 32
 
 #define MAX_ISA_SOURCES 8
 
@@ -163,6 +164,8 @@ typedef struct {
 	size_t count;
 	IsaSource isa_sources[MAX_ISA_SOURCES];
 	size_t isa_count;
+	String vendor_includes[MAX_VENDOR_DEPS];
+	size_t vendor_count;
 	String link_flags;
 	String error_message;
 } SourceScanResult;

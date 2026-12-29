@@ -111,10 +111,11 @@ static FunPackageCopyError copy_validate_path_basic(const char *path,
 	return FUN_PACKAGE_COPY_OK;
 }
 
-static FunPackageCopyError copy_validate_path_with_ops(const FunPackageOps *ops,
-													   const char *path,
-													   size_t length)
+FunPackageCopyError fun_package_validate_path(const FunPackageOps *ops,
+											  const char *path, size_t length)
 {
+	if (ops == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
 	FunPackageCopyError error = copy_validate_path_basic(path, length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
@@ -167,7 +168,7 @@ static int copy_name_base_reserved(const char *name, size_t base_length)
 	return 0;
 }
 
-static FunPackageCopyError copy_validate_name(const char *name,
+FunPackageCopyError fun_package_validate_name(const char *name,
 											  size_t *out_length)
 {
 	if (name == NULL)
@@ -184,6 +185,10 @@ static FunPackageCopyError copy_validate_name(const char *name,
 		return FUN_PACKAGE_COPY_ERR_INVALID_NAME;
 	if ((length == 1 && name[0] == '.') ||
 		(length == 2 && name[0] == '.' && name[1] == '.'))
+		return FUN_PACKAGE_COPY_ERR_INVALID_NAME;
+	if (length >= 5 && name[0] == '.' && copy_ascii_lower(name[1]) == 'f' &&
+		copy_ascii_lower(name[2]) == 'u' && copy_ascii_lower(name[3]) == 'n' &&
+		name[4] == '-')
 		return FUN_PACKAGE_COPY_ERR_INVALID_NAME;
 	for (size_t i = 0; i < length; i++) {
 		unsigned char c = (unsigned char)name[i];
@@ -208,9 +213,11 @@ static FunPackageCopyError copy_validate_name(const char *name,
 
 /* ─── Path composition and candidate names ───────────────────────── */
 
-static FunPackageCopyError
-copy_compose_child(char *out, size_t *out_length, const char *parent,
-				   size_t parent_length, const char *child, size_t child_length)
+FunPackageCopyError fun_package_compose_child(char *out, size_t *out_length,
+											  const char *parent,
+											  size_t parent_length,
+											  const char *child,
+											  size_t child_length)
 {
 	int need_separator =
 		(parent_length > 0 && parent[parent_length - 1] != '/');
@@ -249,11 +256,17 @@ static void copy_hash_hex(uint64_t hash, char out[16])
 	}
 }
 
-static FunPackageCopyError
-copy_compose_candidate(char *out, size_t *out_length, const char *vendor,
-					   size_t vendor_length, const char *prefix,
-					   size_t prefix_length, const char hash_hex[16],
-					   unsigned index)
+void fun_package_name_hash_hex(const char *name, size_t name_length,
+							   char out[16])
+{
+	copy_hash_hex(copy_fnv1a64(name, name_length), out);
+}
+
+FunPackageCopyError
+fun_package_compose_candidate(char *out, size_t *out_length, const char *vendor,
+							  size_t vendor_length, const char *prefix,
+							  size_t prefix_length, const char hash_hex[16],
+							  unsigned index)
 {
 	unsigned index_digits = index < 10 ? 1u : 2u;
 	int need_separator =
@@ -419,30 +432,30 @@ static int copy_list_entry(const char *name, size_t name_length,
 	}
 	size_t source_child_length = 0;
 	size_t destination_child_length = 0;
-	FunPackageCopyError error = copy_compose_child(
+	FunPackageCopyError error = fun_package_compose_child(
 		context->source_child, &source_child_length, context->source_parent,
 		context->source_parent_length, name, name_length);
 	if (error != FUN_PACKAGE_COPY_OK) {
 		context->error = error;
 		return 1;
 	}
-	error = copy_compose_child(context->destination_child,
-							   &destination_child_length,
-							   context->destination_parent,
-							   context->destination_parent_length, name,
-							   name_length);
+	error = fun_package_compose_child(context->destination_child,
+									  &destination_child_length,
+									  context->destination_parent,
+									  context->destination_parent_length, name,
+									  name_length);
 	if (error != FUN_PACKAGE_COPY_OK) {
 		context->error = error;
 		return 1;
 	}
-	error = copy_validate_path_with_ops(context->ops, context->source_child,
-										source_child_length);
+	error = fun_package_validate_path(context->ops, context->source_child,
+									  source_child_length);
 	if (error != FUN_PACKAGE_COPY_OK) {
 		context->error = error;
 		return 1;
 	}
-	error = copy_validate_path_with_ops(
-		context->ops, context->destination_child, destination_child_length);
+	error = fun_package_validate_path(context->ops, context->destination_child,
+									  destination_child_length);
 	if (error != FUN_PACKAGE_COPY_OK) {
 		context->error = error;
 		return 1;
@@ -501,10 +514,10 @@ FunPackageCopyError fun_package_copy_tree_with_ops(const FunPackageOps *ops,
 	if (source == NULL || destination == NULL)
 		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
 	FunPackageCopyError error =
-		copy_validate_path_with_ops(ops, source, source_length);
+		fun_package_validate_path(ops, source, source_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
-	error = copy_validate_path_with_ops(ops, destination, destination_length);
+	error = fun_package_validate_path(ops, destination, destination_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
 	FunPackageEntryKind source_kind = FUN_PACKAGE_ENTRY_MISSING;
@@ -588,7 +601,7 @@ FunPackageCopyError fun_package_copy_tree_with_ops(const FunPackageOps *ops,
 
 /* ─── Staged installation and swap ───────────────────────────────── */
 
-static FunPackageCopyError copy_cleanup_vendor(const FunPackageOps *ops,
+FunPackageCopyError fun_package_cleanup_vendor(const FunPackageOps *ops,
 											   int vendor_created,
 											   const char *vendor,
 											   size_t vendor_length,
@@ -612,39 +625,38 @@ fun_package_swap_staged(const FunPackageOps *ops, const char *vendor,
 	if (ops == NULL || vendor == NULL || name == NULL || staging == NULL)
 		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
 	FunPackageCopyError error =
-		copy_validate_path_with_ops(ops, vendor, vendor_length);
+		fun_package_validate_path(ops, vendor, vendor_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
-	error = copy_validate_path_with_ops(ops, staging, staging_length);
+	error = fun_package_validate_path(ops, staging, staging_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
 	size_t name_length = 0;
-	error = copy_validate_name(name, &name_length);
+	error = fun_package_validate_name(name, &name_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
-	uint64_t hash = copy_fnv1a64(name, name_length);
 	char hash_hex[16];
-	copy_hash_hex(hash, hash_hex);
+	fun_package_name_hash_hex(name, name_length, hash_hex);
 
 	char destination[FUN_PACKAGE_PATH_MAX_BYTES];
 	size_t destination_length = 0;
-	error = copy_compose_child(destination, &destination_length, vendor,
-							   vendor_length, name, name_length);
+	error = fun_package_compose_child(destination, &destination_length, vendor,
+									  vendor_length, name, name_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
-	error = copy_validate_path_with_ops(ops, destination, destination_length);
+	error = fun_package_validate_path(ops, destination, destination_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
 	for (unsigned index = 0; index < FUN_PACKAGE_CANDIDATE_MAX_ATTEMPTS;
 		 index++) {
 		char backup[FUN_PACKAGE_PATH_MAX_BYTES];
 		size_t backup_length = 0;
-		error = copy_compose_candidate(backup, &backup_length, vendor,
-									   vendor_length, ".fun-backup-", 12,
-									   hash_hex, index);
+		error = fun_package_compose_candidate(backup, &backup_length, vendor,
+											  vendor_length, ".fun-backup-", 12,
+											  hash_hex, index);
 		if (error != FUN_PACKAGE_COPY_OK)
 			return error;
-		error = copy_validate_path_with_ops(ops, backup, backup_length);
+		error = fun_package_validate_path(ops, backup, backup_length);
 		if (error != FUN_PACKAGE_COPY_OK)
 			return error;
 	}
@@ -676,7 +688,7 @@ fun_package_swap_staged(const FunPackageOps *ops, const char *vendor,
 	FunPackageCopyError selection_error = FUN_PACKAGE_COPY_OK;
 	for (unsigned index = 0; index < FUN_PACKAGE_CANDIDATE_MAX_ATTEMPTS;
 		 index++) {
-		FunPackageCopyError compose = copy_compose_candidate(
+		FunPackageCopyError compose = fun_package_compose_candidate(
 			backup_path, &backup_length, vendor, vendor_length, ".fun-backup-",
 			12, hash_hex, index);
 		if (compose != FUN_PACKAGE_COPY_OK) {
@@ -729,6 +741,188 @@ fun_package_swap_staged(const FunPackageOps *ops, const char *vendor,
 	return FUN_PACKAGE_COPY_ERR_ROLLBACK_FAILED;
 }
 
+FunPackageCopyError fun_package_validate_install_paths(
+	const FunPackageOps *ops, const char *vendor, size_t vendor_length,
+	const char *name, char *destination_out, size_t *destination_length_out,
+	char hash_hex_out[16])
+{
+	if (ops == NULL || vendor == NULL || name == NULL ||
+		destination_out == NULL || destination_length_out == NULL ||
+		hash_hex_out == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
+	size_t name_length = 0;
+	FunPackageCopyError error = fun_package_validate_name(name, &name_length);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	error = fun_package_validate_path(ops, vendor, vendor_length);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	fun_package_name_hash_hex(name, name_length, hash_hex_out);
+	size_t destination_length = 0;
+	error = fun_package_compose_child(destination_out, &destination_length,
+									  vendor, vendor_length, name, name_length);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	error = fun_package_validate_path(ops, destination_out, destination_length);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	for (unsigned index = 0; index < FUN_PACKAGE_CANDIDATE_MAX_ATTEMPTS;
+		 index++) {
+		char candidate[FUN_PACKAGE_PATH_MAX_BYTES];
+		size_t candidate_length = 0;
+		error = fun_package_compose_candidate(candidate, &candidate_length,
+											  vendor, vendor_length,
+											  ".fun-stage-", 11, hash_hex_out,
+											  index);
+		if (error != FUN_PACKAGE_COPY_OK)
+			return error;
+		error = fun_package_validate_path(ops, candidate, candidate_length);
+		if (error != FUN_PACKAGE_COPY_OK)
+			return error;
+		error = fun_package_compose_candidate(candidate, &candidate_length,
+											  vendor, vendor_length,
+											  ".fun-backup-", 12, hash_hex_out,
+											  index);
+		if (error != FUN_PACKAGE_COPY_OK)
+			return error;
+		error = fun_package_validate_path(ops, candidate, candidate_length);
+		if (error != FUN_PACKAGE_COPY_OK)
+			return error;
+	}
+	*destination_length_out = destination_length;
+	return FUN_PACKAGE_COPY_OK;
+}
+
+FunPackageCopyError fun_package_entry_kind(const FunPackageOps *ops,
+										   const char *path, size_t length,
+										   FunPackageEntryKind *out)
+{
+	if (ops == NULL || path == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
+	if (ops->entry_kind == NULL)
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	return ops->entry_kind(path, length, out);
+}
+
+FunPackageCopyError fun_package_list_directory(const FunPackageOps *ops,
+											   const char *path, size_t length,
+											   FunPackageListCallback callback,
+											   void *context)
+{
+	if (ops == NULL || path == NULL || callback == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
+	if (ops->list_directory == NULL)
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	return ops->list_directory(path, length, callback, context);
+}
+
+FunPackageCopyError fun_package_check_vendor_destination(
+	const FunPackageOps *ops, const char *vendor, size_t vendor_length,
+	const char *destination, size_t destination_length,
+	FunPackageEntryKind *vendor_kind_out)
+{
+	if (ops == NULL || vendor == NULL || destination == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
+	FunPackageEntryKind vendor_kind = FUN_PACKAGE_ENTRY_MISSING;
+	FunPackageCopyError error =
+		fun_package_entry_kind(ops, vendor, vendor_length, &vendor_kind);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	if (vendor_kind != FUN_PACKAGE_ENTRY_MISSING &&
+		vendor_kind != FUN_PACKAGE_ENTRY_DIRECTORY)
+		return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+	FunPackageEntryKind destination_kind = FUN_PACKAGE_ENTRY_MISSING;
+	error = fun_package_entry_kind(ops, destination, destination_length,
+								   &destination_kind);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	if (destination_kind != FUN_PACKAGE_ENTRY_MISSING &&
+		destination_kind != FUN_PACKAGE_ENTRY_DIRECTORY)
+		return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+	if (vendor_kind_out != NULL)
+		*vendor_kind_out = vendor_kind;
+	return FUN_PACKAGE_COPY_OK;
+}
+
+FunPackageCopyError fun_package_ensure_vendor(const FunPackageOps *ops,
+											  const char *vendor,
+											  size_t vendor_length,
+											  FunPackageEntryKind vendor_kind,
+											  int *vendor_created_out)
+{
+	if (ops == NULL || vendor == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
+	if (vendor_created_out != NULL)
+		*vendor_created_out = 0;
+	if (vendor_kind == FUN_PACKAGE_ENTRY_DIRECTORY)
+		return FUN_PACKAGE_COPY_OK;
+	if (vendor_kind != FUN_PACKAGE_ENTRY_MISSING)
+		return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
+	if (ops->create_directory == NULL)
+		return FUN_PACKAGE_COPY_ERR_IO;
+	FunPackageCopyError creation = ops->create_directory(vendor, vendor_length);
+	if (creation == FUN_PACKAGE_COPY_OK) {
+		if (vendor_created_out != NULL)
+			*vendor_created_out = 1;
+		return FUN_PACKAGE_COPY_OK;
+	}
+	if (creation == FUN_PACKAGE_COPY_ERR_DESTINATION_EXISTS) {
+		FunPackageEntryKind recheck = FUN_PACKAGE_ENTRY_MISSING;
+		FunPackageCopyError recheck_error =
+			fun_package_entry_kind(ops, vendor, vendor_length, &recheck);
+		if (recheck_error != FUN_PACKAGE_COPY_OK ||
+			recheck != FUN_PACKAGE_ENTRY_DIRECTORY)
+			return FUN_PACKAGE_COPY_ERR_IO;
+		return FUN_PACKAGE_COPY_OK;
+	}
+	return FUN_PACKAGE_COPY_ERR_IO;
+}
+
+FunPackageCopyError
+fun_package_create_staging(const FunPackageOps *ops, const char *vendor,
+						   size_t vendor_length, const char hash_hex[16],
+						   char *staging_path, size_t *staging_length)
+{
+	if (ops == NULL || vendor == NULL || hash_hex == NULL ||
+		staging_path == NULL || staging_length == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
+	if (ops->create_directory == NULL)
+		return FUN_PACKAGE_COPY_ERR_IO;
+	for (unsigned index = 0; index < FUN_PACKAGE_CANDIDATE_MAX_ATTEMPTS;
+		 index++) {
+		char candidate[FUN_PACKAGE_PATH_MAX_BYTES];
+		size_t candidate_length = 0;
+		FunPackageCopyError compose = fun_package_compose_candidate(
+			candidate, &candidate_length, vendor, vendor_length, ".fun-stage-",
+			11, hash_hex, index);
+		if (compose != FUN_PACKAGE_COPY_OK)
+			return compose;
+		compose = fun_package_validate_path(ops, candidate, candidate_length);
+		if (compose != FUN_PACKAGE_COPY_OK)
+			return compose;
+		FunPackageEntryKind candidate_kind = FUN_PACKAGE_ENTRY_MISSING;
+		FunPackageCopyError kind_error = fun_package_entry_kind(
+			ops, candidate, candidate_length, &candidate_kind);
+		if (kind_error != FUN_PACKAGE_COPY_OK)
+			return kind_error;
+		if (candidate_kind != FUN_PACKAGE_ENTRY_MISSING)
+			continue;
+		FunPackageCopyError creation =
+			ops->create_directory(candidate, candidate_length);
+		if (creation == FUN_PACKAGE_COPY_OK) {
+			for (size_t i = 0; i < candidate_length; i++)
+				staging_path[i] = candidate[i];
+			staging_path[candidate_length] = '\0';
+			*staging_length = candidate_length;
+			return FUN_PACKAGE_COPY_OK;
+		}
+		if (creation == FUN_PACKAGE_COPY_ERR_DESTINATION_EXISTS)
+			continue;
+		return FUN_PACKAGE_COPY_ERR_IO;
+	}
+	return FUN_PACKAGE_COPY_ERR_IO;
+}
+
 FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 												const char *name,
 												const char *vendor,
@@ -754,53 +948,18 @@ FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 		return FUN_PACKAGE_COPY_ERR_INVALID_SPEC;
 	const char *raw_source = spec->source + 7;
 	FunPackageCopyError error =
-		copy_validate_path_basic(raw_source, raw_length);
-	if (error != FUN_PACKAGE_COPY_OK)
-		return error;
-	error = copy_validate_path_with_ops(ops, raw_source, raw_length);
-	if (error != FUN_PACKAGE_COPY_OK)
-		return error;
-	size_t name_length = 0;
-	error = copy_validate_name(name, &name_length);
-	if (error != FUN_PACKAGE_COPY_OK)
-		return error;
-	error = copy_validate_path_with_ops(ops, vendor, vendor_length);
+		fun_package_validate_path(ops, raw_source, raw_length);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
 
-	uint64_t hash = copy_fnv1a64(name, name_length);
 	char hash_hex[16];
-	copy_hash_hex(hash, hash_hex);
 	char destination[FUN_PACKAGE_PATH_MAX_BYTES];
 	size_t destination_length = 0;
-	error = copy_compose_child(destination, &destination_length, vendor,
-							   vendor_length, name, name_length);
+	error = fun_package_validate_install_paths(ops, vendor, vendor_length, name,
+											   destination, &destination_length,
+											   hash_hex);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
-	error = copy_validate_path_with_ops(ops, destination, destination_length);
-	if (error != FUN_PACKAGE_COPY_OK)
-		return error;
-	for (unsigned index = 0; index < FUN_PACKAGE_CANDIDATE_MAX_ATTEMPTS;
-		 index++) {
-		char candidate[FUN_PACKAGE_PATH_MAX_BYTES];
-		size_t candidate_length = 0;
-		error = copy_compose_candidate(candidate, &candidate_length, vendor,
-									   vendor_length, ".fun-stage-", 11,
-									   hash_hex, index);
-		if (error != FUN_PACKAGE_COPY_OK)
-			return error;
-		error = copy_validate_path_with_ops(ops, candidate, candidate_length);
-		if (error != FUN_PACKAGE_COPY_OK)
-			return error;
-		error = copy_compose_candidate(candidate, &candidate_length, vendor,
-									   vendor_length, ".fun-backup-", 12,
-									   hash_hex, index);
-		if (error != FUN_PACKAGE_COPY_OK)
-			return error;
-		error = copy_validate_path_with_ops(ops, candidate, candidate_length);
-		if (error != FUN_PACKAGE_COPY_OK)
-			return error;
-	}
 
 	FunPackageEntryKind source_kind = FUN_PACKAGE_ENTRY_MISSING;
 	error = ops->source_kind(raw_source, raw_length, &source_kind);
@@ -811,38 +970,18 @@ FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 		return error;
 
 	FunPackageEntryKind vendor_kind = FUN_PACKAGE_ENTRY_MISSING;
-	error = ops->entry_kind(vendor, vendor_length, &vendor_kind);
+	error = fun_package_check_vendor_destination(ops, vendor, vendor_length,
+												 destination,
+												 destination_length,
+												 &vendor_kind);
 	if (error != FUN_PACKAGE_COPY_OK)
 		return error;
-	if (vendor_kind != FUN_PACKAGE_ENTRY_MISSING &&
-		vendor_kind != FUN_PACKAGE_ENTRY_DIRECTORY)
-		return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
-	FunPackageEntryKind destination_kind = FUN_PACKAGE_ENTRY_MISSING;
-	error = ops->entry_kind(destination, destination_length, &destination_kind);
-	if (error != FUN_PACKAGE_COPY_OK)
-		return error;
-	if (destination_kind != FUN_PACKAGE_ENTRY_MISSING &&
-		destination_kind != FUN_PACKAGE_ENTRY_DIRECTORY)
-		return FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
 
 	int vendor_created = 0;
-	if (vendor_kind == FUN_PACKAGE_ENTRY_MISSING) {
-		FunPackageCopyError creation =
-			ops->create_directory(vendor, vendor_length);
-		if (creation == FUN_PACKAGE_COPY_OK) {
-			vendor_created = 1;
-		} else if (creation == FUN_PACKAGE_COPY_ERR_DESTINATION_EXISTS) {
-			FunPackageEntryKind recheck = FUN_PACKAGE_ENTRY_MISSING;
-			FunPackageCopyError recheck_error =
-				ops->entry_kind(vendor, vendor_length, &recheck);
-			if (recheck_error != FUN_PACKAGE_COPY_OK ||
-				recheck != FUN_PACKAGE_ENTRY_DIRECTORY)
-				return FUN_PACKAGE_COPY_ERR_IO;
-			vendor_created = 0;
-		} else {
-			return FUN_PACKAGE_COPY_ERR_IO;
-		}
-	}
+	error = fun_package_ensure_vendor(ops, vendor, vendor_length, vendor_kind,
+									  &vendor_created);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
 
 	char staging_path[FUN_PACKAGE_PATH_MAX_BYTES];
 	size_t staging_length = 0;
@@ -850,7 +989,7 @@ FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 	FunPackageCopyError staging_error = FUN_PACKAGE_COPY_ERR_IO;
 	for (unsigned index = 0; index < FUN_PACKAGE_CANDIDATE_MAX_ATTEMPTS;
 		 index++) {
-		FunPackageCopyError compose = copy_compose_candidate(
+		FunPackageCopyError compose = fun_package_compose_candidate(
 			staging_path, &staging_length, vendor, vendor_length, ".fun-stage-",
 			11, hash_hex, index);
 		if (compose != FUN_PACKAGE_COPY_OK) {
@@ -858,8 +997,8 @@ FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 			break;
 		}
 		FunPackageEntryKind candidate_kind = FUN_PACKAGE_ENTRY_MISSING;
-		FunPackageCopyError kind_error =
-			ops->entry_kind(staging_path, staging_length, &candidate_kind);
+		FunPackageCopyError kind_error = fun_package_entry_kind(
+			ops, staging_path, staging_length, &candidate_kind);
 		if (kind_error != FUN_PACKAGE_COPY_OK) {
 			staging_error = kind_error;
 			break;
@@ -882,20 +1021,21 @@ FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 		break;
 	}
 	if (!staged) {
-		FunPackageCopyError result = copy_cleanup_vendor(
+		FunPackageCopyError result = fun_package_cleanup_vendor(
 			ops, vendor_created, vendor, vendor_length, staging_error);
 		return result;
 	}
 
 	FunPackageEntryKind revalidation = FUN_PACKAGE_ENTRY_MISSING;
-	error = ops->entry_kind(destination, destination_length, &revalidation);
+	error = fun_package_entry_kind(ops, destination, destination_length,
+								   &revalidation);
 	if (error != FUN_PACKAGE_COPY_OK) {
 		FunPackageCopyError removal =
 			ops->remove_tree(staging_path, staging_length);
 		FunPackageCopyError result =
 			removal != FUN_PACKAGE_COPY_OK ? FUN_PACKAGE_COPY_ERR_IO : error;
-		return copy_cleanup_vendor(ops, vendor_created, vendor, vendor_length,
-								   result);
+		return fun_package_cleanup_vendor(ops, vendor_created, vendor,
+										  vendor_length, result);
 	}
 	if (revalidation != FUN_PACKAGE_ENTRY_MISSING &&
 		revalidation != FUN_PACKAGE_ENTRY_DIRECTORY) {
@@ -905,8 +1045,8 @@ FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 			removal != FUN_PACKAGE_COPY_OK ?
 				FUN_PACKAGE_COPY_ERR_IO :
 				FUN_PACKAGE_COPY_ERR_DESTINATION_INVALID;
-		return copy_cleanup_vendor(ops, vendor_created, vendor, vendor_length,
-								   result);
+		return fun_package_cleanup_vendor(ops, vendor_created, vendor,
+										  vendor_length, result);
 	}
 
 	FunPackageCopyError swap_error = fun_package_swap_staged(
@@ -917,8 +1057,8 @@ FunPackageCopyError fun_package_install_file_at(const FunDepSpec *spec,
 		if (swap_error != FUN_PACKAGE_COPY_ERR_ROLLBACK_FAILED &&
 			removal != FUN_PACKAGE_COPY_OK)
 			swap_error = FUN_PACKAGE_COPY_ERR_IO;
-		swap_error = copy_cleanup_vendor(ops, vendor_created, vendor,
-										 vendor_length, swap_error);
+		swap_error = fun_package_cleanup_vendor(ops, vendor_created, vendor,
+												vendor_length, swap_error);
 	}
 	return swap_error;
 }

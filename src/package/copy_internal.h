@@ -104,4 +104,93 @@ fun_package_swap_staged(const FunPackageOps *ops, const char *vendor,
 						size_t vendor_length, const char *name,
 						const char *staging, size_t staging_length);
 
+/* ─── Shared validation, path composition, and staged-install helpers ─── */
+
+/*
+ * Validate a dependency name with the shared rules (UTF-8, 1..255 bytes,
+ * safe path component on both platforms, Windows reserved names rejected,
+ * and the reserved `.fun-` prefix rejected ASCII case-insensitively).
+ */
+FunPackageCopyError fun_package_validate_name(const char *name,
+											  size_t *out_length);
+
+/* Validate a length-delimited raw path: basic checks plus ops->validate_path. */
+FunPackageCopyError fun_package_validate_path(const FunPackageOps *ops,
+											  const char *path, size_t length);
+
+/* Compose `<parent>/<child>` into `out` (NUL-terminated). */
+FunPackageCopyError fun_package_compose_child(char *out, size_t *out_length,
+											  const char *parent,
+											  size_t parent_length,
+											  const char *child,
+											  size_t child_length);
+
+/* Compute the 16-hex-digit FNV-1a hash used for staging/backup names. */
+void fun_package_name_hash_hex(const char *name, size_t name_length,
+							   char out[16]);
+
+/* Compose `<vendor>/<prefix><hash_hex>-<index>` into `out`. */
+FunPackageCopyError
+fun_package_compose_candidate(char *out, size_t *out_length, const char *vendor,
+							  size_t vendor_length, const char *prefix,
+							  size_t prefix_length, const char hash_hex[16],
+							  unsigned index);
+
+/*
+ * Validate vendor path, vendor/<name> destination, and all 64 staging and
+ * backup candidate paths. On success writes the composed destination and the
+ * name hash used for staging/backup candidates.
+ */
+FunPackageCopyError fun_package_validate_install_paths(
+	const FunPackageOps *ops, const char *vendor, size_t vendor_length,
+	const char *name, char *destination_out, size_t *destination_length_out,
+	char hash_hex_out[16]);
+
+/*
+ * Check that vendor (if present) and destination (if present) are real
+ * directories. Returns DESTINATION_INVALID for any other kind. On success
+ * stores the observed vendor kind in *vendor_kind_out when non-NULL.
+ */
+FunPackageCopyError fun_package_check_vendor_destination(
+	const FunPackageOps *ops, const char *vendor, size_t vendor_length,
+	const char *destination, size_t destination_length,
+	FunPackageEntryKind *vendor_kind_out);
+
+/*
+ * Ensure vendor exists as a real directory given its already-checked kind,
+ * creating it exclusively when missing. Sets *vendor_created_out to 1 only
+ * when this call created it. Rechecks a DESTINATION_EXISTS creation race and
+ * maps non-directory/error results to IO.
+ */
+FunPackageCopyError fun_package_ensure_vendor(const FunPackageOps *ops,
+											  const char *vendor,
+											  size_t vendor_length,
+											  FunPackageEntryKind vendor_kind,
+											  int *vendor_created_out);
+
+/*
+ * Select a free `.fun-stage-<hash>-<n>` candidate (0..63) and create its
+ * directory exclusively. Exhaustion or creation failure returns IO.
+ */
+FunPackageCopyError
+fun_package_create_staging(const FunPackageOps *ops, const char *vendor,
+						   size_t vendor_length, const char hash_hex[16],
+						   char *staging_path, size_t *staging_length);
+
+/* Clean up a vendor directory created by the installer when empty. */
+FunPackageCopyError fun_package_cleanup_vendor(const FunPackageOps *ops,
+											   int vendor_created,
+											   const char *vendor,
+											   size_t vendor_length,
+											   FunPackageCopyError result);
+
+/* Reparse/symlink-aware package ops wrappers. */
+FunPackageCopyError fun_package_entry_kind(const FunPackageOps *ops,
+										   const char *path, size_t length,
+										   FunPackageEntryKind *out);
+FunPackageCopyError fun_package_list_directory(const FunPackageOps *ops,
+											   const char *path, size_t length,
+											   FunPackageListCallback callback,
+											   void *context);
+
 #endif

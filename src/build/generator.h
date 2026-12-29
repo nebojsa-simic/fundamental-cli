@@ -58,6 +58,13 @@ int build_sources_string(SourceScanResult scan_result, char *buffer,
 int build_append(char **ptr, const char *s, char *buf_end);
 
 /**
+ * Append " -I <vendor include path>" for every scanned vendor dependency in
+ * scan order. Returns 1 on success, 0 on overflow without valid output.
+ */
+int build_append_vendor_includes(char **ptr, char *buf_end,
+								 SourceScanResult scan_result);
+
+/**
  * Write script content to file, overwriting if it exists.
  */
 BuildGenerationResult build_write_script(const char *script_path,

@@ -636,10 +636,12 @@ static void test_name_validation(void)
 				FUN_PACKAGE_COPY_ERR_INVALID_NAME, "256-byte name rejected");
 
 	const char *invalid_names[] = {
-		"",		".",		"..",		"a/b",	   "a\\b",	 "a:b", "C:foo",
-		"a<b",	"a>b",		"a:b",		"a\"b",	   "a|b",	 "a?b", "a*b",
-		"bad.", "bad ",		"CON",		"con.txt", "PRN",	 "AUX", "NUL",
-		"COM1", "com9.log", "LPT9.log", "CONIN$",  "CONOUT$"
+		"",		   ".",		   "..",		   "a/b",		"a\\b",
+		"a:b",	   "C:foo",	   "a<b",		   "a>b",		"a:b",
+		"a\"b",	   "a|b",	   "a?b",		   "a*b",		"bad.",
+		"bad ",	   "CON",	   "con.txt",	   "PRN",		"AUX",
+		"NUL",	   "COM1",	   "com9.log",	   "LPT9.log",	"CONIN$",
+		"CONOUT$", ".fun-lib", ".fun-stage-x", ".Fun-test", ".FUN-test"
 	};
 	for (size_t i = 0; i < sizeof(invalid_names) / sizeof(invalid_names[0]);
 		 i++) {

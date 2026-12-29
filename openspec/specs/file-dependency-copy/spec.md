@@ -195,7 +195,7 @@ A reusable copy-tree operation SHALL copy a validated source directory to a dest
 - **THEN** the operation fails with the overlap error, removes the created destination directory, and leaves the source tree unchanged
 
 ### Requirement: Dependency name validation
-Names SHALL be validated before any filesystem change. Names SHALL be valid UTF-8, 1 to 255 bytes, and one safe path component on both platforms: reject `.`, `..`, separators, embedded control bytes 0x01-0x1F and 0x7F, Windows-forbidden `<>:"|?*`, trailing dot or space, and Windows reserved device names. Invalid UTF-8 SHALL fail with the invalid-name error on both platforms; valid names are stored verbatim without decoding or case folding.
+Names SHALL be validated before any filesystem change. Names SHALL be valid UTF-8, 1 to 255 bytes and one safe path component on both platforms: reject `.`, `..`, separators, embedded control bytes 0x01-0x1F, 0x7F, Windows-forbidden `<>:"|?*`, trailing dot or space, and Windows reserved device names; `.fun-` names ignoring ASCII case are reserved and rejected. Invalid UTF-8 SHALL fail with the invalid-name error on both platforms; valid names are stored verbatim without decoding or case folding.
 
 #### Scenario: Empty or dot names rejected
 - **WHEN** the dependency name is empty, `.`, or `..`
@@ -228,6 +228,10 @@ Names SHALL be validated before any filesystem change. Names SHALL be valid UTF-
 #### Scenario: Overlong name rejected
 - **WHEN** the dependency name is 256 bytes or longer
 - **THEN** the operation fails with the invalid-name error
+
+#### Scenario: Reserved .fun- prefix rejected
+- **WHEN** the dependency name starts with `.fun-` in any ASCII letter case, such as `.fun-lib`, `.fun-stage-x`, or `.Fun-test`
+- **THEN** the operation fails with the invalid-name error on both Windows and Linux and makes no filesystem changes, while `.hidden` remains valid
 
 ### Requirement: File dependency specification handling
 The installer SHALL accept a parsed `FunDepSpec` and NUL-terminated name. It SHALL accept only file transport/scheme, derive the raw path by removing exactly the leading `file://` from the full source slice without decoding or normalization, ignore any digest without verification, and do no network/git/archive work. NULL direct pointers SHALL fail with null-argument, malformed spec fields with invalid-specification, and invalid raw paths with invalid-path.
