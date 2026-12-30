@@ -584,6 +584,28 @@ static void test_compute_digest_hex(const unsigned char *data, size_t length,
 	out[64] = '\0';
 }
 
+static void test_sha256_known_answer_vectors(void)
+{
+	test_group_begin();
+	char hex[65];
+	test_compute_digest_hex((const unsigned char *)"", 0, hex);
+	test_check(test_streq(hex, "e3b0c44298fc1c149afbf4c8996fb924"
+							   "27ae41e4649b934ca495991b7852b855"),
+			   "SHA-256 empty message vector", hex);
+	const char *abc = "abc";
+	test_compute_digest_hex((const unsigned char *)abc, 3, hex);
+	test_check(test_streq(hex, "ba7816bf8f01cfea414140de5dae2223"
+							   "b00361a396177a9cb410ff61f20015ad"),
+			   "SHA-256 abc message vector", hex);
+	const char *two_block =
+		"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+	test_compute_digest_hex((const unsigned char *)two_block, 56, hex);
+	test_check(test_streq(hex, "248d6a61d20638b8e5c026930c3e6039"
+							   "a33ce45964ff2167f6ecedd419db06c1"),
+			   "SHA-256 56-byte multi-block vector", hex);
+	test_group_end("SHA-256 known-answer vectors");
+}
+
 static void test_set_stale_result(FunPackageGithubResult *result)
 {
 	test_copy(result->resolved_tag, "stale");
@@ -2376,6 +2398,7 @@ int test_main(void)
 			   "get initial cwd", "get_cwd failed");
 	test_check(test_platform_prepare_work() == TEST_STATUS_OK,
 			   "prepare work dir", "prepare_work failed");
+	test_sha256_known_answer_vectors();
 	test_github_messages_and_format_error();
 	test_github_validation();
 	test_github_transport_and_references();

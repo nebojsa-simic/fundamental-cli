@@ -85,6 +85,52 @@ assert_absent() {
     fi
 }
 
+assert_no_staging() {
+    if [ -e vendor ]; then
+        if find vendor -name '.fun-*' ! -name '.fun-installed' -print -quit | grep -q .; then
+            fail "$1"
+        fi
+    fi
+}
+
+snapshot_save() {
+    TAG="$1"
+    rm -rf "snapshot-$TAG.ini" "snapshot-$TAG.ini.absent" "snapshot-$TAG-vendor" "snapshot-$TAG.vendor.absent"
+    if [ -e fun.ini ]; then
+        cp fun.ini "snapshot-$TAG.ini"
+    else
+        : > "snapshot-$TAG.ini.absent"
+    fi
+    if [ -d vendor ]; then
+        cp -a vendor "snapshot-$TAG-vendor"
+    else
+        : > "snapshot-$TAG.vendor.absent"
+    fi
+}
+
+snapshot_compare() {
+    TAG="$1"
+    if [ -e "snapshot-$TAG.ini.absent" ]; then
+        [ -e fun.ini ] && return 1
+    else
+        [ -e fun.ini ] || return 1
+        cmp -s fun.ini "snapshot-$TAG.ini" || return 1
+    fi
+    if [ -e "snapshot-$TAG.vendor.absent" ]; then
+        [ -e vendor ] && return 1
+        return 0
+    fi
+    [ -d vendor ] || return 1
+    before="$(cd "snapshot-$TAG-vendor" && find . -type f | sort)"
+    after="$(cd vendor && find . -type f | sort)"
+    [ "$before" = "$after" ] || return 1
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        cmp -s "snapshot-$TAG-vendor/$rel" "vendor/$rel" || return 1
+    done <<< "$before"
+    return 0
+}
+
 if [ ! -f "$FUN_SRC" ]; then
     echo "[FAIL] missing built binary $FUN_SRC"
     exit 1
@@ -302,6 +348,223 @@ assert_no_pattern out.txt "Project initialized successfully!" "init sentinel no 
 assert_no_pattern out.txt "Next steps:" "init sentinel no next steps"
 assert_equal fun.ini fixture-sentinel.ini "init sentinel manifest untouched"
 pass "init invalid cpu preserves absent/sentinel manifest"
+
+# --- Acceptance: CRLF, invalid values, legacy local, spaces, snapshots -
+{
+    printf 'name = my-project\r\n'
+    printf 'version = 0.1.0\r\n'
+    printf 'description = My fundamental CLI app\r\n'
+    printf 'entry = src/main.c\r\n'
+    printf 'output = app.exe\r\n'
+    printf 'standard = -nostdlib\r\n'
+    printf 'flags = -fno-builtin -fno-exceptions\r\n'
+    printf 'cpu = avx512\r\n'
+    printf '\r\n'
+    printf '; dependencies\r\n'
+} > fixture-crlf-removed.ini
+cp fixture-crlf-removed.ini fixture-crlf.ini
+printf 'shared = file://shared\r\n' >> fixture-crlf.ini
+
+cp fixture-empty.ini fixture-invalid.ini
+printf 'good = file://shared\n' >> fixture-invalid.ini
+printf 'bad = not-a-spec\n' >> fixture-invalid.ini
+
+cp fixture-empty.ini fixture-legacy.ini
+printf 'localdep = local\n' >> fixture-legacy.ini
+
+printf '%s' 'file://shared' > expected-shared.marker
+printf 'shared\tfile\t-\tinstalled\n' > expected-list-one.txt
+
+# Snapshot helper self-check (must run before real failure assertions)
+rm -rf vendor
+cp fixture-empty.ini fun.ini
+snapshot_save snap-self-absent
+if ! snapshot_compare snap-self-absent; then
+    fail "snapshot self-check absent compare failed"
+fi
+mkdir -p vendor/selfcheck
+printf '%s' 'payload' > vendor/selfcheck/payload.txt
+printf '%s' 'marker' > vendor/selfcheck/.fun-installed
+if snapshot_compare snap-self-absent; then
+    fail "snapshot helper did not detect created vendor directory"
+fi
+snapshot_save snap-self-present
+if ! snapshot_compare snap-self-present; then
+    fail "snapshot self-check present compare failed"
+fi
+printf '%s' 'changed' > vendor/selfcheck/.fun-installed
+if snapshot_compare snap-self-present; then
+    fail "snapshot helper did not detect changed marker"
+fi
+rm -rf vendor
+pass "snapshot helper self-check detects changes and missing vendor"
+
+# --- (a) explicit CRLF manifest fixtures -------------------------------
+rm -rf vendor
+cp fixture-crlf-removed.ini fun.ini
+run_case 0 add file://shared
+assert_line out.txt "Added shared = file://shared" "CRLF add stdout"
+assert_empty err.txt "CRLF add stderr empty"
+assert_equal fun.ini fixture-crlf.ini "CRLF add manifest bytes"
+assert_equal shared/lib.c vendor/shared/lib.c "CRLF add copied tree"
+assert_equal vendor/shared/.fun-installed expected-shared.marker "CRLF add marker bytes"
+
+rm -rf vendor
+run_case 0 install
+assert_line out.txt "Installed shared" "CRLF install stdout"
+assert_empty err.txt "CRLF install stderr empty"
+assert_equal fun.ini fixture-crlf.ini "CRLF install manifest bytes"
+assert_equal shared/lib.c vendor/shared/lib.c "CRLF install copied tree"
+assert_equal vendor/shared/.fun-installed expected-shared.marker "CRLF install marker bytes"
+
+run_case 0 list
+assert_equal out.txt expected-list-one.txt "CRLF list output bytes"
+assert_empty err.txt "CRLF list stderr empty"
+assert_equal fun.ini fixture-crlf.ini "CRLF list manifest bytes"
+
+run_case 0 remove shared
+assert_line out.txt "Removed shared" "CRLF remove stdout"
+assert_empty err.txt "CRLF remove stderr empty"
+assert_equal fun.ini fixture-crlf-removed.ini "CRLF remove manifest bytes"
+assert_absent vendor/shared "CRLF remove did not remove vendor"
+pass "CRLF manifest fixtures preserve exact bytes across add/install/list/remove"
+
+# --- (b) line-numbered invalid dependency value ------------------------
+rm -rf vendor
+mkdir -p vendor/keep
+printf '%s' 'sentinel' > vendor/keep/payload.txt
+cp fixture-invalid.ini fun.ini
+snapshot_save caseb
+run_case 1 install
+assert_empty out.txt "invalid dependency install stdout empty"
+assert_line err.txt "fun.ini:12: Manifest dependency value is not a valid dependency specification: key 'bad': value 'not-a-spec': Dependency specification is missing a URL scheme" "invalid dependency install exact stderr"
+if ! snapshot_compare caseb; then
+    fail "invalid dependency install changed manifest or vendor"
+fi
+assert_no_staging "invalid dependency install left staging"
+run_case 1 list
+assert_empty out.txt "invalid dependency list stdout empty"
+assert_line err.txt "fun.ini:12: Manifest dependency value is not a valid dependency specification: key 'bad': value 'not-a-spec': Dependency specification is missing a URL scheme" "invalid dependency list exact stderr"
+if ! snapshot_compare caseb; then
+    fail "invalid dependency list changed manifest or vendor"
+fi
+assert_no_staging "invalid dependency list left staging"
+pass "invalid dependency value reports exact line-numbered diagnostic and preserves state"
+
+# --- (c) legacy bare local rejection ------------------------------------
+cp fixture-legacy.ini fun.ini
+snapshot_save casec
+run_case 1 install
+assert_empty out.txt "legacy local install stdout empty"
+assert_line err.txt "fun.ini:11: Manifest dependency value is not a valid dependency specification: key 'localdep': value 'local': Dependency specification is missing a URL scheme" "legacy local install exact stderr"
+if ! snapshot_compare casec; then
+    fail "legacy local install changed manifest or vendor"
+fi
+run_case 1 list
+assert_empty out.txt "legacy local list stdout empty"
+assert_line err.txt "fun.ini:11: Manifest dependency value is not a valid dependency specification: key 'localdep': value 'local': Dependency specification is missing a URL scheme" "legacy local list exact stderr"
+if ! snapshot_compare casec; then
+    fail "legacy local list changed manifest or vendor"
+fi
+run_case 1 add local
+assert_empty out.txt "add local stdout empty"
+assert_line err.txt "Error: invalid dependency specification: Dependency specification is missing a URL scheme" "add local exact stderr"
+if ! snapshot_compare casec; then
+    fail "add local changed manifest or vendor"
+fi
+assert_no_staging "legacy local rejection left staging"
+pass "legacy local rejection reports exact diagnostics and preserves state"
+
+# --- (d) spaces in file paths ------------------------------------------
+rm -rf "dir with space" vendor src
+mkdir -p "dir with space/shared" src
+printf 'int spaced;\n' > "dir with space/shared/lib.c"
+cp fixture-empty.ini fun.ini
+printf 'int mainCRTStartup(void){return 0;}\nvoid _start(void){}\n' > src/main.c
+cp fixture-empty.ini expected-spaced-add.ini
+printf 'shared = file://dir with space/shared\n' >> expected-spaced-add.ini
+printf '%s' 'file://dir with space/shared' > expected-spaced.marker
+
+run_case 0 add "file://dir with space/shared"
+assert_line out.txt "Added shared = file://dir with space/shared" "spaced add stdout"
+assert_empty err.txt "spaced add stderr empty"
+assert_equal fun.ini expected-spaced-add.ini "spaced add manifest bytes"
+assert_equal "dir with space/shared/lib.c" vendor/shared/lib.c "spaced add copied tree"
+assert_equal vendor/shared/.fun-installed expected-spaced.marker "spaced add marker bytes"
+
+rm -rf vendor
+run_case 0 install
+assert_line out.txt "Installed shared" "spaced install stdout"
+assert_empty err.txt "spaced install stderr empty"
+assert_equal fun.ini expected-spaced-add.ini "spaced install manifest bytes"
+assert_equal "dir with space/shared/lib.c" vendor/shared/lib.c "spaced install copied tree"
+assert_equal vendor/shared/.fun-installed expected-spaced.marker "spaced install marker bytes"
+
+run_case 0 list
+assert_equal out.txt expected-list-one.txt "spaced list output bytes"
+assert_empty err.txt "spaced list stderr empty"
+
+run_case 0 build
+assert_exists build-linux-amd64.sh "spaced build script missing"
+assert_contains build-linux-amd64.sh "-I vendor/shared/include" "spaced build script include path"
+assert_equal fun.ini expected-spaced-add.ini "spaced build changed manifest"
+assert_equal vendor/shared/.fun-installed expected-spaced.marker "spaced build changed marker"
+
+run_case 0 remove shared
+assert_line out.txt "Removed shared" "spaced remove stdout"
+assert_empty err.txt "spaced remove stderr empty"
+assert_equal fun.ini fixture-empty.ini "spaced remove manifest bytes"
+assert_absent vendor/shared "spaced remove did not remove vendor dir"
+pass "spaces in file paths work through add/install/list/build/remove"
+
+# --- (e) failure-path preservation -------------------------------------
+rm -rf vendor
+cp fixture-empty.ini fun.ini
+snapshot_save casee-add
+run_case 1 add file://missing-dir/shared
+assert_empty out.txt "missing source add stdout empty"
+if ! snapshot_compare casee-add; then
+    fail "missing source add changed manifest or vendor"
+fi
+assert_no_staging "missing source add left staging"
+assert_absent vendor "missing source add created vendor"
+
+run_case 1 add not-a-spec
+assert_empty out.txt "invalid spec add stdout empty"
+if ! snapshot_compare casee-add; then
+    fail "invalid spec add changed manifest or vendor"
+fi
+assert_no_staging "invalid spec add left staging"
+
+rm -rf vendor
+cp fixture-empty.ini fun.ini
+printf 'good = file://shared\n' >> fun.ini
+run_case 0 install
+assert_line out.txt "Installed good" "seed valid dependency stdout"
+assert_equal vendor/good/.fun-installed expected-shared.marker "seed valid dependency marker"
+printf 'bad = file://missing-dir/other\n' >> fun.ini
+snapshot_save casee-install
+run_case 1 install
+if ! snapshot_compare casee-install; then
+    fail "failing install changed manifest or vendor"
+fi
+assert_no_staging "failing install left staging"
+assert_equal vendor/good/.fun-installed expected-shared.marker "failing install changed valid marker"
+assert_absent vendor/bad "failing install created missing-source vendor"
+
+rm -rf vendor
+mkdir -p vendor/keep
+printf '%s' 'sentinel' > vendor/keep/payload.txt
+cp fixture-invalid.ini fun.ini
+snapshot_save casee-remove
+run_case 1 remove good
+assert_empty out.txt "invalid manifest remove stdout empty"
+assert_line err.txt "fun.ini:12: Manifest dependency value is not a valid dependency specification: key 'bad': value 'not-a-spec': Dependency specification is missing a URL scheme" "invalid manifest remove exact stderr"
+if ! snapshot_compare casee-remove; then
+    fail "failing remove changed manifest or vendor"
+fi
+assert_no_staging "failing remove left staging"
+pass "failure paths preserve manifest and recursive vendor tree"
 
 # --- Focused build integration -----------------------------------------
 BUILD_DIR="$WORK/build-project"

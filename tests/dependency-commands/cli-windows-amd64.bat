@@ -246,6 +246,286 @@ call :assert_equal fun.ini fixture-sentinel.ini "init sentinel manifest untouche
 echo [PASS] init invalid cpu preserves absent/sentinel manifest
 set /a PASS+=1
 
+REM --- Acceptance: CRLF, invalid values, legacy local, spaces, snapshots -
+copy /Y fixture-empty.ini fixture-crlf-removed.ini >nul
+copy /Y fixture-crlf-removed.ini fixture-crlf.ini >nul
+echo shared = file://shared>>fixture-crlf.ini
+
+copy /Y fixture-empty.ini fixture-invalid.ini >nul
+echo good = file://shared>>fixture-invalid.ini
+echo bad = not-a-spec>>fixture-invalid.ini
+
+copy /Y fixture-empty.ini fixture-legacy.ini >nul
+echo localdep = local>>fixture-legacy.ini
+
+powershell -NoProfile -Command "[IO.File]::WriteAllText('expected-shared.marker','file://shared')" || goto :fail
+powershell -NoProfile -Command "[IO.File]::WriteAllText('expected-list-one.txt', ('shared' + [char]9 + 'file' + [char]9 + '-' + [char]9 + 'installed' + [char]10))" || goto :fail
+
+REM Snapshot helper self-check (must run before real failure assertions)
+if exist vendor rmdir /s /q vendor
+copy /Y fixture-empty.ini fun.ini >nul
+call :snapshot_save snap-self-absent
+if errorlevel 1 (
+    set FAIL_MSG=snapshot self-check save absent failed
+    goto :fail
+)
+call :snapshot_compare snap-self-absent
+if errorlevel 1 (
+    set FAIL_MSG=snapshot self-check absent compare failed
+    goto :fail
+)
+mkdir vendor\selfcheck >nul 2>nul
+powershell -NoProfile -Command "[IO.File]::WriteAllText('vendor\selfcheck\payload.txt','payload')" || goto :fail
+powershell -NoProfile -Command "[IO.File]::WriteAllText('vendor\selfcheck\.fun-installed','marker')" || goto :fail
+call :snapshot_compare snap-self-absent
+if not errorlevel 1 (
+    set FAIL_MSG=snapshot helper did not detect created vendor directory
+    goto :fail
+)
+call :snapshot_save snap-self-present
+if errorlevel 1 (
+    set FAIL_MSG=snapshot self-check save present failed
+    goto :fail
+)
+call :snapshot_compare snap-self-present
+if errorlevel 1 (
+    set FAIL_MSG=snapshot self-check present compare failed
+    goto :fail
+)
+powershell -NoProfile -Command "[IO.File]::WriteAllText('vendor\selfcheck\.fun-installed','changed')" || goto :fail
+call :snapshot_compare snap-self-present
+if not errorlevel 1 (
+    set FAIL_MSG=snapshot helper did not detect changed marker
+    goto :fail
+)
+if exist vendor rmdir /s /q vendor
+echo [PASS] snapshot helper self-check detects changes and missing vendor
+set /a PASS+=1
+
+REM --- (a) explicit CRLF manifest fixtures -------------------------------
+if exist vendor rmdir /s /q vendor
+copy /Y fixture-crlf-removed.ini fun.ini >nul
+call :run_expect 0 add file://shared
+set "EXPECTED=Added shared = file://shared"
+call :assert_out out.txt "CRLF add stdout" 
+call :assert_empty err.txt "CRLF add stderr empty"
+call :assert_equal fun.ini fixture-crlf.ini "CRLF add manifest bytes"
+call :assert_equal shared\lib.c vendor\shared\lib.c "CRLF add copied tree"
+call :assert_equal vendor\shared\.fun-installed expected-shared.marker "CRLF add marker bytes"
+
+if exist vendor rmdir /s /q vendor
+call :run_expect 0 install
+set "EXPECTED=Installed shared"
+call :assert_out out.txt "CRLF install stdout"
+call :assert_empty err.txt "CRLF install stderr empty"
+call :assert_equal fun.ini fixture-crlf.ini "CRLF install manifest bytes"
+call :assert_equal shared\lib.c vendor\shared\lib.c "CRLF install copied tree"
+call :assert_equal vendor\shared\.fun-installed expected-shared.marker "CRLF install marker bytes"
+
+call :run_expect 0 list
+call :assert_equal out.txt expected-list-one.txt "CRLF list output bytes"
+call :assert_empty err.txt "CRLF list stderr empty"
+call :assert_equal fun.ini fixture-crlf.ini "CRLF list manifest bytes"
+
+call :run_expect 0 remove shared
+set "EXPECTED=Removed shared"
+call :assert_out out.txt "CRLF remove stdout"
+call :assert_empty err.txt "CRLF remove stderr empty"
+call :assert_equal fun.ini fixture-crlf-removed.ini "CRLF remove manifest bytes"
+call :assert_absent vendor\shared "CRLF remove did not remove vendor"
+echo [PASS] CRLF manifest fixtures preserve exact bytes across add/install/list/remove
+set /a PASS+=1
+
+REM --- (b) line-numbered invalid dependency value ------------------------
+if exist vendor rmdir /s /q vendor
+mkdir vendor\keep >nul 2>nul
+powershell -NoProfile -Command "[IO.File]::WriteAllText('vendor\keep\payload.txt','sentinel')" || goto :fail
+copy /Y fixture-invalid.ini fun.ini >nul
+call :snapshot_save caseb
+if errorlevel 1 (
+    set FAIL_MSG=invalid dependency snapshot save failed
+    goto :fail
+)
+call :run_expect 1 install
+call :assert_empty out.txt "invalid dependency install stdout empty"
+set "EXPECTED=fun.ini:12: Manifest dependency value is not a valid dependency specification: key 'bad': value 'not-a-spec': Dependency specification is missing a URL scheme"
+call :assert_out err.txt "invalid dependency install exact stderr"
+call :snapshot_compare caseb
+if errorlevel 1 (
+    set FAIL_MSG=invalid dependency install changed manifest or vendor
+    goto :fail
+)
+call :assert_no_staging "invalid dependency install left staging"
+call :run_expect 1 list
+call :assert_empty out.txt "invalid dependency list stdout empty"
+call :assert_out err.txt "invalid dependency list exact stderr"
+call :snapshot_compare caseb
+if errorlevel 1 (
+    set FAIL_MSG=invalid dependency list changed manifest or vendor
+    goto :fail
+)
+call :assert_no_staging "invalid dependency list left staging"
+echo [PASS] invalid dependency value reports exact line-numbered diagnostic and preserves state
+set /a PASS+=1
+
+REM --- (c) legacy bare local rejection ------------------------------------
+copy /Y fixture-legacy.ini fun.ini >nul
+call :snapshot_save casec
+if errorlevel 1 (
+    set FAIL_MSG=legacy local snapshot save failed
+    goto :fail
+)
+call :run_expect 1 install
+call :assert_empty out.txt "legacy local install stdout empty"
+set "EXPECTED=fun.ini:11: Manifest dependency value is not a valid dependency specification: key 'localdep': value 'local': Dependency specification is missing a URL scheme"
+call :assert_out err.txt "legacy local install exact stderr"
+call :snapshot_compare casec
+if errorlevel 1 (
+    set FAIL_MSG=legacy local install changed manifest or vendor
+    goto :fail
+)
+call :run_expect 1 list
+call :assert_empty out.txt "legacy local list stdout empty"
+call :assert_out err.txt "legacy local list exact stderr"
+call :snapshot_compare casec
+if errorlevel 1 (
+    set FAIL_MSG=legacy local list changed manifest or vendor
+    goto :fail
+)
+call :run_expect 1 add local
+call :assert_empty out.txt "add local stdout empty"
+set "EXPECTED=Error: invalid dependency specification: Dependency specification is missing a URL scheme"
+call :assert_out err.txt "add local exact stderr"
+call :snapshot_compare casec
+if errorlevel 1 (
+    set FAIL_MSG=add local changed manifest or vendor
+    goto :fail
+)
+call :assert_no_staging "legacy local rejection left staging"
+echo [PASS] legacy local rejection reports exact diagnostics and preserves state
+set /a PASS+=1
+
+REM --- (d) spaces in file paths ------------------------------------------
+if exist "dir with space" rmdir /s /q "dir with space"
+mkdir "dir with space\shared" >nul 2>nul
+powershell -NoProfile -Command "[IO.File]::WriteAllText('dir with space\shared\lib.c','int spaced;' + [char]10)" || goto :fail
+if exist vendor rmdir /s /q vendor
+if exist src rmdir /s /q src
+mkdir src >nul 2>nul
+copy /Y fixture-empty.ini fun.ini >nul
+powershell -NoProfile -Command "[IO.File]::WriteAllText('src\main.c','int mainCRTStartup(void){return 0;}' + [char]10 + 'void _start(void){}' + [char]10)" || goto :fail
+copy /Y fixture-empty.ini expected-spaced-add.ini >nul
+echo shared = file://dir with space/shared>>expected-spaced-add.ini
+powershell -NoProfile -Command "[IO.File]::WriteAllText('expected-spaced.marker','file://dir with space/shared')" || goto :fail
+
+call :run_expect 0 add "file://dir with space/shared"
+set "EXPECTED=Added shared = file://dir with space/shared"
+call :assert_out out.txt "spaced add stdout"
+call :assert_empty err.txt "spaced add stderr empty"
+call :assert_equal fun.ini expected-spaced-add.ini "spaced add manifest bytes"
+call :assert_equal "dir with space\shared\lib.c" "vendor\shared\lib.c" "spaced add copied tree"
+call :assert_equal "vendor\shared\.fun-installed" expected-spaced.marker "spaced add marker bytes"
+
+if exist vendor rmdir /s /q vendor
+call :run_expect 0 install
+set "EXPECTED=Installed shared"
+call :assert_out out.txt "spaced install stdout"
+call :assert_empty err.txt "spaced install stderr empty"
+call :assert_equal fun.ini expected-spaced-add.ini "spaced install manifest bytes"
+call :assert_equal "dir with space\shared\lib.c" "vendor\shared\lib.c" "spaced install copied tree"
+call :assert_equal "vendor\shared\.fun-installed" expected-spaced.marker "spaced install marker bytes"
+
+call :run_expect 0 list
+call :assert_equal out.txt expected-list-one.txt "spaced list output bytes"
+call :assert_empty err.txt "spaced list stderr empty"
+
+call :run_expect 0 build
+call :assert_exists build-windows-amd64.bat "spaced build script missing"
+call :assert_contains build-windows-amd64.bat "-I vendor/shared/include" "spaced build script include path"
+call :assert_equal fun.ini expected-spaced-add.ini "spaced build changed manifest"
+call :assert_equal "vendor\shared\.fun-installed" expected-spaced.marker "spaced build changed marker"
+
+call :run_expect 0 remove shared
+set "EXPECTED=Removed shared"
+call :assert_out out.txt "spaced remove stdout"
+call :assert_empty err.txt "spaced remove stderr empty"
+call :assert_equal fun.ini fixture-empty.ini "spaced remove manifest bytes"
+call :assert_absent vendor\shared "spaced remove did not remove vendor dir"
+echo [PASS] spaces in file paths work through add/install/list/build/remove
+set /a PASS+=1
+
+REM --- (e) failure-path preservation -------------------------------------
+if exist vendor rmdir /s /q vendor
+copy /Y fixture-empty.ini fun.ini >nul
+call :snapshot_save casee-add
+if errorlevel 1 (
+    set FAIL_MSG=failure preservation add snapshot save failed
+    goto :fail
+)
+call :run_expect 1 add file://missing-dir/shared
+call :assert_empty out.txt "missing source add stdout empty"
+call :snapshot_compare casee-add
+if errorlevel 1 (
+    set FAIL_MSG=missing source add changed manifest or vendor
+    goto :fail
+)
+call :assert_no_staging "missing source add left staging"
+call :assert_absent vendor "missing source add created vendor"
+
+call :run_expect 1 add not-a-spec
+call :assert_empty out.txt "invalid spec add stdout empty"
+call :snapshot_compare casee-add
+if errorlevel 1 (
+    set FAIL_MSG=invalid spec add changed manifest or vendor
+    goto :fail
+)
+call :assert_no_staging "invalid spec add left staging"
+
+if exist vendor rmdir /s /q vendor
+copy /Y fixture-empty.ini fun.ini >nul
+echo good = file://shared>>fun.ini
+call :run_expect 0 install
+set "EXPECTED=Installed good"
+call :assert_out out.txt "seed valid dependency stdout"
+call :assert_equal "vendor\good\.fun-installed" expected-shared.marker "seed valid dependency marker"
+echo bad = file://missing-dir/other>>fun.ini
+call :snapshot_save casee-install
+if errorlevel 1 (
+    set FAIL_MSG=failure preservation install snapshot save failed
+    goto :fail
+)
+call :run_expect 1 install
+call :snapshot_compare casee-install
+if errorlevel 1 (
+    set FAIL_MSG=failing install changed manifest or vendor
+    goto :fail
+)
+call :assert_no_staging "failing install left staging"
+call :assert_equal "vendor\good\.fun-installed" expected-shared.marker "failing install changed valid marker"
+call :assert_absent vendor\bad "failing install created missing-source vendor"
+
+if exist vendor rmdir /s /q vendor
+mkdir vendor\keep >nul 2>nul
+powershell -NoProfile -Command "[IO.File]::WriteAllText('vendor\keep\payload.txt','sentinel')" || goto :fail
+copy /Y fixture-invalid.ini fun.ini >nul
+call :snapshot_save casee-remove
+if errorlevel 1 (
+    set FAIL_MSG=failure preservation remove snapshot save failed
+    goto :fail
+)
+call :run_expect 1 remove good
+call :assert_empty out.txt "invalid manifest remove stdout empty"
+set "EXPECTED=fun.ini:12: Manifest dependency value is not a valid dependency specification: key 'bad': value 'not-a-spec': Dependency specification is missing a URL scheme"
+call :assert_out err.txt "invalid manifest remove exact stderr"
+call :snapshot_compare casee-remove
+if errorlevel 1 (
+    set FAIL_MSG=failing remove changed manifest or vendor
+    goto :fail
+)
+call :assert_no_staging "failing remove left staging"
+echo [PASS] failure paths preserve manifest and recursive vendor tree
+set /a PASS+=1
+
 REM --- Focused build integration -----------------------------------------
 set BUILD_DIR=%WORK%\build-project
 mkdir "%BUILD_DIR%\src"
@@ -359,6 +639,51 @@ if exist "%~1" (
     set FAIL_MSG=%~2 - unexpected %~1
     goto :fail
 )
+exit /b 0
+
+:assert_no_staging
+powershell -NoProfile -Command "if (Test-Path -LiteralPath 'vendor') { $bad=@(Get-ChildItem -LiteralPath 'vendor' -Recurse -Force | Where-Object { $_.Name -like '.fun-*' -and $_.Name -ne '.fun-installed' }); if ($bad.Count -gt 0) { exit 1 } }" >nul 2>nul
+if errorlevel 1 (
+    set FAIL_MSG=%~1
+    goto :fail
+)
+exit /b 0
+
+:snapshot_save
+set TAG=%~1
+if exist "snapshot-%TAG%.ini" del /q "snapshot-%TAG%.ini"
+if exist "snapshot-%TAG%.ini.absent" del /q "snapshot-%TAG%.ini.absent"
+if exist "snapshot-%TAG%-vendor" rmdir /s /q "snapshot-%TAG%-vendor"
+if exist "snapshot-%TAG%.vendor.absent" del /q "snapshot-%TAG%.vendor.absent"
+if exist fun.ini (
+    copy /Y fun.ini "snapshot-%TAG%.ini" >nul
+) else (
+    echo absent>"snapshot-%TAG%.ini.absent"
+)
+if exist vendor (
+    xcopy /E /I /Y /Q /H vendor "snapshot-%TAG%-vendor" >nul
+    if errorlevel 1 exit /b 1
+) else (
+    echo absent>"snapshot-%TAG%.vendor.absent"
+)
+exit /b 0
+
+:snapshot_compare
+set TAG=%~1
+if exist "snapshot-%TAG%.ini.absent" (
+    if exist fun.ini exit /b 1
+) else (
+    if not exist fun.ini exit /b 1
+    fc /b fun.ini "snapshot-%TAG%.ini" >nul 2>nul
+    if errorlevel 1 exit /b 1
+)
+if exist "snapshot-%TAG%.vendor.absent" (
+    if exist vendor exit /b 1
+    exit /b 0
+)
+if not exist vendor exit /b 1
+powershell -NoProfile -Command "$b='snapshot-%TAG%-vendor'; $a='vendor'; $bp=(Resolve-Path -LiteralPath $b).Path; $ap=(Resolve-Path -LiteralPath $a).Path; $bf=@(Get-ChildItem -LiteralPath $b -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($bp.Length+1) } | Sort-Object); $af=@(Get-ChildItem -LiteralPath $a -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($ap.Length+1) } | Sort-Object); if ($bf.Count -ne $af.Count) { exit 1 }; for ($i=0; $i -lt $bf.Count; $i++) { if ($bf[$i] -cne $af[$i]) { exit 1 } }; foreach ($rel in $bf) { $x=[IO.File]::ReadAllBytes((Join-Path $bp $rel)); $y=[IO.File]::ReadAllBytes((Join-Path $ap $rel)); if ($x.Length -ne $y.Length) { exit 1 }; for ($j=0; $j -lt $x.Length; $j++) { if ($x[$j] -ne $y[$j]) { exit 1 } } }" >nul 2>nul
+if errorlevel 1 exit /b 1
 exit /b 0
 
 :fail
