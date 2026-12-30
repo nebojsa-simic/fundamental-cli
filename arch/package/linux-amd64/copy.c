@@ -13,6 +13,7 @@
 #define SYS_close 3
 #define SYS_fstat 5
 #define SYS_lstat 6
+#define SYS_rename 82
 #define SYS_mkdir 83
 #define SYS_rmdir 84
 #define SYS_unlink 87
@@ -774,10 +775,34 @@ FunPackageCopyError fun_package_arch_rename(const char *from,
 	long ret = linux_syscall5(SYS_renameat2, LINUX_AT_FDCWD, (long)from_buffer,
 							  LINUX_AT_FDCWD, (long)to_buffer,
 							  LINUX_RENAME_NOREPLACE);
+	if (ret != 0) {
+		long err = -ret;
+		if (err == LINUX_EINVAL || err == LINUX_ENOSYS ||
+			err == LINUX_EOPNOTSUPP) {
+			/*
+			 * Filesystems such as 9p/drvfs, NFS, and some FUSE mounts do
+			 * not support RENAME_NOREPLACE. Preserve no-replace semantics
+			 * by checking the destination before falling back to rename.
+			 */
+			struct linux_stat_t st;
+			long stat_ret = linux_lstat(to_buffer, &st);
+			if (stat_ret == 0)
+				return FUN_PACKAGE_COPY_ERR_DESTINATION_EXISTS;
+			if (stat_ret < 0) {
+				long stat_err = -stat_ret;
+				if (stat_err == LINUX_ENAMETOOLONG)
+					return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
+				if (stat_err != LINUX_ENOENT && stat_err != LINUX_ENOTDIR)
+					return FUN_PACKAGE_COPY_ERR_IO;
+			}
+			ret =
+				linux_syscall2(SYS_rename, (long)from_buffer, (long)to_buffer);
+		}
+	}
 	if (ret == 0)
 		return FUN_PACKAGE_COPY_OK;
 	long err = -ret;
-	if (err == LINUX_EEXIST)
+	if (err == LINUX_EEXIST || err == LINUX_ENOTEMPTY)
 		return FUN_PACKAGE_COPY_ERR_DESTINATION_EXISTS;
 	if (err == LINUX_ENAMETOOLONG)
 		return FUN_PACKAGE_COPY_ERR_PATH_TOO_LONG;
