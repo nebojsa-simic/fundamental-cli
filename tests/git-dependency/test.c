@@ -1114,10 +1114,6 @@ static void test_git_schemes_and_raw_paths(void)
 		test_platform_colon_backslash_raw_path_expectation();
 	for (size_t i = 0;
 		 i < sizeof(raw_source_texts) / sizeof(raw_source_texts[0]); i++) {
-		if (i == 6 &&
-			colon_backslash == TEST_RAW_PATH_COLON_BACKSLASH_INVALID) {
-			/* Windows expectation checked below with combined defects. */
-		}
 		test_parse_spec(raw_source_texts[i], &spec, "parse raw path spec");
 		if (i == 6 &&
 			colon_backslash == TEST_RAW_PATH_COLON_BACKSLASH_INVALID) {
@@ -1483,14 +1479,10 @@ static void test_git_raw_path_rules_and_limits(void)
 	test_expect_no_invocations("non-ASCII oversized URL no invocations");
 
 	/* URL locator 4096 -> path-too-long; 4095 accepted with commit pin. */
-	char url_4096[4300];
-	test_check(test_repeat_text(url_4096, sizeof(url_4096), "a", 4083),
-			   "build 4096 URL fill", "");
-	(void)fun_string_copy("https://host/", url_4096, sizeof(url_4096));
-	/* Rebuild prefix + fill after prefix. */
 	char fill_4096[4300];
 	test_check(test_repeat_text(fill_4096, sizeof(fill_4096), "a", 4083),
-			   "build 4096 URL fill 2", "");
+			   "build 4096 URL fill", "");
+	char url_4096[4300];
 	test_check(test_join(url_4096, sizeof(url_4096), "https://host/",
 						 fill_4096),
 			   "build 4096 URL locator", "");
