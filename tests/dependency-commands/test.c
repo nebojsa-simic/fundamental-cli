@@ -703,6 +703,9 @@ static void test_marker_symlink_and_long_name(void)
 		test_platform_create_file_link("work/vendor/mflink/.fun-installed",
 									   "../../marker-file-link/target-spec");
 	if (file_link.status == TEST_STATUS_OK) {
+		test_expect_file_bytes("work/vendor/mflink/.fun-installed", spec,
+							   spec_length,
+							   "file-linked marker link resolves to target");
 		test_check(fun_package_marker_check(fs, vendor, vendor_length, "mflink",
 											spec, spec_length,
 											&state) == FUN_PACKAGE_MARKER_OK &&

@@ -580,11 +580,15 @@ static TestCreateResult win_create_file_symlink(const char *link_path,
 	TestCreateResult result;
 	result.status = TEST_STATUS_FAIL;
 	wchar_t *link_ext = win_ext_from_utf8(link_path);
-	wchar_t *target_wide = win_full_from_utf8(target);
+	wchar_t *target_wide = win_wide_from_utf8(target);
 	if (link_ext == NULL || target_wide == NULL) {
 		win_hfree(link_ext);
 		win_hfree(target_wide);
 		return result;
+	}
+	for (size_t i = 0; target_wide[i] != L'\0'; i++) {
+		if (target_wide[i] == L'/')
+			target_wide[i] = L'\\';
 	}
 	BOOL ok = CreateSymbolicLinkW(link_ext, target_wide,
 								  SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
