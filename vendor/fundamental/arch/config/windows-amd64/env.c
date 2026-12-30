@@ -133,7 +133,8 @@ FunPlatformEnvStatus fun_platform_env_lookup(const char *name, char *out_buf,
 /*
  * Get the directory containing the running executable.
  *
- * Uses GetModuleFileNameA() to find the executable path.
+ * Reads the path with GetModuleFileNameW(), strips the filename in UTF-16
+ * and converts the directory to UTF-8 with WideCharToMultiByte(CP_UTF8).
  *
  * @param out_dir   Buffer to receive the directory path (null-terminated)
  * @param buf_size  Size of out_dir in bytes
@@ -141,28 +142,39 @@ FunPlatformEnvStatus fun_platform_env_lookup(const char *name, char *out_buf,
  */
 int fun_platform_get_executable_dir(char *out_dir, size_t buf_size)
 {
-	if (!out_dir || buf_size < 2)
+	if (!out_dir || buf_size < 2 || buf_size > (size_t)0x7FFFFFFF)
 		return -1;
 
-	DWORD len = GetModuleFileNameA(NULL, out_dir, (DWORD)(buf_size - 1));
-	if (len == 0 || len >= (DWORD)(buf_size - 1))
+	wchar_t wide[32768];
+	DWORD capacity = (DWORD)(sizeof(wide) / sizeof(wide[0]));
+	DWORD len = GetModuleFileNameW(NULL, wide, capacity);
+	if (len == 0 || len >= capacity)
 		return -1;
-
-	out_dir[len] = '\0';
 
 	/* Strip the filename, keep the directory */
 	int last_sep = -1;
-	for (int i = 0; i < (int)len; i++) {
-		if (out_dir[i] == '\\' || out_dir[i] == '/')
-			last_sep = i;
+	for (DWORD i = 0; i < len; i++) {
+		if (wide[i] == L'\\' || wide[i] == L'/')
+			last_sep = (int)i;
 	}
 
 	if (last_sep < 0) {
-		out_dir[0] = '.';
-		out_dir[1] = '\0';
+		wide[0] = L'.';
+		wide[1] = L'\0';
 	} else {
-		out_dir[last_sep] = '\0';
+		wide[last_sep] = L'\0';
 	}
+
+	int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+	if (needed <= 0)
+		return -1;
+	if ((size_t)needed > buf_size)
+		return -1;
+
+	int written = WideCharToMultiByte(CP_UTF8, 0, wide, -1, out_dir,
+									  (int)buf_size, NULL, NULL);
+	if (written <= 0)
+		return -1;
 
 	return 0;
 }

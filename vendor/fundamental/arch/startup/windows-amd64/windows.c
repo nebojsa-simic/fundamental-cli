@@ -51,6 +51,64 @@ __asm__(".text\n"
 static int g_argc = 0;
 static char *g_argv[64];
 
+static int is_whitespace(char c)
+{
+	return c == ' ' || c == '\t';
+}
+
+// Parse the next argument in place per MSVC CRT quoting rules.
+//
+// write never passes read; the source delimiter is skipped before the
+// terminating NUL is written so the following argument stays intact.
+static char *parse_argument(char *p)
+{
+	char *write = p;
+	char *read = p;
+	int quoted = 0;
+
+	for (;;) {
+		if (*read == '\0')
+			break;
+		if (!quoted && is_whitespace(*read))
+			break;
+
+		if (*read == '\\') {
+			int backslashes = 0;
+			while (*read == '\\') {
+				backslashes++;
+				read++;
+			}
+			if (*read == '"') {
+				int kept = backslashes / 2;
+				for (int i = 0; i < kept; i++)
+					*write++ = '\\';
+				if (backslashes & 1) {
+					*write++ = '"';
+				} else {
+					quoted = !quoted;
+				}
+				read++;
+			} else {
+				for (int i = 0; i < backslashes; i++)
+					*write++ = '\\';
+			}
+			continue;
+		}
+
+		if (*read == '"') {
+			quoted = !quoted;
+			read++;
+			continue;
+		}
+
+		*write++ = *read++;
+	}
+
+	char *next = *read ? read + 1 : read;
+	*write = '\0';
+	return next;
+}
+
 // Entry point - called by the OS
 void mainCRTStartup(void)
 {
@@ -60,12 +118,16 @@ void mainCRTStartup(void)
 	char *p = cmdline;
 	g_argc = 0;
 
-	// Parse program name as argv[0]
-	g_argv[g_argc++] = p;
+	// Skip leading whitespace
+	while (is_whitespace(*p))
+		p++;
 
-	// Handle quoted program name
+	// Parse program name as argv[0] using Windows program-name rules:
+	// a quoted name is stripped and ends at the next quote with literal
+	// backslashes; an unquoted name ends at the first space or tab.
 	if (*p == '"') {
 		p++;
+		g_argv[g_argc++] = p;
 		while (*p && *p != '"')
 			p++;
 		if (*p == '"') {
@@ -73,7 +135,8 @@ void mainCRTStartup(void)
 			p++;
 		}
 	} else {
-		while (*p && *p != ' ' && *p != '\t')
+		g_argv[g_argc++] = p;
+		while (*p && !is_whitespace(*p))
 			p++;
 		if (*p) {
 			*p = '\0';
@@ -81,34 +144,14 @@ void mainCRTStartup(void)
 		}
 	}
 
-	// Skip whitespace
-	while (*p == ' ' || *p == '\t')
-		p++;
-
-	// Parse arguments
-	while (*p && g_argc < 63) {
+	// Parse arguments up to the existing 63-entry capacity.
+	while (g_argc < 63) {
+		while (is_whitespace(*p))
+			p++;
+		if (*p == '\0')
+			break;
 		g_argv[g_argc++] = p;
-
-		if (*p == '"') {
-			p++;
-			while (*p && *p != '"')
-				p++;
-			if (*p == '"') {
-				*p = '\0';
-				p++;
-			}
-		} else {
-			while (*p && *p != ' ' && *p != '\t')
-				p++;
-			if (*p) {
-				*p = '\0';
-				p++;
-			}
-		}
-
-		// Skip whitespace
-		while (*p == ' ' || *p == '\t')
-			p++;
+		p = parse_argument(p);
 	}
 
 	g_argv[g_argc] = NULL;
