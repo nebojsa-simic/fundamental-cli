@@ -1,6 +1,8 @@
 #include "fundamental/arch/tls.h"
 #include "fundamental/memory/memory.h"
 
+#include <stdint.h>
+
 #define SYS_ARCH_PRCTL 158
 #define ARCH_SET_FS 0x1002
 
@@ -30,6 +32,59 @@ static long sys_arch_prctl(long code, unsigned long address)
 }
 
 #endif
+
+/*
+ * Compiler-emitted memory intrinsics for freestanding builds.
+ *
+ * GCC can emit calls to these symbols for struct copies, large initialisers
+ * and loop idioms. -nostdlib links no libc or libgcc, so the startup object
+ * supplies them. Volatile byte accesses keep the compiler from recognising a
+ * loop and turning it into a call to the very function being defined.
+ */
+void *memcpy(void *dst, const void *src, size_t n)
+{
+	volatile unsigned char *d = (volatile unsigned char *)dst;
+	const volatile unsigned char *s = (const volatile unsigned char *)src;
+	for (size_t i = 0; i < n; i++)
+		d[i] = s[i];
+	return dst;
+}
+
+void *memset(void *dst, int value, size_t n)
+{
+	volatile unsigned char *d = (volatile unsigned char *)dst;
+	unsigned char byte = (unsigned char)value;
+	for (size_t i = 0; i < n; i++)
+		d[i] = byte;
+	return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n)
+{
+	volatile unsigned char *d = (volatile unsigned char *)dst;
+	const volatile unsigned char *s = (const volatile unsigned char *)src;
+	if (d == s || n == 0)
+		return dst;
+	if ((uintptr_t)d < (uintptr_t)s) {
+		for (size_t i = 0; i < n; i++)
+			d[i] = s[i];
+	} else {
+		for (size_t i = n; i > 0; i--)
+			d[i - 1] = s[i - 1];
+	}
+	return dst;
+}
+
+int memcmp(const void *a, const void *b, size_t n)
+{
+	const volatile unsigned char *left = (const volatile unsigned char *)a;
+	const volatile unsigned char *right = (const volatile unsigned char *)b;
+	for (size_t i = 0; i < n; i++) {
+		if (left[i] != right[i])
+			return (int)left[i] - (int)right[i];
+	}
+	return 0;
+}
 
 int _start_c(long *sp)
 {
