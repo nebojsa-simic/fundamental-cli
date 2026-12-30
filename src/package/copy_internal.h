@@ -193,6 +193,26 @@ FunPackageCopyError fun_package_ensure_vendor(const FunPackageOps *ops,
 											  int *vendor_created_out);
 
 /*
+ * Populator invoked for a validated, missing staging candidate. Returns OK
+ * when the candidate is populated, DESTINATION_EXISTS to retry the next
+ * candidate, or any other error to stop selection.
+ */
+typedef FunPackageCopyError (*FunPackageCandidatePopulator)(
+	const FunPackageOps *ops, const char *candidate, size_t candidate_length,
+	void *context);
+
+/*
+ * Enumerate `.fun-stage-<hash>-<n>` candidates (0..63), skipping non-missing
+ * entries and dispatching each missing candidate to `populate`, retrying on
+ * DESTINATION_EXISTS. Returns any other error as-is; exhaustion returns IO.
+ * Writes the accepted candidate path/length only on success.
+ */
+FunPackageCopyError fun_package_select_staging_candidate(
+	const FunPackageOps *ops, const char *vendor, size_t vendor_length,
+	const char hash_hex[16], FunPackageCandidatePopulator populate,
+	void *context, char *staging_path, size_t *staging_length);
+
+/*
  * Select a free `.fun-stage-<hash>-<n>` candidate (0..63) and create its
  * directory exclusively. Exhaustion or creation failure returns IO.
  */

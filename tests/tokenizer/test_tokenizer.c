@@ -720,7 +720,7 @@ static int test_real_source_files(void)
 
 /* ─── main ───────────────────────────────────────────────────────── */
 
-int cli_main(void)
+int test_main(void)
 {
 	int failed = 0;
 

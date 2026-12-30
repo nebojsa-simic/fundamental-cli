@@ -10,12 +10,12 @@ echo Building lexer tests...
 gcc ^
     --std=c17 -Os ^
     -nostdlib -fno-builtin -fno-exceptions -fno-unwind-tables ^
-    -mno-stack-arg-probe -e main -mconsole ^
+    -e mainCRTStartup -mconsole ^
     -I %SRC% ^
     -I %VENDOR%\include ^
-    %VENDOR%\src\startup\startup.c ^
     %VENDOR%\arch\startup\windows-amd64\windows.c ^
     test.c ^
+    platform-windows-amd64.c ^
     %SRC%\tokenizer\tokenizer.c ^
     %SRC%\tokenizer\lexer.c ^
     %VENDOR%\src\array\array.c ^
@@ -27,6 +27,7 @@ gcc ^
     %VENDOR%\arch\file\windows-amd64\fileWrite.c ^
     %VENDOR%\arch\file\windows-amd64\fileWriteMmap.c ^
     %VENDOR%\arch\file\windows-amd64\fileWriteRing.c ^
+    %VENDOR%\arch\file\windows-amd64\fileHandle.c ^
     %VENDOR%\arch\memory\windows-amd64\memory.c ^
     %VENDOR%\src\string\stringOperations.c ^
     %VENDOR%\src\string\stringConversion.c ^

@@ -434,7 +434,7 @@ static int test_full_pipeline_on_sources(void)
 
 /* ─── main ───────────────────────────────────────────────────────── */
 
-int cli_main(void)
+int test_main(void)
 {
 	int failed = 0;
 
