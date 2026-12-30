@@ -59,7 +59,8 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 			!build_append(&ptr, scan_result.isa_sources[i].path, buf_end) ||
 			!build_append(&ptr, " -o ", buf_end) ||
 			!build_append(&ptr, scan_result.isa_sources[i].obj, buf_end) ||
-			!build_append(&ptr, "\r\n", buf_end))
+			!build_append(&ptr, "\r\nif errorlevel 1 exit /b 1\r\n",
+						  buf_end))
 			return build_generation_error("Generated build script too large");
 	}
 
@@ -79,13 +80,18 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 			return build_generation_error("Generated build script too large");
 	}
 
-	if (!build_append(&ptr, "-lkernel32 -lws2_32 -ladvapi32 -o build/",
+	if (!build_append(&ptr,
+					  "-lkernel32 -lws2_32 -ladvapi32 -lgcc -o build/",
 					  buf_end) ||
 		!build_append(&ptr, name, buf_end) ||
-		!build_append(&ptr, "-windows-amd64.exe\r\n\r\n", buf_end) ||
+		!build_append(&ptr,
+					  "-windows-amd64.exe\r\nif errorlevel 1 exit /b 1\r\n\r\n",
+					  buf_end) ||
 		!build_append(&ptr, "strip --strip-unneeded build/", buf_end) ||
 		!build_append(&ptr, name, buf_end) ||
-		!build_append(&ptr, "-windows-amd64.exe\r\n\r\n", buf_end) ||
+		!build_append(&ptr,
+					  "-windows-amd64.exe\r\nif errorlevel 1 exit /b 1\r\n\r\n",
+					  buf_end) ||
 		!build_append(&ptr, "ECHO Build complete: build/", buf_end) ||
 		!build_append(&ptr, name, buf_end) ||
 		!build_append(&ptr, "-windows-amd64.exe\r\n", buf_end))
