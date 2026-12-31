@@ -1,34 +1,42 @@
 ## Why
 
-Users need a simple way to install the fun CLI without complex build steps. Currently, there's no release process, no pre-built binaries, and no installation instructions. A curl-based installation (like Rust's rustup or GitHub CLI) provides the lowest-friction onboarding.
+Installing `fun` today means cloning the repository and building it with GCC. There are no tags, no CI, no pre-built binaries and no install instructions, which blocks anyone who just wants to use the CLI. Publishing tested binaries automatically on every merge removes that barrier and makes releasing a non-event for maintainers.
 
 ## What Changes
 
-- **New**: GitHub Releases workflow for publishing fun binaries
-- **New**: Platform-specific binary naming (`fun-windows-amd64.exe`, `fun-linux-amd64`, `fun-darwin-amd64`)
-- **New**: README installation section with curl commands for each platform
-- **New**: Release build script to compile and upload binaries
-- **New**: Automated release notes generation from git commits
-- **New**: Binary signing/verification (optional, future)
-- **Modified**: fun binary now distributed via GitHub Releases instead of source-only
+- **New**: Automatic release on merge - every commit that lands on `main` through a squash-merged PR is built, smoke-tested and published as its own GitHub Release
+- **New**: Branch-name driven versioning - `major/*` bumps major, `feature/*` bumps minor, any other branch prefix bumps patch; the release bot writes the new version back to `fun.ini` and tags `vX.Y.Z`
+- **New**: `.github/workflows/release.yml` - builds `fun-windows-amd64.exe` and `fun-linux-amd64` on native runners, runs the smoke tests, publishes binaries with `.sha256` files and generated release notes
+- **New**: Version injection - build scripts pass the `fun.ini` version to the compiler; `fun version` / `--version` no longer hardcode it
+- **New**: README Installation section with copyable raw `curl` one-liners (download saved as `fun` / `fun.exe` in the current directory), optional checksum verification, Quick Start, and a copyable "For coding agents" block
+- **New**: Maintainer release runbook (branch naming, how releases trigger, verification, rollback, skipping)
+- **Modified**: Repository settings - `main` accepts changes only through squash-merged PRs (the release bot's version-bump commit is the single exception)
+- **Dropped**: the earlier `-O3 -DNDEBUG` release build idea - release binaries use the existing `-Os` + `strip` scripts unchanged
 
 ## Capabilities
 
 ### New Capabilities
 
-- `release-building`: Cross-platform compilation for Windows, Linux, macOS
-- `binary-naming`: Platform-specific naming convention for releases
-- `github-releases`: Integration with GitHub Releases API for upload
-- `curl-installation`: One-line installation commands for each platform
-- `release-notes`: Automated changelog generation from git history
+- `automatic-release`: Merge-triggered, one-release-per-commit pipeline with branch-name driven version bumps
+- `versioning`: Single version source in `fun.ini`, injected at build time and reported by the binary
+- `release-building`: Windows amd64 and Linux amd64 release binaries built with the committed build scripts
+- `binary-naming`: Platform-specific asset names (`fun-windows-amd64.exe`, `fun-linux-amd64`)
+- `github-releases`: Tagged GitHub Releases with binaries, checksums and generated notes
+- `release-notes`: Per-release notes generated from the merged PR, with a breaking-changes section for `major/*` branches
+- `curl-installation`: One-line download commands per platform plus a coding-agent instruction block
 
 ### Modified Capabilities
 
-- `project-scaffolding`: Scaffolded projects reference fun installation in their README
+- None. Scaffolded project READMEs are unchanged; agent skill scaffolding is covered by `fun-llm-skill`.
 
 ## Impact
 
-- **CI/CD**: GitHub Actions or similar for automated release builds
-- **README**: Installation instructions with platform-specific curl commands
-- **Distribution**: Binary releases instead of source-only
-- **Versioning**: Semantic versioning for releases (v0.1.0, v1.0.0, etc.)
+- **CI/CD**: New GitHub Actions workflow (triggered on push to `main` and on `pull_request`)
+- **Build scripts**: `build-windows-amd64.bat` / `build-linux-amd64.sh` (and `fun build`'s generator) pass the version define
+- **Repository settings**: squash-only merges, branch protection on `main` with a bypass for the release bot
+- **Docs**: README install / quick-start / coding-agent sections; `docs/release.md` runbook
+- **Versioning**: SemVer tags `vX.Y.Z` created by the release bot; `fun.ini` on `main` always matches the latest tag
+
+## Tracking
+
+- GitHub epic: https://github.com/nebojsa-simic/fundamental-cli/issues/17 (subtasks #18 - #25, milestone `v0.1.0`)
