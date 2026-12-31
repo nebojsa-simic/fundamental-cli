@@ -109,6 +109,27 @@ static int test_contains(const char *haystack, const char *needle)
 	return 0;
 }
 
+/* Generated scripts always read vendor/fundamental/VERSION at run time.
+ * Return 1 if the script references any other vendor/ path (include flag or
+ * vendor source entry). */
+static int test_has_unexpected_vendor_path(const char *script)
+{
+	const char *needle = "vendor/";
+	const char *allowed = "vendor/fundamental/VERSION";
+	size_t needle_length = test_strlen(needle);
+	size_t allowed_length = test_strlen(allowed);
+	size_t script_length = test_strlen(script);
+	for (size_t i = 0; i + needle_length <= script_length; i++) {
+		if (!test_bytes_equal(script + i, needle, needle_length))
+			continue;
+		if (i + allowed_length <= script_length &&
+			test_bytes_equal(script + i, allowed, allowed_length))
+			continue;
+		return 1;
+	}
+	return 0;
+}
+
 static size_t test_count_occurrences(const char *haystack, const char *needle)
 {
 	size_t needle_length = test_strlen(needle);
@@ -2003,7 +2024,7 @@ static void test_generator_vendor_roots(void)
 	test_check(generated.status == BUILD_GENERATED_SUCCESS,
 			   "missing vendor root succeeds", "generation failed");
 	test_check(test_read_generated_script(script, sizeof(script)) &&
-				   !test_contains(script, "vendor/"),
+				   !test_has_unexpected_vendor_path(script),
 			   "missing vendor root has no vendor flags", script);
 
 	/* Empty vendor root. */
@@ -2014,7 +2035,7 @@ static void test_generator_vendor_roots(void)
 	generated = build_generate_current();
 	test_check(generated.status == BUILD_GENERATED_SUCCESS &&
 				   test_read_generated_script(script, sizeof(script)) &&
-				   !test_contains(script, "vendor/"),
+				   !test_has_unexpected_vendor_path(script),
 			   "empty vendor root succeeds without flags", "unexpected");
 
 	/* Vendor root as regular file. */
@@ -2024,7 +2045,7 @@ static void test_generator_vendor_roots(void)
 	generated = build_generate_current();
 	test_check(generated.status == BUILD_GENERATED_SUCCESS &&
 				   test_read_generated_script(script, sizeof(script)) &&
-				   !test_contains(script, "vendor/"),
+				   !test_has_unexpected_vendor_path(script),
 			   "file vendor root skipped", "unexpected");
 
 	/* Vendor root as symlink/junction. */
@@ -2042,7 +2063,7 @@ static void test_generator_vendor_roots(void)
 		generated = build_generate_current();
 		test_check(generated.status == BUILD_GENERATED_SUCCESS &&
 					   test_read_generated_script(script, sizeof(script)) &&
-					   !test_contains(script, "vendor/") &&
+					   !test_has_unexpected_vendor_path(script) &&
 					   !test_contains(script, "x.c"),
 				   "linked vendor root skipped", "unexpected");
 	} else if (link_result.status != TEST_STATUS_SKIP) {

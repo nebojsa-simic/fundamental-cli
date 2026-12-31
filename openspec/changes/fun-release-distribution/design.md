@@ -1,6 +1,6 @@
 ## Context
 
-`fun` is built by two committed scripts (`build-windows-amd64.bat`, `build-linux-amd64.sh`) that already compile with `-Os`, run `strip --strip-unneeded` and emit `build/fun-windows-amd64.exe` / `build/fun-linux-amd64`. The repository has no tags, no CI, an unprotected `main` branch and all three merge strategies enabled. `cmd_version.c` hardcodes `v0.1.0`; `fun.ini` holds `version = 0.1.0`. History is squash-merged (`(#N)` suffixes).
+`fun` is built by two committed scripts (`build-windows-amd64.bat`, `build-linux-amd64.sh`) that already compile with `-Os`, run `strip --strip-unneeded` and emit `build/fun-windows-amd64.exe` / `build/fun-linux-amd64`. The repository has no tags, no CI, an unprotected `main` branch and all three merge strategies enabled. `cmd_version.c` hardcodes `v0.1.0` for both `fun` and the fundamental library; `fun.ini` holds `version = 0.1.0` and `vendor/fundamental/VERSION` is absent. History is squash-merged (`(#N)` suffixes).
 
 ## Goals / Non-Goals
 
@@ -10,7 +10,7 @@
 - Windows amd64 + Linux amd64 binaries, smoke-tested before publishing, with `.sha256` checksums
 - Install by copying a one-line `curl` command that saves the binary as `fun` / `fun.exe` in the current directory
 - README instructions for humans and a copyable block for coding agents
-- `fun.ini` as the single version source, injected at build time
+- `fun.ini` as the single version source for `fun` and `vendor/fundamental/VERSION` for the fundamental version, both injected at build time by committed and generated scripts
 
 **Non-Goals:**
 - macOS and arm64 builds (revisit after fundamental is verified on macOS)
