@@ -1,69 +1,99 @@
 ## Context
 
-Users need a simple way to install fun CLI without building from source. Currently there's no release process, no pre-built binaries, and no installation instructions. A curl-based installation provides the lowest-friction onboarding.
+`fun` is built by two committed scripts (`build-windows-amd64.bat`, `build-linux-amd64.sh`) that already compile with `-Os`, run `strip --strip-unneeded` and emit `build/fun-windows-amd64.exe` / `build/fun-linux-amd64`. The repository has no tags, no CI, an unprotected `main` branch and all three merge strategies enabled. `cmd_version.c` hardcodes `v0.1.0`; `fun.ini` holds `version = 0.1.0`. History is squash-merged (`(#N)` suffixes).
 
 ## Goals / Non-Goals
 
 **Goals:**
-- GitHub Releases workflow for publishing binaries
-- Platform-specific binary naming (fun-<platform>-<arch>)
-- README with curl installation commands
-- Release build script to compile and upload
-- Automated release notes from git commits
+- Every commit merged into `main` is released automatically, one release per commit, without maintainer action
+- Version bump derived from the PR branch name (`major/*`, `feature/*`, anything else)
+- Windows amd64 + Linux amd64 binaries, smoke-tested before publishing, with `.sha256` checksums
+- Install by copying a one-line `curl` command that saves the binary as `fun` / `fun.exe` in the current directory
+- README instructions for humans and a copyable block for coding agents
+- `fun.ini` as the single version source, injected at build time
 
 **Non-Goals:**
-- Package manager installs (brew, chocolatey) for MVP
-- Binary signing/verification (can add later)
-- Self-update mechanism (can add later)
+- macOS and arm64 builds (revisit after fundamental is verified on macOS)
+- Install scripts, PATH management, package managers (winget / brew / scoop)
+- Binary signing / notarization, provenance attestation
+- Self-update command (a future command would be `fun upgrade`; `fun update` already re-vendors fundamental)
+- Nightly / pre-release channels, `CHANGELOG.md`, curated release notes
 
 ## Decisions
 
-### Decision 1: GitHub Releases for distribution
-**Rationale:** Free, integrated with git, familiar to developers, supports large binaries.
+### Decision 1: One release per commit, triggered on push to `main`
+**Rationale:** Releases track `main` exactly. Squash-only merging makes one PR equal one commit, so every release corresponds to exactly one PR and its notes are unambiguous.
+
+Runs are serialized by a concurrency group. GitHub keeps only the newest pending run, and every run processes all commits released since the last tag, so queued or canceled runs lose nothing: with merges A, B, C close together, run 1 releases A and run 3 releases B and C.
 
 **Alternatives considered:**
-- Custom CDN: Infrastructure cost, complexity
-- npm/pip: Wrong ecosystem for C binary
+- Tag-triggered release: requires a human to choose and push a tag
+- Batched releases (highest bump wins): releases lag behind `main` and notes mix several PRs
 
-### Decision 2: curl-based installation
-**Rationale:** One-line install, no dependencies, follows rustup/gh cli pattern.
+### Decision 2: Branch-name driven version bumps
+**Rationale:** The bump is visible in the PR before merge and needs no commit-message convention, which this repository does not follow.
+
+Rule, applied to the head branch of the PR that produced the commit (resolved via `commits/{sha}/pulls` -> `head.ref`):
+- `major/*` -> major
+- `feature/*` -> minor
+- anything else (unrecognized prefixes, or a commit with no associated PR) -> patch
+
+First release: with no previous tag the base is `0.0.0`, so a `feature/*` PR yields `v0.1.0`.
+
+### Decision 3: Each release is a version commit; `main` is updated fast-forward-only
+**Rationale:** `fun.ini` is the version source for builds, so the tree a release is built from must carry the new version, and `fun.ini` on `main` must equal the latest tag. Both hold without rewriting history when the version change lives in its own commit:
+
+1. For each released commit the workflow creates a version commit on top of it - `fun.ini` set to the new version, message `Release vX.Y.Z [skip release]` - builds from that tree and tags that commit `vX.Y.Z`.
+2. After publishing, if the released commit is the current tip of `main`, the version commit is pushed to `main` with a fast-forward-only push. If the push is rejected because `main` moved on, the workflow skips it and continues; the next run retries for the newest release.
+3. Version commits are never rebased or force-pushed. A commit that is no longer the tip keeps its version commit on its tag only.
+
+With several merges close together this yields one release per commit in order and a single `Release vX.Y.Z` commit on `main` per run (for the newest release) - for merges A, B, C, `main` ends at `A, B, C, Release v0.3.0`.
 
 **Alternatives considered:**
-- Install script: Extra download, complexity
-- Manual download: More steps for users
+- Push a bump commit to the tip of `main` for every release: rejected as non-fast-forward whenever `main` moved during the build, and rebasing it would tag a tree that does not match the published binary
+- PR authors bump `fun.ini` by hand: error-prone and duplicative
+- Derive the version only from tags and leave `fun.ini` stale: contradicts the single-source decision
 
-### Decision 3: Platform-specific naming
-**Rationale:** Clear which binary is which, prevents confusion.
+Consequence: `main` is protected (PRs required) with a ruleset bypass for `github-actions[bot]` only. Its fast-forward push of the version commit is the single sanctioned direct push.
+
+### Decision 4: Reuse the committed build scripts with `-Os`
+**Rationale:** They already produce correctly named, stripped `-Os` binaries; CI runs the same scripts developers run. There is no separate release build configuration.
+
+### Decision 5: Raw `curl` one-liners that save the binary as `fun`
+**Rationale:** Zero dependencies beyond `curl` (ships with Windows 10+ and every Linux distribution), no install script to maintain or audit, and the user runs `./fun` from the directory they chose. GitHub's `releases/latest/download/<asset>` redirect removes the need to know the version; the tagged URL form pins a version.
 
 **Alternatives considered:**
-- Generic names (fun.exe): Can't host multiple platforms
-- Version in filename: Redundant with release tag
+- `install.sh` / `install.ps1` with pinning and enforced checksum verification: more surface area than the MVP needs
 
-### Decision 4: Automated release notes
-**Rationale:** Saves time, consistent format, captures all changes.
+### Decision 6: Release notes from the merged PR
+**Rationale:** One release per commit means one PR per release. Notes contain the PR title, number and link. A `major/*` PR adds a "Breaking changes" section; no other breaking-change marker exists.
 
-**Alternatives considered:**
-- Manual release notes: Time-consuming, error-prone
-- No release notes: Poor user experience
+### Decision 7: Smoke tests gate publishing
+**Rationale:** A release that cannot scaffold and build a project is worse than no release. The existing `smoke-test-windows-amd64.bat` / `smoke-test-linux-amd64.sh` run against the freshly built binary; on failure no tag or release is created.
 
 ## Risks / Trade-offs
 
-**[GitHub release size limits]** → Mitigation: Binaries are small (<1MB each), well under limits
+**[Bot pushes directly to `main`]** -> Mitigation: bypass limited to `github-actions[bot]`; the push is fast-forward-only and carries a commit that touches `fun.ini` only and carries `[skip release]`; a rejected push is skipped, never forced
 
-**[curl not available everywhere]** → Mitigation: Provide wget alternative, manual download option
+**[A merged commit fails its build or smoke test]** -> Mitigation: it gets no tag; the run continues with the next commits and finishes as failed, listing the unreleased commits. Once a later commit is released, the skipped one is never released on its own (its changes ship inside that later release), so versions stay monotonic and `latest` always points at the newest commit
 
-**[No automatic updates]** → Mitigation: Document manual update process, can add self-update later
+**[Release workflow fails mid-way]** -> Mitigation: the release step is idempotent - commits that already have a tag are skipped, and a tag without a published release is re-published on re-run
+
+**[Merged PR breaks the build]** -> Mitigation: the build + smoke-test job also runs on `pull_request`, so breakage is caught before merge; if it still slips through, a fix PR produces the next release
+
+**[`-Os` instead of `-O2`/`-O3` performance]** -> Accepted: binary size and the existing build configuration are preferred
+
+**[No signing]** -> Mitigation: `.sha256` assets and an optional verification step in the README
+
+**[`latest` redirect always points to the newest release]** -> Accepted: the pinned, tagged URL form is documented
 
 ## Migration Plan
 
-1. Build fun for all platforms
-2. Test on clean systems (VM or container)
-3. Create GitHub release with tag (v0.1.0)
-4. Upload binaries as assets
-5. Update README with installation commands
-6. Announce release
+1. Merge the version-injection PR, then the workflow PR (once the workflow exists, every `feature/*` merge releases a version)
+2. Enable squash-only merges and protect `main` (PR required, bypass for `github-actions[bot]`)
+3. The first release (`v0.1.0`, base `0.0.0` + minor) is created automatically by the merge that adds the workflow
+4. Follow the README instructions on a clean Windows machine and a clean Linux container to verify
 
 ## Open Questions
 
-- Should we support nightly/dev builds?
-- Should releases be automated via CI or manual?
+- None blocking. Signing, macOS/arm64 targets and `fun upgrade` are deferred follow-ups.
