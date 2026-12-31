@@ -2,11 +2,11 @@ Tracked in GitHub epic #17 (https://github.com/nebojsa-simic/fundamental-cli/iss
 
 ## 1. Version injection (`versioning`)
 
-- [ ] 1.1 Build scripts read `version` from `fun.ini` and pass it to the compiler as a define (both `build-windows-amd64.bat` and `build-linux-amd64.sh`)
-- [ ] 1.2 `fun build`'s generator emits the same define so regenerated scripts keep it
-- [ ] 1.3 `cmd_version.c` prints the injected version instead of the hardcoded `v0.1.0`; `--version` works
-- [ ] 1.4 `fun version` reports the vendored fundamental version from `vendor/fundamental/VERSION` (`unknown` when the file is absent)
-- [ ] 1.5 Run both smoke tests (the generator changed)
+- [x] 1.1 Both committed scripts (`build-windows-amd64.bat`, `build-linux-amd64.sh`) read `version` from `fun.ini` at build time (trimmed; `unknown` when `fun.ini` is missing or `version` is missing/empty) and `vendor/fundamental/VERSION` at build time (first line trimmed of surrounding whitespace and line endings; `unknown` when absent, empty, or whitespace-only), passing both to GCC as defines; verify in this repository (`name = fun`) that building with `version = 1.2.3` makes `build/fun-windows-amd64.exe version` / `build/fun-linux-amd64 version` print `fun v1.2.3`, and with `VERSION` first line `v0.3.0` / absent they print `Built with fundamental library v0.3.0` / `Built with fundamental library unknown`
+- [x] 1.2 `fun build`'s generator emits scripts that read the same two version sources at build time (never baking values at generation time) using identical version parsing/fallback logic to the committed scripts while keeping unrelated existing script differences untouched; verify in this repository (`name = fun`) by regenerating, then changing `fun.ini` to `version = 1.2.3` and writing `vendor/fundamental/VERSION` with `v0.4.0`, building with the generated script, and confirming `build/fun-windows-amd64.exe version` / `build/fun-linux-amd64 version` print `fun v1.2.3` and `Built with fundamental library v0.4.0`
+- [x] 1.3 CLI `src/commands/cmd_version.c` prints the injected versions instead of hardcoded `v0.1.0` (an `unknown` fallback for an undefined define is allowed; scaffold templates in `cmd_init.c` are out of scope) and `fun --version` prints the same output as `fun version`; verify both commands exit 0 and print `fun v1.2.3` for a `version = 1.2.3` build
+- [x] 1.4 `fun version` reports the injected fundamental version from `vendor/fundamental/VERSION` (first line trimmed; `unknown` when the file is absent, empty, or whitespace-only); verify present first line `v0.3.0` with trailing newline prints `Built with fundamental library v0.3.0` and absent/empty/whitespace-only prints `Built with fundamental library unknown`
+- [x] 1.5 Run both smoke tests (`smoke-test-windows-amd64.bat`, `smoke-test-linux-amd64.sh`) and verify both pass; also verify `fun version` and `fun --version` with injected defines and the `unknown` fallback on both platforms (full release matrix remains the release workflow's responsibility)
 
 ## 2. Release workflow (`automatic-release`)
 

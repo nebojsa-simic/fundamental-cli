@@ -65,6 +65,25 @@ int build_append_vendor_includes(char **ptr, char *buf_end,
 								 SourceScanResult scan_result);
 
 /**
+ * Append build-script code that reads FUN_VERSION from fun.ini and
+ * FUN_FUNDAMENTAL_VERSION from vendor/fundamental/VERSION at run time,
+ * defaulting to "unknown". Windows emits batch code (CRLF line endings);
+ * POSIX emits bash code (LF line endings). Returns 1 on success, 0 on
+ * overflow without valid output.
+ */
+int build_append_version_setup_windows(char **ptr, char *buf_end);
+int build_append_version_setup_posix(char **ptr, char *buf_end);
+
+/**
+ * Append the GCC -D flags that inject the FUN_VERSION and
+ * FUN_FUNDAMENTAL_VERSION shell variables as FUN_VERSION_STRING and
+ * FUN_FUNDAMENTAL_VERSION_STRING compiler defines. Returns 1 on success, 0 on
+ * overflow without valid output.
+ */
+int build_append_version_defines_windows(char **ptr, char *buf_end);
+int build_append_version_defines_posix(char **ptr, char *buf_end);
+
+/**
  * Write script content to file, overwriting if it exists.
  */
 BuildGenerationResult build_write_script(const char *script_path,

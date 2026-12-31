@@ -830,6 +830,127 @@ int build_append_vendor_includes(char **ptr, char *buf_end,
 	return 1;
 }
 
+int build_append_version_setup_windows(char **ptr, char *buf_end)
+{
+	return build_append(
+		ptr,
+		"setlocal EnableDelayedExpansion\r\n"
+		"\r\n"
+		"REM Read version from fun.ini (default: unknown)\r\n"
+		"set \"FUN_VERSION=unknown\"\r\n"
+		"set FUN_QUOTE=\"\r\n"
+		"if exist \"fun.ini\" (\r\n"
+		"    for /f \"usebackq tokens=1,* delims==\" %%A in "
+		"(\"fun.ini\") do (\r\n"
+		"        for /f \"tokens=1\" %%K in (\"%%A\") do (\r\n"
+		"            if /i \"%%K\"==\"version\" (\r\n"
+		"                set \"FUN_VERSION=unknown\"\r\n"
+		"                for /f \"tokens=1\" %%V in (\"%%B\") do (\r\n"
+		"                    set \"FUN_VERSION=%%V\"\r\n"
+		"                    if defined FUN_VERSION (\r\n"
+		"                        if \"!FUN_VERSION:~0,1!\"==\"!FUN_QUOTE!\" (\r\n"
+		"                            if \"!FUN_VERSION:~-1!\"=="
+		"\"!FUN_QUOTE!\" (\r\n"
+		"                                if not \"!FUN_VERSION!\"=="
+		"\"!FUN_QUOTE!\" (\r\n"
+		"                                    set "
+		"\"FUN_VERSION=!FUN_VERSION:~1,-1!\"\r\n"
+		"                                )\r\n"
+		"                            )\r\n"
+		"                        )\r\n"
+		"                    )\r\n"
+		"                )\r\n"
+		"            )\r\n"
+		"        )\r\n"
+		"    )\r\n"
+		")\r\n"
+		"if not defined FUN_VERSION set \"FUN_VERSION=unknown\"\r\n"
+		"\r\n"
+		"REM Read fundamental version (first line, default: "
+		"unknown)\r\n"
+		"set \"FUN_FUNDAMENTAL_VERSION=unknown\"\r\n"
+		"if exist \"vendor\\fundamental\\VERSION\" (\r\n"
+		"    set \"FUN_FUNDAMENTAL_RAW=\"\r\n"
+		"    set \"FUN_FUNDAMENTAL_HAVE=0\"\r\n"
+		"    for /f \"usebackq tokens=1,* delims=:\" %%A in "
+		"(`findstr /n \"^\" \"vendor\\fundamental\\VERSION\"`) "
+		"do (\r\n"
+		"        if \"!FUN_FUNDAMENTAL_HAVE!\"==\"0\" (\r\n"
+		"            set \"FUN_FUNDAMENTAL_HAVE=1\"\r\n"
+		"            set \"FUN_FUNDAMENTAL_RAW=%%B\"\r\n"
+		"        )\r\n"
+		"    )\r\n"
+		"    if defined FUN_FUNDAMENTAL_RAW (\r\n"
+		"        for /f \"tokens=1\" %%F in "
+		"(\"!FUN_FUNDAMENTAL_RAW!\") do set "
+		"\"FUN_FUNDAMENTAL_VERSION=%%F\"\r\n"
+		"    )\r\n"
+		")\r\n"
+		"\r\n",
+		buf_end);
+}
+
+int build_append_version_defines_windows(char **ptr, char *buf_end)
+{
+	if (!build_append(ptr, " -DFUN_VERSION_STRING=\\\"", buf_end))
+		return 0;
+	if (!build_append(ptr, "%FUN_VERSION%", buf_end))
+		return 0;
+	if (!build_append(ptr, "\\\" -DFUN_FUNDAMENTAL_VERSION_STRING=\\\"",
+					  buf_end))
+		return 0;
+	if (!build_append(ptr, "%FUN_FUNDAMENTAL_VERSION%", buf_end))
+		return 0;
+	return build_append(ptr, "\\\"", buf_end);
+}
+
+int build_append_version_setup_posix(char **ptr, char *buf_end)
+{
+	return build_append(ptr,
+						"# Read version from fun.ini (default: unknown)\n"
+						"FUN_VERSION=\"unknown\"\n"
+						"if [ -f fun.ini ]; then\n"
+						"    FUN_VERSION=\"$(sed -n "
+						"'s/^[[:space:]]*version[[:space:]]*="
+						"[[:space:]]*//p' fun.ini | head -n 1 | sed "
+						"'s/[[:space:]]*$//; s/^\"\\(.*\\)\"$/\\1/')\"\n"
+						"    if [ -z \"$FUN_VERSION\" ]; then\n"
+						"        FUN_VERSION=\"unknown\"\n"
+						"    fi\n"
+						"fi\n"
+						"\n"
+						"# Read fundamental version (first line, default: "
+						"unknown)\n"
+						"FUN_FUNDAMENTAL_VERSION=\"unknown\"\n"
+						"if [ -f vendor/fundamental/VERSION ]; then\n"
+						"    FUN_FUNDAMENTAL_RAW=\"\"\n"
+						"    IFS= read -r FUN_FUNDAMENTAL_RAW < "
+						"vendor/fundamental/VERSION || true\n"
+						"    FUN_FUNDAMENTAL_VERSION=\"$(printf '%s' "
+						"\"$FUN_FUNDAMENTAL_RAW\" | sed "
+						"'s/^[[:space:]]*//; s/[[:space:]]*$//')\"\n"
+						"    if [ -z \"$FUN_FUNDAMENTAL_VERSION\" ]; then\n"
+						"        FUN_FUNDAMENTAL_VERSION=\"unknown\"\n"
+						"    fi\n"
+						"fi\n"
+						"\n",
+						buf_end);
+}
+
+int build_append_version_defines_posix(char **ptr, char *buf_end)
+{
+	if (!build_append(ptr, " -DFUN_VERSION_STRING=\\\"", buf_end))
+		return 0;
+	if (!build_append(ptr, "$FUN_VERSION", buf_end))
+		return 0;
+	if (!build_append(ptr, "\\\" -DFUN_FUNDAMENTAL_VERSION_STRING=\\\"",
+					  buf_end))
+		return 0;
+	if (!build_append(ptr, "$FUN_FUNDAMENTAL_VERSION", buf_end))
+		return 0;
+	return build_append(ptr, "\\\"", buf_end);
+}
+
 /* --------------------------------------------------------------------------
  * Delete a file if it exists, so the subsequent write truncates cleanly.
  * -------------------------------------------------------------------------- */

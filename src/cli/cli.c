@@ -69,6 +69,10 @@ int cli_run(int argc, const char **argv)
 		}
 	}
 
+	if (fun_string_compare((String)command_name, (String) "--version") == 0) {
+		command_name = "version";
+	}
+
 	// Find and execute the command
 	for (size_t i = 0; i < command_count; i++) {
 		if (fun_string_compare(commands[i].name, command_name) == 0) {

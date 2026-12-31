@@ -10,6 +10,26 @@ set -e
 
 mkdir -p build
 
+# Read version from fun.ini (default: unknown)
+FUN_VERSION="unknown"
+if [ -f fun.ini ]; then
+    FUN_VERSION="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*//p' fun.ini | head -n 1 | sed 's/[[:space:]]*$//; s/^"\(.*\)"$/\1/')"
+    if [ -z "$FUN_VERSION" ]; then
+        FUN_VERSION="unknown"
+    fi
+fi
+
+# Read fundamental version (first line, default: unknown)
+FUN_FUNDAMENTAL_VERSION="unknown"
+if [ -f vendor/fundamental/VERSION ]; then
+    FUN_FUNDAMENTAL_RAW=""
+    IFS= read -r FUN_FUNDAMENTAL_RAW < vendor/fundamental/VERSION || true
+    FUN_FUNDAMENTAL_VERSION="$(printf '%s' "$FUN_FUNDAMENTAL_RAW" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    if [ -z "$FUN_FUNDAMENTAL_VERSION" ]; then
+        FUN_FUNDAMENTAL_VERSION="unknown"
+    fi
+fi
+
 # Compile math ISA objects
 gcc -c --std=c17 -Os -fno-math-errno -I . -I include -I src -I vendor/fundamental/include -mavx2 -mfma vendor/fundamental/arch/math/avx2/vector.c -o build/math_avx2_vector.o
 gcc -c --std=c17 -Os -fno-math-errno -I . -I include -I src -I vendor/fundamental/include -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma vendor/fundamental/arch/math/avx512/vector.c -o build/math_avx512_vector.o
@@ -26,6 +46,8 @@ gcc \
     -I include \
     -I src \
     -I vendor/fundamental/include \
+    -DFUN_VERSION_STRING=\"$FUN_VERSION\" \
+    -DFUN_FUNDAMENTAL_VERSION_STRING=\"$FUN_FUNDAMENTAL_VERSION\" \
     arch/build/linux-amd64/detector.c \
     arch/build/linux-amd64/executor.c \
     arch/build/linux-amd64/generator.c \

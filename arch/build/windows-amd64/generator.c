@@ -42,9 +42,10 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 					  "REM Platform: windows-amd64\r\n"
 					  "\r\n"
 					  "if not exist build mkdir build\r\n"
-					  "\r\n"
-					  "REM Compile with GCC\r\n",
-					  buf_end))
+					  "\r\n",
+					  buf_end) ||
+		!build_append_version_setup_windows(&ptr, buf_end) ||
+		!build_append(&ptr, "REM Compile with GCC\r\n", buf_end))
 		return build_generation_error("Generated build script too large");
 
 	for (size_t i = 0; i < scan_result.isa_count; i++) {
@@ -66,9 +67,10 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 
 	if (!build_append(&ptr,
 					  "gcc --std=c17 -Os -nostdlib -fno-builtin -fno-exceptions"
-					  " -fno-unwind-tables -e mainCRTStartup -mconsole"
-					  " -I . -I include -I src",
+					  " -fno-unwind-tables -e mainCRTStartup -mconsole",
 					  buf_end) ||
+		!build_append_version_defines_windows(&ptr, buf_end) ||
+		!build_append(&ptr, " -I . -I include -I src", buf_end) ||
 		!build_append_vendor_includes(&ptr, buf_end, scan_result) ||
 		!build_append(&ptr, " ", buf_end) ||
 		!build_append(&ptr, sources_buffer, buf_end))
