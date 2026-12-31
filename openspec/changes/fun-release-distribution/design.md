@@ -71,6 +71,18 @@ Consequence: `main` is protected (PRs required) with a ruleset bypass for `githu
 ### Decision 7: Smoke tests gate publishing
 **Rationale:** A release that cannot scaffold and build a project is worse than no release. The existing `smoke-test-windows-amd64.bat` / `smoke-test-linux-amd64.sh` run against the freshly built binary; on failure no tag or release is created.
 
+### Decision 8: Release build matrix in `.github/workflows/release.yml`
+**Rationale:** The same two-runner matrix serves both `push` and `pull_request` events: pull requests get pre-merge signal, and later release automation (task groups 2 and 4) consumes the uploaded workflow artifacts.
+
+Workflow shape for task group 3:
+- File `.github/workflows/release.yml`, `name: Release`; triggers `push` branches `[main]` and `pull_request` branches `[main]`; top-level `permissions: contents: read`.
+- One `build` job with matrix include entries `{ os: windows-latest, artifact: fun-windows-amd64.exe }` and `{ os: ubuntu-latest, artifact: fun-linux-amd64 }`, `fail-fast: false`.
+- Steps per runner: `actions/checkout@v4`; separate toolchain check steps `gcc --version` and `strip --version` (one step per tool, or explicit `$LASTEXITCODE` handling after each, so a missing `gcc` fails the job even when `strip --version` succeeds); build with the committed script unchanged (`cmd /c build-windows-amd64.bat` on Windows, `./build-linux-amd64.sh` on Linux).
+- Windows smoke test: before running the smoke test save `build/fun-windows-amd64.exe` (the committed-script build output) to `$env:RUNNER_TEMP\fun-windows-amd64.exe`; copy the saved binary to repo-root `fun.exe`; copy `vendor/fundamental` to sibling `../fundamental`; run `cmd /c smoke-test-windows-amd64.bat`; then restore the saved binary to `build/fun-windows-amd64.exe` before artifact upload. The smoke test's `fun.exe build` in the repo root overwrites both `build-windows-amd64.bat` and `build/fun-windows-amd64.exe` with generated/regenerated outputs, so uploading without restoring would not be a committed-script binary.
+- Linux smoke test: run `./smoke-test-linux-amd64.sh` directly; it uses `vendor/fundamental` directly and re-runs the committed `./build-linux-amd64.sh` unchanged, so `build/fun-linux-amd64` is a committed-script binary for upload.
+- Upload: `actions/upload-artifact@v4` with `name: ${{ matrix.artifact }}`, `path: build/${{ matrix.artifact }}`, `if-no-files-found: error`, and no `if: always()`/`if: failure()` or other `if:` override (runs only on default success, so a failing smoke test skips upload). For a single-file path the file is placed at the artifact root under its asset filename (`fun-windows-amd64.exe` / `fun-linux-amd64`), not under a `build/` directory.
+- Artifacts are uploaded on both push and pull request runs. This group adds no tag, commit-push, GitHub Release or publish steps; those come from task groups 2 (`automatic-release`) and 4 (`github-releases`).
+
 ## Risks / Trade-offs
 
 **[Bot pushes directly to `main`]** -> Mitigation: bypass limited to `github-actions[bot]`; the push is fast-forward-only and carries a commit that touches `fun.ini` only and carries `[skip release]`; a rejected push is skipped, never forced
