@@ -10,9 +10,12 @@
  * being applied to whoever happened to poll. A record whose request is gone is
  * discarded; it never completes another request.
  *
- * Include this header after the translation unit has defined NTDDI_VERSION (and
- * WINAPI_FAMILY where the strategy defines it), because <ioringapi.h> gates its
- * declarations on them.
+ * Include ring_ntddi.h before <windows.h> (and this header after it) so the
+ * Windows version macros are pinned first: <ioringapi.h> gates its
+ * declarations on NTDDI_VERSION, and winbase.h's FILE_WRITE_FLAGS /
+ * FILE_FLUSH_MODE declarations depend on the NTDDI_VERSION in effect when
+ * <windows.h> is first included. Define WINAPI_FAMILY before <windows.h> where
+ * the strategy defines it.
  */
 
 #include <stdbool.h>

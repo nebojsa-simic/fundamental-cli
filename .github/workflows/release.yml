@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: fun-windows-amd64.exe
+          - os: ubuntu-latest
+            artifact: fun-linux-amd64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate release workflow
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/check-release-workflow.sh
+
+      - name: Verify gcc
+        run: gcc --version
+
+      - name: Verify strip
+        run: strip --version
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cmd /c build-windows-amd64.bat
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: ./build-linux-amd64.sh
+
+      # The Windows smoke test expects repo-root fun.exe and sibling ../fundamental, and
+      # its `fun.exe build` regenerates build-windows-amd64.bat and overwrites
+      # build/fun-windows-amd64.exe. Save the committed-script binary before the smoke test
+      # and restore it before artifact upload.
+      - name: Save Windows build output
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item -Path build/fun-windows-amd64.exe -Destination "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Force
+
+      - name: Provision Windows smoke-test prerequisites
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination fun.exe -Force
+          if (Test-Path ../fundamental) { Remove-Item -Recurse -Force ../fundamental }
+          Copy-Item -Path vendor/fundamental -Destination ../fundamental -Recurse
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        run: cmd /c smoke-test-windows-amd64.bat
+
+      - name: Restore Windows build output
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination build/fun-windows-amd64.exe -Force
+
+      # The Linux smoke test uses vendor/fundamental directly and re-runs the committed
+      # build-linux-amd64.sh unchanged, so build/fun-linux-amd64 stays a committed-script binary.
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: ./smoke-test-linux-amd64.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: build/${{ matrix.artifact }}
+          if-no-files-found: error

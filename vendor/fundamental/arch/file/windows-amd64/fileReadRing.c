@@ -1,10 +1,8 @@
+#include "ring_ntddi.h"
 #include "fileRead.h"
 #include "fileHandle.h"
 #include "fileAdaptive.h"
 #include "file_error.h"
-
-#undef NTDDI_VERSION
-#define NTDDI_VERSION NTDDI_WIN10_NI
 
 #include "ring_shared.h"
 
