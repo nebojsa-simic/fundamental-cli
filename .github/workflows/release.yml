@@ -136,6 +136,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
       - name: Download artifacts
         if: needs.plan.outputs.build_count != '0'

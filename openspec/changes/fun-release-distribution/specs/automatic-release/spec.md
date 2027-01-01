@@ -283,3 +283,68 @@ The workflow SHALL declare top-level `contents: read`; `plan` SHALL grant only `
 #### Scenario: Finalize permissions
 - **WHEN** the finalizing job creates tags or updates `main`
 - **THEN** its token has `contents: write` and `actions: read`, and it is the only job with `contents: write`
+
+### Requirement: main accepts changes only through pull requests
+Repository merge settings SHALL allow squash merges only. `main` SHALL have an active ruleset on `refs/heads/main` blocking deletion and non-fast-forward updates, requiring squash-only pull request merges, and requiring checks `plan`, `Build (windows-latest)` and `Build (ubuntu-latest)` from integration 15368. The sole bypass actor SHALL be a `DeployKey` (`bypass_mode: always`), used by release finalize (`ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}`).
+
+#### Scenario: Maintainer direct push rejected
+- **WHEN** a repository admin or maintainer pushes a new commit directly to `main` (non-force)
+- **THEN** GitHub rejects the push and `main` is unchanged
+
+#### Scenario: Force-push or deletion blocked
+- **WHEN** a repository admin attempts to force-push or delete `main`
+- **THEN** GitHub rejects the update and `main` is unchanged
+
+#### Scenario: Pull request merge adds one squash commit
+- **WHEN** a pull request containing several commits is squash-merged into `main`
+- **THEN** `git rev-list --count <before>..<after>` is 1 and the new `main` commit has a single parent
+
+#### Scenario: Required checks block merge until green
+- **WHEN** a pull request targets `main` and any required check (`plan`, `Build (windows-latest)`, `Build (ubuntu-latest)`) has not passed
+- **THEN** the pull request cannot be merged
+
+#### Scenario: Required check provenance is GitHub Actions
+- **WHEN** a check run named `plan`, `Build (windows-latest)` or `Build (ubuntu-latest)` passes from an integration other than 15368
+- **THEN** it does not satisfy the required status check and the pull request cannot be merged
+
+#### Scenario: Ruleset bypass is DeployKey only
+- **WHEN** the active ruleset on `refs/heads/main` is read through the ruleset API
+- **THEN** `bypass_actors` contains only a `DeployKey` actor with `bypass_mode: always` and no admin, team, user or Integration bypass
+
+#### Scenario: Release deploy key bypasses the ruleset
+- **WHEN** the release workflow's `finalize` job checks out with `with.ssh-key` set to the exact value `${{ secrets.RELEASE_DEPLOY_KEY }}` and pushes the fast-forward `Release vX.Y.Z [skip release]` version commit to `main`
+- **THEN** the push succeeds because the repository-scoped deploy key is the only bypass actor on the ruleset
+
+#### Scenario: Non-squash merge methods disabled in settings
+- **WHEN** repository merge settings are read
+- **THEN** squash merging is enabled and merge commits and rebase merges are disabled
+
+#### Scenario: Non-squash merge attempts rejected
+- **WHEN** a merge-commit or rebase-merge is attempted on a pull request
+- **THEN** the method is unavailable and the pull request cannot be merged that way
+
+### Requirement: Finalize authenticates git writes with the deploy key
+The `finalize` job's `actions/checkout@v4` step SHALL set its `ssh-key` input to the exact value `${{ secrets.RELEASE_DEPLOY_KEY }}` (other checkout inputs are unchanged) so its git fetches, tag pushes and fast-forward `main` pushes authenticate over SSH with the repository-scoped write deploy key; no other job SHALL receive that secret.
+
+#### Scenario: Finalize checkout uses the deploy key
+- **WHEN** the `finalize` job checks out the repository
+- **THEN** its checkout step sets the `ssh-key` input to the exact value `${{ secrets.RELEASE_DEPLOY_KEY }}` (alongside its other inputs such as fetch-depth/ref) and its `git push` / `git ls-remote` use the SSH remote
+
+#### Scenario: Deploy key secret is confined to finalize
+- **WHEN** `plan` or `build` runs or a workflow runs for a pull request from a fork
+- **THEN** the checkout does not configure `ssh-key` and `RELEASE_DEPLOY_KEY` is not available to that job
+
+#### Scenario: Workflow validator rejects missing or wrong deploy key
+- **WHEN** the workflow validation script runs against a copy where the `finalize` checkout omits `ssh-key` or uses a different value
+- **THEN** validation fails
+
+### Requirement: Branch-naming rules are documented for contributors
+`.github/pull_request_template.md` and `docs/release.md` SHALL document the version-bump branch-naming rule: `major/*` branches bump major, `feature/*` branches bump minor, and any other branch name bumps patch; the PR template SHALL state the release impact of each branch prefix.
+
+#### Scenario: PR template documents branch naming
+- **WHEN** a contributor opens a pull request
+- **THEN** the template states the branch-naming rule (`major/*` major, `feature/*` minor, anything else patch) and its release impact
+
+#### Scenario: Runbook documents branch naming
+- **WHEN** `docs/release.md` is read
+- **THEN** its opening branch-naming section states the same `major/*` / `feature/*` / other version-bump rule

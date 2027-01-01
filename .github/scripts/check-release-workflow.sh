@@ -384,6 +384,23 @@ nested_value_norm() {
     normalize_scalar "$(nested_value "$1" "$2" "$3" "$4")"
 }
 
+# Print the non-empty lines of a step's nested mapping block (e.g. with/env),
+# trimmed of indentation and trailing whitespace.
+section_lines() {
+    local job="$1" i="$2" section="$3"
+    awk -v section="$section" '
+        $0 == "        " section ":" { in_section = 1; next }
+        in_section && /^        [^[:space:]]/ { in_section = 0 }
+        in_section && /^[^[:space:]]/ { in_section = 0 }
+        in_section {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (length(line) > 0) print line
+        }
+    ' "$(step_file "$job" "$i")"
+}
+
 find_step() {
     local job="$1" wanted="$2" i c name
     c="$(step_count "$job")"
@@ -661,8 +678,59 @@ validate_step_keys finalize 2 "name if uses with"
 validate_step_keys finalize 3 "name env run"
 [ "$(step_name finalize "$finalize_checkout")" = "Check out repository" ] || fail "finalize step 1 must be Check out repository"
 [ "$(step_value_norm finalize "$finalize_checkout" uses)" = "actions/checkout@v4" ] || fail "finalize checkout must use actions/checkout@v4"
-[ "$(nested_value_norm finalize "$finalize_checkout" with fetch-depth)" = "0" ] || fail "finalize checkout must fetch full history (fetch-depth: 0)"
-[ "$(nested_value_norm finalize "$finalize_checkout" with fetch-tags)" = "true" ] || fail "finalize checkout must fetch tags (fetch-tags: true)"
+# Finalize checkout with block: exactly fetch-depth: 0, fetch-tags: true and the
+# deploy-key ssh-key input (no missing, duplicate or extra inputs).
+finalize_with_lines="$(section_lines finalize "$finalize_checkout" with)"
+[ -n "$finalize_with_lines" ] || fail "finalize checkout must declare a with block"
+finalize_with_seen=" "
+while IFS= read -r with_line; do
+    [ -n "$with_line" ] || continue
+    case "$with_line" in
+        *:*) ;;
+        *) fail "finalize checkout with block has invalid line: $with_line" ;;
+    esac
+    with_key="$(normalize_scalar "${with_line%%:*}")"
+    with_val="$(normalize_scalar "${with_line#*:}")"
+    case "$with_key" in
+        fetch-depth|fetch-tags|ssh-key) ;;
+        *) fail "finalize checkout with block must only set fetch-depth, fetch-tags and ssh-key (unexpected: $with_key)" ;;
+    esac
+    case "$finalize_with_seen" in
+        *" $with_key "*) fail "finalize checkout with block has duplicate key: $with_key" ;;
+    esac
+    finalize_with_seen="$finalize_with_seen$with_key "
+    case "$with_key" in
+        fetch-depth)
+            [ "$with_val" = "0" ] || fail "finalize checkout must fetch full history (fetch-depth: 0)" ;;
+        fetch-tags)
+            [ "$with_val" = "true" ] || fail "finalize checkout must fetch tags (fetch-tags: true)" ;;
+        ssh-key)
+            [ "$with_val" = '${{ secrets.RELEASE_DEPLOY_KEY }}' ] \
+                || fail "finalize checkout ssh-key must be exactly \${{ secrets.RELEASE_DEPLOY_KEY }}" ;;
+    esac
+done <<< "$finalize_with_lines"
+for finalize_with_required in fetch-depth fetch-tags ssh-key; do
+    case "$finalize_with_seen" in
+        *" $finalize_with_required "*) ;;
+        *) fail "finalize checkout with block is missing required key: $finalize_with_required" ;;
+    esac
+done
+# The deploy-key secret and ssh-key input are confined to the finalize checkout.
+ssh_key_occurrences="$({ grep -oF 'ssh-key' "$wf" || true; } | wc -l | tr -d ' ')"
+[ "$ssh_key_occurrences" -eq 1 ] || fail "workflow must configure ssh-key exactly once (finalize checkout), found $ssh_key_occurrences occurrence(s)"
+deploy_key_secret_occurrences="$({ grep -oF 'RELEASE_DEPLOY_KEY' "$wf" || true; } | wc -l | tr -d ' ')"
+[ "$deploy_key_secret_occurrences" -eq 1 ] || fail "RELEASE_DEPLOY_KEY must be referenced exactly once (finalize checkout ssh-key), found $deploy_key_secret_occurrences occurrence(s)"
+for check_job in plan build finalize; do
+    check_job_count="$(step_count "$check_job")"
+    for check_idx in $(seq 1 "$check_job_count"); do
+        if [ "$check_job" = "finalize" ] && [ "$check_idx" -eq "$finalize_checkout" ]; then
+            ssh_key_lines="$(grep -cE '^[[:space:]]*ssh-key[[:space:]]*:' "$(step_file "$check_job" "$check_idx")" || true)"
+            [ "$ssh_key_lines" -eq 1 ] || fail "finalize checkout must set exactly one ssh-key input"
+        elif grep -qE '^[[:space:]]*ssh-key[[:space:]]*:' "$(step_file "$check_job" "$check_idx")"; then
+            fail "ssh-key input is only allowed on the finalize checkout (found in $check_job step $check_idx)"
+        fi
+    done
+done
 [ "$(step_name finalize "$finalize_download")" = "Download artifacts" ] || fail "finalize step 2 must be Download artifacts"
 [ "$(step_value_norm finalize "$finalize_download" if)" = "needs.plan.outputs.build_count != '0'" ] \
     || fail "download artifacts step must be guarded by needs.plan.outputs.build_count != '0'"
