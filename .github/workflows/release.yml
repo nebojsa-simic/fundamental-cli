@@ -137,8 +137,15 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Download artifacts
+        if: needs.plan.outputs.build_count != '0'
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
       - name: Finalize releases
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASES: ${{ needs.plan.outputs.releases }}
+          ARTIFACTS_DIR: artifacts
         run: bash .github/scripts/release-finalize.sh

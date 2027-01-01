@@ -29,7 +29,9 @@ normalize_scalar() {
 }
 
 # Validate structure without comments (full-line and trailing YAML comments).
-tr -d '\r' < "$workflow" \
+# Normalize CR to LF first so lone-CR line breaks (YAML line breaks) split
+# lines instead of letting later content hide inside a comment.
+tr '\r' '\n' < "$workflow" \
     | sed -E -e '/^[[:space:]]*#/d' -e 's/[[:space:]]+#.*$//' \
     | sed '/^[[:space:]]*$/d' > "$tmpdir/wf"
 wf="$tmpdir/wf"
@@ -54,6 +56,63 @@ BEGIN { sq = sprintf("%c", 39) }
 }
 ' "$wf")"
 [ -z "$quoted_key_line" ] || fail "quoted YAML mapping keys are not allowed: $quoted_key_line"
+
+# Reject unquoted YAML mapping keys with whitespace before the colon
+# (runs-on : ubuntu-latest, merge-multiple : false, env : {...}) so valid YAML
+# cannot bypass the key allow-lists and nested-key/env assertions below.
+whitespace_key_line="$(awk '
+{
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/^-[[:space:]]+/, "", line)
+    if (line ~ /^[A-Za-z_][A-Za-z0-9_.-]*[[:space:]]+:/) { print $0; exit }
+}
+' "$wf")"
+[ -z "$whitespace_key_line" ] || fail "YAML mapping keys must not contain whitespace before ':': $whitespace_key_line"
+
+# Reject YAML node properties/aliases/tags, explicit key/value indicators and
+# multi-word/non-standard mapping keys so valid YAML forms cannot bypass the
+# key allow-lists and nested assertions below. Multi-line block scalar contents
+# (e.g. run: |) are skipped by indentation.
+invalid_mapping_line="$(awk '
+function indent_of(s) {
+    match(s, /^[[:space:]]*/)
+    return RLENGTH
+}
+BEGIN { block_indent = -1 }
+{
+    raw = $0
+    if (block_indent >= 0) {
+        if (raw ~ /^[[:space:]]*$/) next
+        if (indent_of(raw) > block_indent) next
+        block_indent = -1
+    }
+    line = raw
+    sub(/^[[:space:]]+/, "", line)
+    if (line ~ /^-[[:space:]]+/) {
+        sub(/^-[[:space:]]+/, "", line)
+    }
+    if (line ~ /^[&*!]/ || line ~ /^\?([[:space:]]|$)/ || line ~ /^:([[:space:]]|$)/) {
+        print raw
+        exit
+    }
+    colon = index(line, ":")
+    if (colon == 0) {
+        print raw
+        exit
+    }
+    prefix = substr(line, 1, colon - 1)
+    if (prefix !~ /^[A-Za-z_][A-Za-z0-9_-]*$/) {
+        print raw
+        exit
+    }
+    rest = substr(line, colon + 1)
+    if (rest ~ /^[[:space:]]*[|>][0-9]*[+-]?[[:space:]]*$/) {
+        block_indent = indent_of(raw)
+    }
+}
+' "$wf")"
+[ -z "$invalid_mapping_line" ] || fail "unsupported or malformed YAML mapping line: $invalid_mapping_line"
 
 # Top-level shape: name, on, permissions, concurrency, jobs only.
 unexpected_top_line="$(awk '/^[^[:space:]]/ && $0 !~ /^(name|on|permissions|concurrency|jobs)[[:space:]]*:/ { print; exit }' "$wf")"
@@ -289,9 +348,11 @@ step_has_key() {
 
 validate_step_keys() {
     local job="$1" idx="$2" allowed="$3"
-    local file key seen=" " name
+    local file key seen=" " name unexpected
     file="$(step_file "$job" "$idx")"
     name="$(step_name "$job" "$idx")"
+    unexpected="$(grep -E '^        [^[:space:]]' "$file" | grep -Ev '^        [A-Za-z_][A-Za-z0-9_-]*:' | head -n 1 || true)"
+    [ -z "$unexpected" ] || fail "unexpected step-level content in $job step $idx ($name): $unexpected"
     seen="$seen name "
     while IFS= read -r key; do
         [ -n "$key" ] || continue
@@ -442,6 +503,11 @@ for job in plan build finalize; do
         uses="$(step_value_norm "$job" "$i" uses || true)"
         case "$uses" in
             ''|'actions/checkout@v4'|'actions/upload-artifact@v4') ;;
+            'actions/download-artifact@v4')
+                [ "$job" = "finalize" ] || fail "actions/download-artifact@v4 is only allowed in the finalize job"
+                [ "$(step_name "$job" "$i")" = "Download artifacts" ] \
+                    || fail "actions/download-artifact@v4 is only allowed for the finalize Download artifacts step"
+                ;;
             *) fail "unexpected action in $job step $i: $uses" ;;
         esac
         if grep -q 'continue-on-error:' "$(step_file "$job" "$i")"; then
@@ -586,21 +652,53 @@ expected_finalize_if="always() && github.event_name == 'push' && needs.plan.resu
 validate_timeout finalize "$(job_key_value_norm finalize timeout-minutes)"
 validate_job_permissions finalize 'contents=write' 'actions=read'
 
-[ "$(step_count finalize)" -eq 2 ] || fail "finalize job must contain exactly the checkout and finalize steps"
+[ "$(step_count finalize)" -eq 3 ] || fail "finalize job must contain exactly the checkout, download-artifacts and finalize steps"
 finalize_checkout=1
-finalize_step=2
+finalize_download=2
+finalize_step=3
 validate_step_keys finalize 1 "name uses with"
-validate_step_keys finalize 2 "name env run"
+validate_step_keys finalize 2 "name if uses with"
+validate_step_keys finalize 3 "name env run"
 [ "$(step_name finalize "$finalize_checkout")" = "Check out repository" ] || fail "finalize step 1 must be Check out repository"
 [ "$(step_value_norm finalize "$finalize_checkout" uses)" = "actions/checkout@v4" ] || fail "finalize checkout must use actions/checkout@v4"
 [ "$(nested_value_norm finalize "$finalize_checkout" with fetch-depth)" = "0" ] || fail "finalize checkout must fetch full history (fetch-depth: 0)"
 [ "$(nested_value_norm finalize "$finalize_checkout" with fetch-tags)" = "true" ] || fail "finalize checkout must fetch tags (fetch-tags: true)"
-[ "$(step_name finalize "$finalize_step")" = "Finalize releases" ] || fail "finalize step 2 must be Finalize releases"
+[ "$(step_name finalize "$finalize_download")" = "Download artifacts" ] || fail "finalize step 2 must be Download artifacts"
+[ "$(step_value_norm finalize "$finalize_download" if)" = "needs.plan.outputs.build_count != '0'" ] \
+    || fail "download artifacts step must be guarded by needs.plan.outputs.build_count != '0'"
+[ "$(step_value_norm finalize "$finalize_download" uses)" = "actions/download-artifact@v4" ] \
+    || fail "download artifacts step must use actions/download-artifact@v4"
+[ "$(nested_value_norm finalize "$finalize_download" with path)" = "artifacts" ] \
+    || fail "download artifacts step must set with path: artifacts"
+download_with_lines="$(awk '
+    /^        with:$/ { in_with = 1; next }
+    in_with && /^          / { print; next }
+    in_with && /^        [^[:space:]]/ { exit }
+    in_with && /^[^[:space:]]/ { exit }
+    in_with { print }
+' "$(step_file finalize "$finalize_download")")"
+expected_download_with="          path: artifacts"
+[ "$download_with_lines" = "$expected_download_with" ] \
+    || fail "download artifacts step must only set with.path: artifacts"
+if step_has_key finalize "$finalize_download" env; then fail "download artifacts step must not set env"; fi
+[ "$finalize_download" -lt "$finalize_step" ] || fail "download artifacts step must run before Finalize releases"
+[ "$(step_name finalize "$finalize_step")" = "Finalize releases" ] || fail "finalize step 3 must be Finalize releases"
 [ "$(step_value_norm finalize "$finalize_step" run)" = "bash .github/scripts/release-finalize.sh" ] || fail "finalize step must run release-finalize.sh"
 [ "$(nested_value_norm finalize "$finalize_step" env GH_TOKEN)" = '${{ github.token }}' ] || fail "finalize step must set env GH_TOKEN: \${{ github.token }}"
 [ "$(nested_value_norm finalize "$finalize_step" env RELEASES)" = '${{ needs.plan.outputs.releases }}' ] || fail "finalize step must pass env RELEASES: \${{ needs.plan.outputs.releases }}"
+[ "$(nested_value_norm finalize "$finalize_step" env ARTIFACTS_DIR)" = "artifacts" ] || fail "finalize step must pass env ARTIFACTS_DIR: artifacts"
 if step_has_key finalize "$finalize_step" uses; then fail "finalize step must not use an external action"; fi
 if step_has_key finalize "$finalize_step" if; then fail "finalize step must not have an if guard"; fi
+download_action_count=0
+for job in plan build finalize; do
+    job_count="$(step_count "$job")"
+    for i in $(seq 1 "$job_count"); do
+        if [ "$(step_value_norm "$job" "$i" uses || true)" = "actions/download-artifact@v4" ]; then
+            download_action_count=$((download_action_count + 1))
+        fi
+    done
+done
+[ "$download_action_count" -eq 1 ] || fail "expected exactly one actions/download-artifact@v4 step, found $download_action_count"
 
 # ---------------------------------------------------------------------------
 # Forbidden tokens: no direct git/tag/push/commit, release publication or force-push.

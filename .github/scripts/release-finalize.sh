@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Finalize planned releases: verify run-scoped artifacts, create version commits
-# and tags, push tags, and fast-forward main only when safe.
+# and tags, push tags, publish GitHub Releases (draft -> upload -> verify ->
+# publish), and fast-forward main only after publication succeeds.
 #
 # Inputs (environment):
 #   RELEASES            JSON array emitted by release-plan.sh
-#   GITHUB_REPOSITORY   owner/repo for the run-artifacts API call
+#   GITHUB_REPOSITORY   owner/repo for GitHub API calls
 #   GITHUB_RUN_ID       workflow run id (artifacts are scoped to this run)
-#   GH_TOKEN            GitHub token for gh api (supplied by the workflow)
+#   GH_TOKEN            GitHub token for gh api/release commands (supplied by the workflow)
+#   ARTIFACTS_DIR       local downloaded artifacts root (default: artifacts)
 set -euo pipefail
 
 fail() {
@@ -19,6 +21,17 @@ set_version_script="$script_dir/set-fun-ini-version.sh"
 version_commit_script="$script_dir/release-version-commit.sh"
 [ -f "$set_version_script" ] || fail "missing helper script: $set_version_script"
 [ -f "$version_commit_script" ] || fail "missing helper script: $version_commit_script"
+
+ARTIFACTS_DIR="${ARTIFACTS_DIR:-artifacts}"
+
+# Single source of truth for the two binaries and their four release assets.
+EXPECTED_BINARIES=(fun-windows-amd64.exe fun-linux-amd64)
+EXPECTED_ASSETS=()
+for binary in "${EXPECTED_BINARIES[@]}"; do
+    EXPECTED_ASSETS+=("$binary" "$binary.sha256")
+done
+EXPECTED_ASSETS_JSON="$(printf '%s\n' "${EXPECTED_ASSETS[@]}" | jq -R . | jq -sc .)"
+unset binary
 
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
@@ -147,11 +160,382 @@ has_run_artifact() {
 }
 
 declare -a unreleased=()
+declare -a publication_failures=()
 
 record_unreleased() {
     local sha="$1" reason="$2" subject
     subject="$(git log -1 --format=%s "$sha" 2>/dev/null || true)"
     unreleased+=("$sha $subject ($reason)")
+}
+
+record_publication_failure() {
+    local tag="$1" commit="$2" reason="$3"
+    reason="$(printf '%s' "$reason" | tr '\r\n' '  ')"
+    publication_failures+=("$tag $commit (release publication failed: $reason)")
+}
+
+# ---------------------------------------------------------------------------
+# GitHub Release publication
+# ---------------------------------------------------------------------------
+
+publication_error=""
+pub_fail() {
+    publication_error="$*"
+    return 1
+}
+
+# Query the release by tag. Only an HTTP 404 with JSON message "Not Found" is a
+# missing release; every other outcome is treated as a publication failure.
+release_lookup_status=""
+release_lookup_body=""
+release_lookup() {
+    local tag="$1" raw=""
+    # A non-zero gh exit status is expected for HTTP errors (404, 401, 5xx) while
+    # --include still prints the status line and JSON body; classification below
+    # relies on those instead of the exit status.
+    raw="$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null)" || true
+    raw="$(printf '%s' "$raw" | tr -d '\r')"
+    release_lookup_status="$(printf '%s\n' "$raw" | sed -n '1s/^HTTP\/[^ ]* \([0-9][0-9][0-9]\).*/\1/p')"
+    release_lookup_body="$(printf '%s\n' "$raw" | awk 'found { print } !found && $0 == "" { found = 1 }')"
+    return 0
+}
+
+release_api_get() {
+    local tag="$1" raw
+    raw="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null)" || return 1
+    printf '%s' "$raw"
+}
+
+stage_asset() {
+    local artifact="$1" asset="$2" staging_dir="$3"
+    local local_path="$ARTIFACTS_DIR/$artifact/$asset"
+    local response candidates candidate artifact_id run_id run_response run_trust trusted_run_id dl_dir
+
+    if [ -f "$local_path" ]; then
+        if ! cp "$local_path" "$staging_dir/$asset"; then
+            pub_fail "failed to stage local artifact $asset for $artifact"
+            return 1
+        fi
+        return 0
+    fi
+
+    if ! response="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100" 2>/dev/null)"; then
+        pub_fail "repository artifact lookup failed for $artifact"
+        return 1
+    fi
+    if ! candidates="$(printf '%s' "$response" | jq -s -r '
+        if length == 0 then error("empty artifact lookup response") else . end
+        | [ .[] | if type == "array" then .[]
+                elif (type == "object" and (.artifacts | type) == "array") then .artifacts[]
+                else error("unexpected artifact lookup response") end ]
+        | map(if type != "object" then error("unexpected artifact entry") else . end)
+        | map(select((.expired == false)
+            and ((.id | type) == "number")
+            and ((.workflow_run | type) == "object")
+            and ((.workflow_run.id | type) == "number")
+            and (.workflow_run.head_branch == "main")
+            and ((.workflow_run.repository_id | type) == "number")
+            and ((.workflow_run.head_repository_id | type) == "number")
+            and (.workflow_run.repository_id == .workflow_run.head_repository_id)))
+        | sort_by(.id) | reverse
+        | .[] | "\(.id) \(.workflow_run.id)"
+    ' 2>/dev/null)"; then
+        pub_fail "invalid repository artifact lookup response for $artifact"
+        return 1
+    fi
+
+    trusted_run_id=""
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        read -r artifact_id run_id <<< "$candidate"
+        if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            pub_fail "invalid workflow run id for repository artifact $artifact"
+            return 1
+        fi
+        if ! run_response="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" 2>/dev/null)"; then
+            pub_fail "failed to verify workflow run $run_id for $artifact"
+            return 1
+        fi
+        if ! run_trust="$(printf '%s' "$run_response" | jq -r '
+            if type != "object"
+               or (.event | type) != "string"
+               or (.head_branch | type) != "string"
+               or (.path | type) != "string"
+               or (.repository | type) != "object"
+               or (.repository.id | type) != "number"
+               or (.head_repository | type) != "object"
+               or (.head_repository.id | type) != "number"
+            then error("malformed workflow run response")
+            else
+                ((.event == "push")
+                 and (.head_branch == "main")
+                 and (.path == ".github/workflows/release.yml")
+                 and (.repository.id == .head_repository.id))
+                | tostring
+            end
+        ' 2>/dev/null)"; then
+            pub_fail "invalid workflow run response for $run_id"
+            return 1
+        fi
+        if [ "$run_trust" = "true" ]; then
+            trusted_run_id="$run_id"
+            break
+        fi
+    done <<< "$candidates"
+
+    if [ -z "$trusted_run_id" ]; then
+        pub_fail "no trusted repository artifact found for $artifact"
+        return 1
+    fi
+    run_id="$trusted_run_id"
+
+    if ! dl_dir="$(mktemp -d "$workdir/download-XXXXXX")"; then
+        pub_fail "failed to create download directory for $artifact"
+        return 1
+    fi
+    if ! gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$dl_dir" >/dev/null 2>&1; then
+        rm -rf "$dl_dir"
+        pub_fail "repository artifact download failed for $artifact"
+        return 1
+    fi
+    if [ ! -f "$dl_dir/$asset" ]; then
+        rm -rf "$dl_dir"
+        pub_fail "downloaded repository artifact $artifact is missing $asset"
+        return 1
+    fi
+    if ! cp "$dl_dir/$asset" "$staging_dir/$asset"; then
+        rm -rf "$dl_dir"
+        pub_fail "failed to stage downloaded repository artifact $asset"
+        return 1
+    fi
+    rm -rf "$dl_dir"
+    return 0
+}
+
+prepare_release_assets() {
+    local tag="$1" version="$2" staging_dir="$3"
+    local binary asset digest checksum_file
+
+    rm -rf "$staging_dir"
+    if ! mkdir -p "$staging_dir"; then
+        pub_fail "failed to create staging directory for $tag"
+        return 1
+    fi
+    for binary in "${EXPECTED_BINARIES[@]}"; do
+        stage_asset "v${version}-${binary}" "$binary" "$staging_dir" || return 1
+    done
+
+    for binary in "${EXPECTED_BINARIES[@]}"; do
+        asset="$binary"
+        if ! digest="$(sha256sum "$staging_dir/$asset" | awk '{print $1}')"; then
+            pub_fail "failed to compute checksum for $asset"
+            return 1
+        fi
+        if ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+            pub_fail "invalid checksum computed for $asset"
+            return 1
+        fi
+        checksum_file="$staging_dir/$asset.sha256"
+        if ! printf '%s  %s\n' "$digest" "$asset" > "$checksum_file"; then
+            pub_fail "failed to write checksum file for $asset"
+            return 1
+        fi
+        if ! (cd "$staging_dir" && sha256sum -c "$asset.sha256" >/dev/null 2>&1); then
+            pub_fail "checksum verification failed for $asset"
+            return 1
+        fi
+    done
+    return 0
+}
+
+normalize_note_text() {
+    printf '%s' "$1" | LC_ALL=C tr '\001-\037\177' ' '
+}
+
+escape_markdown() {
+    local text="$1" out="" i c
+    for ((i = 0; i < ${#text}; i++)); do
+        c="${text:i:1}"
+        case "$c" in
+            '\'|'`'|'*'|'_'|'{'|'}'|'['|']'|'('|')'|'#'|'+'|'-'|'.'|'!'|'|'|'~'|'<'|'>')
+                out+="\\$c"
+                ;;
+            *)
+                out+="$c"
+                ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+write_release_notes() {
+    local commit="$1" version="$2" branch="$3" pr_number="$4" pr_title="$5" pr_url="$6" notes_file="$7"
+    local subject short url sanitized_title sanitized_subject
+
+    if [ -n "$pr_number" ]; then
+        if [ -z "$pr_title" ] || [ -z "$pr_url" ]; then
+            pub_fail "planned entry for v$version has incomplete pull request metadata"
+            return 1
+        fi
+        if ! sanitized_title="$(normalize_note_text "$pr_title")"; then
+            pub_fail "failed to sanitize release notes for v$version"
+            return 1
+        fi
+        sanitized_title="$(escape_markdown "$sanitized_title")"
+        if ! {
+            printf '## %s\n\nMerged pull request #%s: %s\n' "$sanitized_title" "$pr_number" "$pr_url"
+            case "$branch" in
+                major/*)
+                    printf '\n## Breaking changes\n- #%s %s (%s)\n' "$pr_number" "$sanitized_title" "$pr_url"
+                    ;;
+            esac
+        } > "$notes_file"; then
+            pub_fail "failed to write release notes for v$version"
+            return 1
+        fi
+        return 0
+    fi
+
+    if ! subject="$(git log -1 --format=%s "$commit" 2>/dev/null)"; then
+        pub_fail "failed to read released commit subject for $commit"
+        return 1
+    fi
+    if [ -z "$subject" ]; then
+        pub_fail "empty released commit subject for $commit"
+        return 1
+    fi
+    if ! sanitized_subject="$(normalize_note_text "$subject")"; then
+        pub_fail "failed to sanitize release notes for v$version"
+        return 1
+    fi
+    sanitized_subject="$(escape_markdown "$sanitized_subject")"
+    short="${commit:0:7}"
+    url="https://github.com/$GITHUB_REPOSITORY/commit/$commit"
+    if ! printf '## %s\n\nReleased commit %s: %s\n' "$sanitized_subject" "$short" "$url" > "$notes_file"; then
+        pub_fail "failed to write release notes for v$version"
+        return 1
+    fi
+    return 0
+}
+
+publish_release() {
+    local tag="$1" commit="$2" version="$3" branch="$4" pr_number="$5" pr_title="$6" pr_url="$7"
+    local staging_dir="$workdir/publish-$tag"
+    local notes_file="$workdir/notes-$tag.md"
+    local release_json release_body classification asset
+    local -a upload_files=()
+
+    release_lookup "$tag"
+    if [ -z "$release_lookup_status" ]; then
+        pub_fail "release lookup failed for $tag"
+        return 1
+    fi
+
+    case "$release_lookup_status" in
+        200)
+            release_json="$release_lookup_body"
+            if ! printf '%s' "$release_json" | jq -e 'type == "object" and (.draft | type == "boolean")' >/dev/null 2>&1; then
+                pub_fail "release lookup returned unexpected JSON for $tag"
+                return 1
+            fi
+            if printf '%s' "$release_json" | jq -e '.draft == false' >/dev/null 2>&1; then
+                # Existing published release: no-op without artifacts or asset verification.
+                return 0
+            fi
+            if ! printf '%s' "$release_json" | jq -e '(.assets | type == "array") and all(.assets[]; type == "object" and (.name | type == "string"))' >/dev/null 2>&1; then
+                pub_fail "release lookup returned invalid draft assets for $tag"
+                return 1
+            fi
+            if ! classification="$(printf '%s' "$release_json" | jq -r --argjson expected "$EXPECTED_ASSETS_JSON" '
+                [ .assets[].name ] as $names
+                | ($names | length) as $len
+                | ($names | unique | length) as $uniq
+                | ($names - $expected) as $unexpected
+                | ($expected - $names) as $missing
+                | if ($unexpected | length) > 0 or $uniq != $len then
+                    "unexpected:" + (($unexpected + [if $uniq != $len then "duplicate-asset" else empty end]) | join(","))
+                  elif ($missing | length) == 0 then "exact"
+                  else "incomplete" end
+            ' 2>/dev/null)"; then
+                pub_fail "failed to inspect draft assets for $tag"
+                return 1
+            fi
+            case "$classification" in
+                exact)
+                    if ! gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false >/dev/null 2>&1; then
+                        pub_fail "failed to publish draft release for $tag"
+                        return 1
+                    fi
+                    return 0
+                    ;;
+                incomplete)
+                    ;;
+                unexpected:*)
+                    pub_fail "draft release for $tag has unexpected assets: ${classification#unexpected:}"
+                    return 1
+                    ;;
+                *)
+                    pub_fail "failed to classify draft assets for $tag"
+                    return 1
+                    ;;
+            esac
+            ;;
+        404)
+            release_body="$release_lookup_body"
+            if ! printf '%s' "$release_body" | jq -e 'type == "object" and (.message // null) == "Not Found"' >/dev/null 2>&1; then
+                pub_fail "release lookup returned unexpected 404 response for $tag"
+                return 1
+            fi
+            ;;
+        *)
+            pub_fail "release lookup failed for $tag (HTTP $release_lookup_status)"
+            return 1
+            ;;
+    esac
+
+    if ! prepare_release_assets "$tag" "$version" "$staging_dir"; then
+        return 1
+    fi
+
+    if [ "$release_lookup_status" = "404" ]; then
+        if ! write_release_notes "$commit" "$version" "$branch" "$pr_number" "$pr_title" "$pr_url" "$notes_file"; then
+            return 1
+        fi
+        if ! gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$tag" --notes-file "$notes_file" >/dev/null 2>&1; then
+            pub_fail "failed to create draft release for $tag"
+            return 1
+        fi
+    fi
+
+    for asset in "${EXPECTED_ASSETS[@]}"; do
+        upload_files+=("$staging_dir/$asset")
+    done
+    if ! gh release upload "$tag" \
+        "${upload_files[@]}" \
+        --repo "$GITHUB_REPOSITORY" --clobber >/dev/null 2>&1; then
+        pub_fail "failed to upload release assets for $tag"
+        return 1
+    fi
+
+    if ! release_json="$(release_api_get "$tag")"; then
+        pub_fail "failed to verify release assets for $tag"
+        return 1
+    fi
+    if ! printf '%s' "$release_json" | jq -e --argjson expected "$EXPECTED_ASSETS_JSON" '
+        type == "object" and
+        (.assets | type == "array") and
+        all(.assets[]; type == "object" and (.name | type == "string")) and
+        ([.assets[].name] | sort) == ($expected | sort)
+    ' >/dev/null 2>&1; then
+        pub_fail "release asset verification failed for $tag (expected exactly the four release assets)"
+        return 1
+    fi
+
+    if ! gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false >/dev/null 2>&1; then
+        pub_fail "failed to publish release for $tag"
+        return 1
+    fi
+    return 0
 }
 
 releases_json="${RELEASES:-}"
@@ -176,10 +560,13 @@ type == "array" and all(.[];
   (.artifacts | type == "object") and
   (.artifacts.windows | type == "string") and
   (.artifacts.linux | type == "string") and
-  (.artifacts.windows == ("v" + .version + "-fun-windows-amd64.exe")) and
-  (.artifacts.linux == ("v" + .version + "-fun-linux-amd64"))
+  (.artifacts.windows == ("v" + .version + "-" + $win_asset)) and
+  (.artifacts.linux == ("v" + .version + "-" + $linux_asset))
 )'
-printf '%s' "$releases_json" | jq -e "$plan_schema_filter" >/dev/null 2>&1 \
+printf '%s' "$releases_json" | jq -e \
+    --arg win_asset "${EXPECTED_BINARIES[0]}" \
+    --arg linux_asset "${EXPECTED_BINARIES[1]}" \
+    "$plan_schema_filter" >/dev/null 2>&1 \
     || fail "RELEASES contains malformed release entries"
 release_count="$(printf '%s' "$releases_json" | jq 'length')"
 
@@ -193,6 +580,10 @@ for ((i = 0; i < release_count; i++)); do
     commit="$(printf '%s' "$entry" | jq -r '.commit')"
     version="$(printf '%s' "$entry" | jq -r '.version')"
     tag="$(printf '%s' "$entry" | jq -r '.tag')"
+    branch="$(printf '%s' "$entry" | jq -r 'if (.branch // null) == null then "" else (.branch | tostring) end')"
+    pr_number="$(printf '%s' "$entry" | jq -r 'if (.pr_number // null) == null then "" else (.pr_number | tostring) end')"
+    pr_title="$(printf '%s' "$entry" | jq -r 'if (.pr_title // null) == null then "" else (.pr_title | tostring) end')"
+    pr_url="$(printf '%s' "$entry" | jq -r 'if (.pr_url // null) == null then "" else (.pr_url | tostring) end')"
 
     is_semver "$version" || fail "invalid planned version '$version'"
     [ "$tag" = "v$version" ] || fail "planned tag '$tag' does not match version '$version'"
@@ -210,8 +601,10 @@ for ((i = 0; i < release_count; i++)); do
 
     win_artifact="$(printf '%s' "$entry" | jq -r 'if (.artifacts | type) == "object" and (.artifacts.windows | type) == "string" then .artifacts.windows else "" end')"
     linux_artifact="$(printf '%s' "$entry" | jq -r 'if (.artifacts | type) == "object" and (.artifacts.linux | type) == "string" then .artifacts.linux else "" end')"
-    if [ "$win_artifact" != "v${version}-fun-windows-amd64.exe" ] \
-        || [ "$linux_artifact" != "v${version}-fun-linux-amd64" ]; then
+    expected_win_artifact="v${version}-${EXPECTED_BINARIES[0]}"
+    expected_linux_artifact="v${version}-${EXPECTED_BINARIES[1]}"
+    if [ "$win_artifact" != "$expected_win_artifact" ] \
+        || [ "$linux_artifact" != "$expected_linux_artifact" ]; then
         fail "planned entry for $tag has invalid artifact names"
     fi
 
@@ -232,6 +625,19 @@ for ((i = 0; i < release_count; i++)); do
         fi
         if [ -z "$main_tip" ] || [ "$commit" != "$main_tip" ]; then
             echo "Skipping retry for $tag: remote main is no longer the version commit parent"
+            continue
+        fi
+        publication_error=""
+        if ! publish_release "$tag" "$commit" "$version" "$branch" "$pr_number" "$pr_title" "$pr_url"; then
+            echo "error: release publication failed for $tag ($commit): $publication_error" >&2
+            record_publication_failure "$tag" "$commit" "$publication_error"
+            continue
+        fi
+        if ! main_tip="$(remote_main_tip)"; then
+            exit 1
+        fi
+        if [ -z "$main_tip" ] || [ "$commit" != "$main_tip" ]; then
+            echo "Skipping retry main update for $tag: remote main moved during publication"
             continue
         fi
         if ! git push origin "$tag_commit:refs/heads/main"; then
@@ -284,6 +690,13 @@ for ((i = 0; i < release_count; i++)); do
         continue
     fi
 
+    publication_error=""
+    if ! publish_release "$tag" "$commit" "$version" "$branch" "$pr_number" "$pr_title" "$pr_url"; then
+        echo "error: release publication failed for $tag ($commit): $publication_error" >&2
+        record_publication_failure "$tag" "$commit" "$publication_error"
+        continue
+    fi
+
     if ! main_tip="$(remote_main_tip)"; then
         exit 1
     fi
@@ -296,12 +709,21 @@ for ((i = 0; i < release_count; i++)); do
     fi
 done
 
+exit_status=0
 if [ "${#unreleased[@]}" -gt 0 ]; then
     echo "Unreleased commits:" >&2
     for item in "${unreleased[@]}"; do
         echo "  $item" >&2
     done
-    exit 1
+    exit_status=1
 fi
+if [ "${#publication_failures[@]}" -gt 0 ]; then
+    echo "Release publication failures:" >&2
+    for item in "${publication_failures[@]}"; do
+        echo "  $item" >&2
+    done
+    exit_status=1
+fi
+[ "$exit_status" -eq 0 ] || exit 1
 
 echo "Release finalization complete"
