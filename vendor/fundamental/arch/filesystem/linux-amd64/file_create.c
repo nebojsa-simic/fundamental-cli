@@ -1,12 +1,10 @@
 #include <stddef.h>
 
 /*
- * Freestanding file creation.
+ * Freestanding file-create unit.
  *
- * Uses the raw x86_64 `open`/`close` syscalls so `-nostdlib -ffreestanding`
- * builds can create and truncate files without a C runtime. `open` creates a
- * new file with mode 0644 (subject to the process umask) or truncates an
- * existing file while preserving its mode.
+ * Creates or truncates a zero-length regular file through raw x86_64 open and
+ * close syscalls so `-nostdlib -ffreestanding` builds reach the kernel directly.
  */
 
 #define SYS_open 2
@@ -16,6 +14,15 @@
 #define O_CREAT 00000100
 #define O_TRUNC 00001000
 #define CREATE_MODE 0644
+
+#ifdef FUNDAMENTAL_TEST_FILE_CREATE_SEAMS
+static int g_test_close_failure;
+
+void fun_test_file_create_set_close_failure(int enabled)
+{
+	g_test_close_failure = enabled ? 1 : 0;
+}
+#endif
 
 static inline long syscall1(long n, long a1)
 {
@@ -47,8 +54,12 @@ int fun_platform_file_create(const char *path)
 	if (fd < 0)
 		return -1;
 
-	long close_ret = syscall1(SYS_close, fd);
-	if (close_ret < 0)
+	long close_result = syscall1(SYS_close, fd);
+#ifdef FUNDAMENTAL_TEST_FILE_CREATE_SEAMS
+	if (g_test_close_failure)
+		close_result = -1;
+#endif
+	if (close_result < 0)
 		return -1;
 	return 0;
 }
