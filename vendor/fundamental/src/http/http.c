@@ -454,7 +454,7 @@ static ErrorResult apply_redirect(HttpState *st, const char *loc, size_t loclen)
 			new_path_len = 1 + rest;
 		} else {
 			size_t rest = loclen - host_end;
-			if (rest == 0 || rest >= sizeof(new_path))
+			if (rest >= sizeof(new_path))
 				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
 			if (!valid_visible_ascii(loc + host_end, rest))
 				return ERROR_RESULT_TLS_PROTOCOL_ERROR;

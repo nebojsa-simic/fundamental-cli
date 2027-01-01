@@ -24,7 +24,9 @@ performs GET over plain HTTP or HTTPS, into a caller-provided buffer.
 | Max redirects | `HTTP_MAX_REDIRECTS` (10) | macro |
 
 `fun_http_get` returns an `AsyncResult`; wait with `fun_async_await(&r, timeout_ms)`
-which also enforces the connect/read timeout.
+which also enforces the connect/read timeout. Redirects (including cross-host
+`https://` targets and HTTP -> HTTPS upgrades) are followed automatically; see
+"Redirects and cross-host HTTPS" below.
 
 ## Key Types
 
@@ -49,9 +51,13 @@ typedef struct {
 } HttpResponse;
 ```
 
-The client follows 301/302/307/308 automatically, honours `Content-Length`
-and `Transfer-Encoding: chunked`, sends a default `User-Agent`, and truncates
-(and reports) when the body exceeds the buffer.
+The client follows 301/302/307/308 redirects carrying a `Location` header
+automatically (up to `HTTP_MAX_REDIRECTS` = 10 hops), including cross-host
+HTTPS targets and HTTP -> HTTPS upgrades. `300`/`303`/`304` responses (even
+with a valid `Location`) and redirect statuses without `Location` are returned
+as final responses. It honours `Content-Length` and
+`Transfer-Encoding: chunked`, sends a default `User-Agent`, and truncates (and
+reports) when the body exceeds the buffer.
 
 ## Task: HTTPS GET (DNS + TLS + HTTP end to end)
 
@@ -122,6 +128,42 @@ HttpGet req = {
 };
 ```
 
+`extra_headers` are sent only while the request target stays on the original
+host (case-insensitive) and scheme; the first redirect that changes host or
+scheme drops them permanently (that hop and all later hops).
+
+## Redirects and cross-host HTTPS
+
+- **Path-only targets**: `/...` references (including `//...`, which is always
+  a path, never a host change) and same-host same-scheme absolute URLs update
+  only the path. An explicit port on a same-host absolute URL is syntax-checked
+  but ignored, and no DNS lookup is performed.
+- **Cross-host HTTPS / HTTP -> HTTPS**: an `https://` target that changes host,
+  or upgrades plain HTTP to HTTPS (same or different host), copies the Location
+  host as written (host/scheme comparison is case-insensitive), resolves it
+  through `fun_dns_resolve(host, port)` on the effective port (explicit port,
+  else 443), and uses that host for the new TLS handshake SNI/certificate
+  validation and the `Host` header. IPv4 literals such as `127.0.0.1` are
+  validated lexically and still go through `fun_dns_resolve` (no numeric-host
+  bypass).
+- **Host header**: includes `:port` only when the effective port differs from
+  the scheme default (`80` for HTTP, `443` for HTTPS), so an explicit `:80` or
+  `:443` is omitted.
+- **Rejected redirects**: `https://` -> `http://` downgrades and cross-host
+  `http://` redirects while already on plain HTTP fail with
+  `ERROR_CODE_TLS_PROTOCOL_ERROR` before any DNS lookup or new connection.
+  Malformed `Location` values (present but empty/OWS-only, `#` fragments,
+  unsupported schemes, invalid host/port/path characters, host > 255 bytes,
+  path > 2047 bytes) and exceeding the redirect limit (more than 10 hops) also
+  fail with `ERROR_CODE_TLS_PROTOCOL_ERROR`; DNS failures propagate as
+  `ERROR_CODE_DNS_RESOLVE_FAILED`, and an oversized response header block
+  still fails with `ERROR_CODE_BUFFER_TOO_SMALL`.
+- **Initial request validation**: `NULL` `req` or `out` fails immediately with
+  `ERROR_CODE_NULL_POINTER`; a `NULL`, empty, or > 255-byte `req->host`, or an
+  empty or >= 2048-byte `req->path`, fails immediately with
+  `ERROR_CODE_INVALID_ARGUMENT` (never truncated). A `NULL` path defaults to
+  `/`, and a zero `req->address.port` means the scheme default (80/443).
+
 ## Task: Handle truncation (large bodies)
 
 ```c
@@ -148,8 +190,11 @@ fun_console_write_line(line);
 
 ## Build dependencies
 
-The HTTP client pulls in network + TLS + crypto + async + config + filesystem +
-string + console + memory + random + timing. For the exact source list, copy:
+The HTTP client pulls in network + DNS + TLS + crypto + async + config +
+filesystem + string + console + memory + random + timing. Every build script
+that compiles `src/http/http.c` must also compile `src/dns/dns.c` (redirect
+targets are resolved through `fun_dns_resolve`) and `src/network/network.c`.
+For the exact source list, copy:
 
 - `demos/github-fetch/build-windows-amd64.bat`
 - `demos/github-fetch/build-linux-amd64.sh`
