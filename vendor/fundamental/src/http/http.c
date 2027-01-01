@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 #include "fundamental/http/http.h"
+#include "fundamental/dns/dns.h"
 #include "fundamental/network/network.h"
 #include "fundamental/memory/memory.h"
 
@@ -33,6 +34,10 @@ typedef struct {
 	int truncated;
 	HttpResponse *out;
 
+	char host[256];
+	NetworkAddress address;
+	uint16_t port;
+	int use_tls;
 	char path[2048];
 	TcpNetworkConnection conn;
 	int conn_open;
@@ -62,6 +67,7 @@ typedef struct {
 	size_t chunk_line_len;
 
 	int redirects;
+	int extra_headers_allowed;
 } HttpState;
 
 static size_t hs_len(const char *s)
@@ -224,16 +230,16 @@ static int build_request(HttpState *st)
 	const HttpGet *r = st->req;
 	const char *ua = r->user_agent ? r->user_agent : HTTP_DEFAULT_USER_AGENT;
 	size_t pos = 0;
-	uint16_t port = r->address.port;
-	int has_port = !(port == 0 || (r->use_tls && port == 443) ||
-					 (!r->use_tls && port == 80));
+	uint16_t port = st->port;
+	int has_port =
+		!((st->use_tls && port == 443) || (!st->use_tls && port == 80));
 
 	buf_append(st->reqbuf, &pos, "GET ", 4);
 	buf_append(st->reqbuf, &pos, st->path, hs_len(st->path));
 	buf_append(st->reqbuf, &pos, " HTTP/1.1\r\n", 11);
 
 	buf_append(st->reqbuf, &pos, "Host: ", 6);
-	buf_append(st->reqbuf, &pos, r->host, hs_len(r->host));
+	buf_append(st->reqbuf, &pos, st->host, hs_len(st->host));
 	if (has_port) {
 		char tmp[8];
 		size_t t = 0;
@@ -261,7 +267,7 @@ static int build_request(HttpState *st)
 	buf_append(st->reqbuf, &pos, "Accept: */*\r\n", 13);
 	buf_append(st->reqbuf, &pos, "Connection: close\r\n", 19);
 
-	if (r->extra_headers) {
+	if (st->extra_headers_allowed && r->extra_headers) {
 		size_t elen = hs_len(r->extra_headers);
 		if (pos + elen + 2 <= sizeof(st->reqbuf)) {
 			buf_append(st->reqbuf, &pos, r->extra_headers, elen);
@@ -325,49 +331,168 @@ static int parse_headers(HttpState *st, const char **location, size_t *loclen)
 	return 0;
 }
 
-/* Extract path from a Location. Returns 0 and sets st->path on success. */
-static int apply_redirect(HttpState *st, const char *loc, size_t loclen)
+static int valid_visible_ascii(const char *s, size_t len)
 {
-	size_t pathlen = 0;
+	for (size_t i = 0; i < len; i++) {
+		uint8_t c = (uint8_t)s[i];
+		if (c < 0x21 || c > 0x7E)
+			return 0;
+	}
+	return 1;
+}
 
-	if (loclen >= 7 && eq_ci((const uint8_t *)loc, 7, "http://", 7)) {
-		/* absolute http://host[:port]/path */
-		size_t host_start = 7;
+static int valid_host_char(uint8_t c)
+{
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		   (c >= '0' && c <= '9') || c == '.' || c == '-';
+}
+
+static void copy_cstr(char *dst, const char *src, size_t len)
+{
+	for (size_t i = 0; i < len; i++)
+		dst[i] = src[i];
+	dst[len] = '\0';
+}
+
+/*
+ * Validate and apply a Location value. Returns ERROR_RESULT_NO_ERROR or the
+ * error that fails the operation (malformed/rejected target or DNS error).
+ * All validation completes before any mutation that leads to DNS/connect.
+ */
+static ErrorResult apply_redirect(HttpState *st, const char *loc, size_t loclen)
+{
+	char new_host[256];
+	char new_path[2048];
+	size_t new_path_len = 0;
+	size_t new_host_len = 0;
+	int target_https = 0;
+	int has_port = 0;
+	size_t parsed_port = 0;
+	int same_host;
+
+	if (loclen == 0)
+		return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+	for (size_t i = 0; i < loclen; i++) {
+		if (loc[i] == '#')
+			return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+	}
+
+	if (loc[0] == '/') {
+		if (loclen >= sizeof(new_path))
+			return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+		if (!valid_visible_ascii(loc, loclen))
+			return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+		copy_cstr(st->path, loc, loclen);
+		return ERROR_RESULT_NO_ERROR;
+	}
+
+	if (loclen >= 8 && eq_ci((const uint8_t *)loc, 8, "https://", 8)) {
+		target_https = 1;
+	} else if (loclen >= 7 && eq_ci((const uint8_t *)loc, 7, "http://", 7)) {
+		target_https = 0;
+	} else {
+		return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+	}
+
+	{
+		size_t host_start = target_https ? 8 : 7;
 		size_t host_end = host_start;
+		size_t colon;
+		size_t host_len;
+
 		while (host_end < loclen && loc[host_end] != '/' &&
 			   loc[host_end] != '?')
 			host_end++;
-		/* host[:port] in loc[host_start..host_end) */
-		size_t colon = host_start;
-		while (colon < host_end && loc[colon] != ':')
-			colon++;
-		if (!eq_ci((const uint8_t *)(loc + host_start), colon - host_start,
-				   st->req->host, hs_len(st->req->host)))
-			return -1;
-		if (host_end < loclen && loc[host_end] == '/')
-			pathlen = loclen - host_end;
-		else
-			return -1;
-		if (pathlen == 0)
-			return -1;
-		if (pathlen >= sizeof(st->path))
-			return -1;
-		for (size_t i = 0; i < pathlen; i++)
-			st->path[i] = loc[host_end + i];
-		st->path[pathlen] = '\0';
-		return 0;
-	}
-	if (loclen >= 8 && eq_ci((const uint8_t *)loc, 8, "https://", 8))
-		return -1; /* scheme change not supported */
+		if (host_end == host_start)
+			return ERROR_RESULT_TLS_PROTOCOL_ERROR;
 
-	if (loclen == 0 || loc[0] != '/')
-		return -1;
-	if (loclen >= sizeof(st->path))
-		return -1;
-	for (size_t i = 0; i < loclen; i++)
-		st->path[i] = loc[i];
-	st->path[loclen] = '\0';
-	return 0;
+		colon = host_end;
+		for (size_t i = host_start; i < host_end; i++) {
+			char c = loc[i];
+			if (c == '@' || c == '[' || c == ']')
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+			if (c == ':' && colon == host_end)
+				colon = i;
+		}
+		host_len = colon - host_start;
+		if (host_len < 1 || host_len > 255)
+			return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+		for (size_t i = host_start; i < colon; i++) {
+			if (!valid_host_char((uint8_t)loc[i]))
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+		}
+		if (colon < host_end) {
+			size_t pstart = colon + 1;
+			size_t plen = host_end - pstart;
+			if (plen < 1 || plen > 5)
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+			for (size_t i = pstart; i < host_end; i++) {
+				uint8_t c = (uint8_t)loc[i];
+				if (c < '0' || c > '9')
+					return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+				parsed_port = parsed_port * 10 + (size_t)(c - '0');
+			}
+			if (parsed_port < 1 || parsed_port > 65535)
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+			has_port = 1;
+		}
+		copy_cstr(new_host, loc + host_start, host_len);
+		new_host_len = host_len;
+
+		if (host_end == loclen) {
+			new_path[0] = '/';
+			new_path[1] = '\0';
+			new_path_len = 1;
+		} else if (loc[host_end] == '?') {
+			size_t rest = loclen - host_end;
+			if (1 + rest >= sizeof(new_path))
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+			if (!valid_visible_ascii(loc + host_end, rest))
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+			new_path[0] = '/';
+			copy_cstr(new_path + 1, loc + host_end, rest);
+			new_path_len = 1 + rest;
+		} else {
+			size_t rest = loclen - host_end;
+			if (rest >= sizeof(new_path))
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+			if (!valid_visible_ascii(loc + host_end, rest))
+				return ERROR_RESULT_TLS_PROTOCOL_ERROR;
+			copy_cstr(new_path, loc + host_end, rest);
+			new_path_len = rest;
+		}
+	}
+
+	same_host = eq_ci((const uint8_t *)new_host, new_host_len, st->host,
+					  hs_len(st->host));
+
+	if (target_https) {
+		if (!st->use_tls || !same_host) {
+			uint16_t port = has_port ? (uint16_t)parsed_port : 443;
+			NetworkAddressResult na;
+
+			copy_cstr(st->host, new_host, new_host_len);
+			copy_cstr(st->path, new_path, new_path_len);
+			st->use_tls = 1;
+			st->port = port;
+			st->extra_headers_allowed = 0;
+			na = fun_dns_resolve(st->host, port);
+			if (fun_error_is_error(na.error))
+				return na.error;
+			st->address = na.value;
+			return ERROR_RESULT_NO_ERROR;
+		}
+		copy_cstr(st->path, new_path, new_path_len);
+		return ERROR_RESULT_NO_ERROR;
+	}
+
+	/* http:// target */
+	if (st->use_tls)
+		return ERROR_RESULT_TLS_PROTOCOL_ERROR; /* downgrade */
+	if (!same_host)
+		return ERROR_RESULT_TLS_PROTOCOL_ERROR; /* cross-host plain HTTP */
+	copy_cstr(st->path, new_path, new_path_len);
+	return ERROR_RESULT_NO_ERROR;
 }
 
 static AsyncStatus read_byte(HttpState *st, uint8_t *out, int *got)
@@ -419,12 +544,11 @@ static AsyncStatus http_poll(AsyncResult *result)
 		switch (st->phase) {
 		case HTTP_PH_CONNECT: {
 			if (!st->sub_started) {
-				if (st->req->use_tls)
-					st->sub = fun_network_tls_connect(st->req->address,
-													  st->req->host, &st->conn);
+				if (st->use_tls)
+					st->sub = fun_network_tls_connect(st->address, st->host,
+													  &st->conn);
 				else
-					st->sub =
-						fun_network_tcp_connect(st->req->address, &st->conn);
+					st->sub = fun_network_tcp_connect(st->address, &st->conn);
 				st->sub_started = 1;
 			}
 			{
@@ -519,15 +643,37 @@ static AsyncStatus http_poll(AsyncResult *result)
 					http_fail(result, st, ERROR_RESULT_TLS_PROTOCOL_ERROR);
 					return ASYNC_ERROR;
 				}
-				if (st->status_code >= 300 && st->status_code <= 399 && loc &&
-					loclen > 0 && st->redirects < HTTP_MAX_REDIRECTS) {
-					if (apply_redirect(st, loc, loclen) == 0) {
-						close_conn(st);
-						st->redirects++;
-						st->phase = HTTP_PH_CONNECT;
-						st->sub_started = 0;
-						break;
+				if ((st->status_code == 301 || st->status_code == 302 ||
+					 st->status_code == 307 || st->status_code == 308) &&
+					loc != NULL) {
+					ErrorResult re;
+					if (st->redirects >= HTTP_MAX_REDIRECTS) {
+						http_fail(result, st, ERROR_RESULT_TLS_PROTOCOL_ERROR);
+						return ASYNC_ERROR;
 					}
+					re = apply_redirect(st, loc, loclen);
+					if (fun_error_is_error(re)) {
+						http_fail(result, st, re);
+						return ASYNC_ERROR;
+					}
+					close_conn(st);
+					st->redirects++;
+					st->hdrlen = 0;
+					st->sub_started = 0;
+					st->sub.poll = (AsyncPollFn)0;
+					st->sub.state = (void *)0;
+					st->sub.status = ASYNC_PENDING;
+					st->sub.error = ERROR_RESULT_NO_ERROR;
+					st->body_mode = 0;
+					st->body_remaining = 0;
+					st->content_length = 0;
+					st->chunk_state = HTTP_CHUNK_SIZE;
+					st->chunk_size = 0;
+					st->chunk_done = 0;
+					st->chunk_crlf = 0;
+					st->chunk_line_len = 0;
+					st->phase = HTTP_PH_CONNECT;
+					break;
 				}
 				st->chunk_state = HTTP_CHUNK_SIZE;
 				st->chunk_line_len = 0;
@@ -650,15 +796,40 @@ AsyncResult fun_http_get(const HttpGet *req, void *body, size_t body_capacity,
 	HttpState *st;
 	uint8_t *p;
 	const char *path;
+	size_t host_len;
+	size_t path_len;
 
 	result.poll = http_poll;
 	result.state = (void *)0;
 	result.error = ERROR_RESULT_NO_ERROR;
 
-	if (!req || !req->host || !out) {
+	if (!req || !out) {
 		result.status = ASYNC_ERROR;
 		result.error = ERROR_RESULT_NULL_POINTER;
 		return result;
+	}
+	if (!req->host) {
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_INVALID_ARGUMENT;
+		return result;
+	}
+	host_len = hs_len(req->host);
+	if (host_len == 0 || host_len > 255) {
+		result.status = ASYNC_ERROR;
+		result.error = ERROR_RESULT_INVALID_ARGUMENT;
+		return result;
+	}
+	if (!req->path) {
+		path = "/";
+		path_len = 1;
+	} else {
+		path = req->path;
+		path_len = hs_len(path);
+		if (path_len == 0 || path_len >= sizeof(((HttpState *)0)->path)) {
+			result.status = ASYNC_ERROR;
+			result.error = ERROR_RESULT_INVALID_ARGUMENT;
+			return result;
+		}
 	}
 
 	mr = fun_memory_allocate(sizeof(HttpState));
@@ -676,15 +847,15 @@ AsyncResult fun_http_get(const HttpGet *req, void *body, size_t body_capacity,
 	st->body = body;
 	st->body_capacity = body_capacity;
 	st->out = out;
-	path = req->path ? req->path : "/";
-	{
-		size_t n = hs_len(path);
-		if (n >= sizeof(st->path))
-			n = sizeof(st->path) - 1;
-		for (size_t i = 0; i < n; i++)
-			st->path[i] = path[i];
-		st->path[n] = '\0';
-	}
+	copy_cstr(st->host, req->host, host_len);
+	st->use_tls = req->use_tls ? 1 : 0;
+	st->address = req->address;
+	st->port = req->address.port;
+	if (st->port == 0)
+		st->port = st->use_tls ? 443 : 80;
+	st->address.port = st->port;
+	copy_cstr(st->path, path, path_len);
+	st->extra_headers_allowed = 1;
 	st->phase = HTTP_PH_CONNECT;
 
 	result.state = (void *)st;
