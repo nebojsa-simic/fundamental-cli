@@ -12,40 +12,397 @@ mkdir -p "$BIN_DIR"
 cat > "$BIN_DIR/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "${1:-}" = "api" ] || { echo "stub gh: unsupported command" >&2; exit 1; }
-shift
-jq_expr=""
-endpoint=""
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --paginate) shift ;;
-        --jq) jq_expr="${2:-}"; shift 2 ;;
-        --jq=*) jq_expr="${1#--jq=}"; shift ;;
-        -*) echo "stub gh: unsupported option $1" >&2; exit 1 ;;
-        *) endpoint="$1"; shift ;;
-    esac
-done
-if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/commits/([^/]+)/pulls$ ]]; then
-    sha="${BASH_REMATCH[1]}"
-    response="[]"
-    if [ -n "${STUB_GH_PR_DIR:-}" ] && [ -f "$STUB_GH_PR_DIR/$sha" ]; then
-        response="$(cat "$STUB_GH_PR_DIR/$sha")"
-    fi
-elif [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/actions/runs/[^/]+/artifacts$ ]]; then
-    if [ -n "${STUB_GH_ARTIFACTS_FILE:-}" ] && [ -f "$STUB_GH_ARTIFACTS_FILE" ]; then
-        response="$(cat "$STUB_GH_ARTIFACTS_FILE")"
+if [ -n "${STUB_GH_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$STUB_GH_LOG"
+fi
+
+state_dir="${STUB_GH_STATE_DIR:-}"
+release_state_path() { printf '%s/release-%s.json' "$state_dir" "$1"; }
+release_assets_dir() { printf '%s/release-assets-%s' "$state_dir" "$1"; }
+
+emit_release_api() {
+    local status_line="$1" body="$2" exit_code="$3" include_flag="$4"
+    if [ "$include_flag" -eq 1 ]; then
+        printf 'HTTP/2.0 %s\nContent-Type: application/json\n\n%s\n' "$status_line" "$body"
     else
-        response='{"total_count":0,"artifacts":[]}'
+        printf '%s\n' "$body"
     fi
-else
+    exit "$exit_code"
+}
+
+if [ "${1:-}" = "api" ]; then
+    shift
+    jq_expr=""
+    include=0
+    paginate=0
+    endpoint=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --paginate) paginate=1; shift ;;
+            --paginate=true) paginate=1; shift ;;
+            --paginate=false) paginate=0; shift ;;
+            --include) include=1; shift ;;
+            --include=true) include=1; shift ;;
+            --include=false) include=0; shift ;;
+            --jq) jq_expr="${2:-}"; shift 2 ;;
+            --jq=*) jq_expr="${1#--jq=}"; shift ;;
+            -*) echo "stub gh: unsupported option $1" >&2; exit 1 ;;
+            *) endpoint="$1"; shift ;;
+        esac
+    done
+
+    if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/commits/([^/]+)/pulls$ ]]; then
+        sha="${BASH_REMATCH[1]}"
+        response="[]"
+        if [ -n "${STUB_GH_PR_DIR:-}" ] && [ -f "$STUB_GH_PR_DIR/$sha" ]; then
+            response="$(cat "$STUB_GH_PR_DIR/$sha")"
+        fi
+        if [ -n "$jq_expr" ]; then
+            printf '%s' "$response" | jq -r "$jq_expr"
+        else
+            printf '%s' "$response"
+        fi
+        exit 0
+    fi
+
+    if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/actions/runs/[^/]+/artifacts$ ]]; then
+        if [ -n "${STUB_GH_ARTIFACTS_FILE:-}" ] && [ -f "$STUB_GH_ARTIFACTS_FILE" ]; then
+            response="$(cat "$STUB_GH_ARTIFACTS_FILE")"
+        else
+            response='{"total_count":0,"artifacts":[]}'
+        fi
+        if [ -n "$jq_expr" ]; then
+            printf '%s' "$response" | jq -r "$jq_expr"
+        else
+            printf '%s' "$response"
+        fi
+        exit 0
+    fi
+
+    if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/actions/runs/([^/]+)$ ]]; then
+        run_id="${BASH_REMATCH[1]}"
+        if [ -n "$state_dir" ] && [ -f "$state_dir/run-error-$run_id" ]; then
+            mode="$(cat "$state_dir/run-error-$run_id")"
+            case "$mode" in
+                network|401|403|500)
+                    echo "stub gh: simulated run details error ($mode)" >&2
+                    exit 1
+                    ;;
+                malformed) printf '{not valid json\n'; exit 0 ;;
+                unexpected) printf '{"foo":"bar"}\n'; exit 0 ;;
+                *) echo "stub gh: unknown run error mode $mode" >&2; exit 1 ;;
+            esac
+        fi
+        if [ -n "${STUB_GH_RUNS_DIR:-}" ] && [ -f "$STUB_GH_RUNS_DIR/$run_id.json" ]; then
+            response="$(cat "$STUB_GH_RUNS_DIR/$run_id.json")"
+        else
+            response="$(jq -cn --arg id "$run_id" '
+                {id: (if ($id | test("^[0-9]+$")) then ($id | tonumber) else 0 end),
+                 event: "push",
+                 head_branch: "main",
+                 path: ".github/workflows/release.yml",
+                 repository: {id: 1},
+                 head_repository: {id: 1}}')"
+        fi
+        if [ -n "$jq_expr" ]; then
+            printf '%s' "$response" | jq -r "$jq_expr"
+        else
+            printf '%s' "$response"
+        fi
+        exit 0
+    fi
+
+    if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/actions/artifacts\?name=([^&]+)(&.*)?$ ]]; then
+        artifact_name="${BASH_REMATCH[1]}"
+        response='{"total_count":0,"artifacts":[]}'
+        if [ -n "$state_dir" ] && [ -f "$state_dir/repo-artifacts-pages" ]; then
+            if [ "$paginate" -eq 1 ]; then
+                response="$(jq -c --arg name "$artifact_name" '
+                    if type != "array" or all(.[]; ((type == "object") and (.artifacts | type) == "array") | not) then error("bad pages fixture") else . end
+                    | .[] | {total_count: (.artifacts | length), artifacts: (.artifacts | map(select(.name == $name)))}
+                ' "$state_dir/repo-artifacts-pages")"
+            else
+                response="$(jq -c --arg name "$artifact_name" '
+                    if type != "array" or length == 0 or (.[0] | type) != "object" or (.[0].artifacts | type) != "array" then error("bad pages fixture") else .[0] | {total_count: (.artifacts | length), artifacts: (.artifacts | map(select(.name == $name)))} end
+                ' "$state_dir/repo-artifacts-pages")"
+            fi
+        elif [ -n "$state_dir" ] && [ -f "$state_dir/repo-artifacts-raw" ]; then
+            response="$(cat "$state_dir/repo-artifacts-raw")"
+        elif [ -n "${STUB_GH_REPO_ARTIFACTS_FILE:-}" ] && [ -f "$STUB_GH_REPO_ARTIFACTS_FILE" ]; then
+            response="$(jq -c --arg name "$artifact_name" '
+                if type != "object" or (.artifacts | type) != "array" then error("bad fixture") else . end
+                | .artifacts |= map(select(.name == $name))
+                | .total_count = (.artifacts | length)
+            ' "$STUB_GH_REPO_ARTIFACTS_FILE")"
+        fi
+        if [ -n "$jq_expr" ]; then
+            printf '%s' "$response" | jq -r "$jq_expr"
+        else
+            printf '%s' "$response"
+        fi
+        exit 0
+    fi
+
+    if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/releases/tags/([^/]+)$ ]]; then
+        tag="${BASH_REMATCH[1]}"
+        error_file="$state_dir/release-lookup-error-$tag"
+        if [ -n "$state_dir" ] && [ -f "$error_file" ]; then
+            mode="$(cat "$error_file")"
+            case "$mode" in
+                network) echo "stub gh: simulated network error" >&2; exit 1 ;;
+                401) emit_release_api "401 Unauthorized" '{"message":"Bad credentials"}' 1 "$include" ;;
+                403) emit_release_api "403 Forbidden" '{"message":"Resource not accessible by integration"}' 1 "$include" ;;
+                500) emit_release_api "500 Internal Server Error" '{"message":"Server Error"}' 1 "$include" ;;
+                malformed) emit_release_api "200 OK" '{not valid json' 0 "$include" ;;
+                unexpected) emit_release_api "200 OK" '{"foo":"bar"}' 0 "$include" ;;
+                404-unexpected) emit_release_api "404 Not Found" '{"message":"Something else"}' 1 "$include" ;;
+                404-malformed) emit_release_api "404 Not Found" 'not json' 1 "$include" ;;
+                *) echo "stub gh: unknown lookup error mode $mode" >&2; exit 1 ;;
+            esac
+        fi
+        verify_error_file="$state_dir/release-verify-error-$tag"
+        if [ "$include" -eq 0 ] && [ -n "$state_dir" ] && [ -f "$verify_error_file" ]; then
+            mode="$(cat "$verify_error_file")"
+            case "$mode" in
+                network|401|403|500)
+                    echo "stub gh: simulated release verification error ($mode)" >&2
+                    exit 1
+                    ;;
+                malformed) printf '{not valid json\n'; exit 0 ;;
+                unexpected) printf '{"foo":"bar"}\n'; exit 0 ;;
+                *) echo "stub gh: unknown verify error mode $mode" >&2; exit 1 ;;
+            esac
+        fi
+        if [ -n "$state_dir" ] && [ -f "$(release_state_path "$tag")" ]; then
+            body="$(cat "$(release_state_path "$tag")")"
+            if [ "$include" -eq 1 ]; then
+                emit_release_api "200 OK" "$body" 0 1
+            fi
+            if [ -n "$jq_expr" ]; then
+                printf '%s' "$body" | jq -r "$jq_expr"
+            else
+                printf '%s' "$body"
+            fi
+            exit 0
+        fi
+        missing_body='{"message":"Not Found","documentation_url":"https://docs.github.com/rest/releases/releases#get-a-release-by-tag-name"}'
+        if [ "$include" -eq 1 ]; then
+            emit_release_api "404 Not Found" "$missing_body" 1 1
+        fi
+        printf '%s\n' "$missing_body"
+        exit 1
+    fi
+
     echo "stub gh: unsupported endpoint $endpoint" >&2
     exit 1
 fi
-if [ -n "$jq_expr" ]; then
-    printf '%s' "$response" | jq -r "$jq_expr"
-else
-    printf '%s' "$response"
+
+if [ "${1:-}" = "release" ]; then
+    shift
+    [ "$#" -ge 1 ] || { echo "stub gh: missing release subcommand" >&2; exit 1; }
+    sub="$1"
+    shift
+    case "$sub" in
+        create)
+            tag=""
+            draft=0
+            verify_tag=0
+            repo=""
+            title=""
+            notes_file=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --repo) [ "$#" -ge 2 ] || exit 1; repo="$2"; shift 2 ;;
+                    --draft) draft=1; shift ;;
+                    --verify-tag) verify_tag=1; shift ;;
+                    --title) [ "$#" -ge 2 ] || exit 1; title="$2"; shift 2 ;;
+                    --notes-file) [ "$#" -ge 2 ] || exit 1; notes_file="$2"; shift 2 ;;
+                    -*) echo "stub gh: unsupported release create option $1" >&2; exit 1 ;;
+                    *)
+                        [ -z "$tag" ] || { echo "stub gh: unexpected positional $1" >&2; exit 1; }
+                        tag="$1"
+                        shift
+                        ;;
+                esac
+            done
+            [ -n "$tag" ] || { echo "stub gh: release create missing tag" >&2; exit 1; }
+            [ -n "$repo" ] || { echo "stub gh: release create missing --repo" >&2; exit 1; }
+            [ "$draft" -eq 1 ] || { echo "stub gh: release create missing --draft" >&2; exit 1; }
+            [ "$verify_tag" -eq 1 ] || { echo "stub gh: release create missing --verify-tag" >&2; exit 1; }
+            [ "$title" = "$tag" ] || { echo "stub gh: release create --title must equal tag" >&2; exit 1; }
+            [ -n "$notes_file" ] || { echo "stub gh: release create missing --notes-file" >&2; exit 1; }
+            [ -n "$state_dir" ] || { echo "stub gh: STUB_GH_STATE_DIR not set" >&2; exit 1; }
+            if [ -f "$state_dir/fail-create-$tag" ]; then
+                echo "stub gh: simulated create failure" >&2
+                exit 1
+            fi
+            state="$(release_state_path "$tag")"
+            if [ -f "$state" ]; then
+                echo "stub gh: release $tag already exists" >&2
+                exit 1
+            fi
+            notes=""
+            if [ -n "$notes_file" ]; then
+                [ -f "$notes_file" ] || { echo "stub gh: notes file not found" >&2; exit 1; }
+                notes="$(cat "$notes_file")"
+            fi
+            draft_bool=false
+            [ "$draft" -eq 1 ] && draft_bool=true
+            jq -n --arg tag "$tag" --arg title "${title:-$tag}" --argjson draft "$draft_bool" --arg notes "$notes" \
+                '{tag_name: $tag, name: $title, draft: $draft, assets: [], notes: $notes}' > "$state.tmp"
+            mv "$state.tmp" "$state"
+            rm -rf "$(release_assets_dir "$tag")"
+            mkdir -p "$(release_assets_dir "$tag")"
+            exit 0
+            ;;
+        upload)
+            tag=""
+            repo=""
+            clobber=0
+            files=()
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --repo) [ "$#" -ge 2 ] || exit 1; repo="$2"; shift 2 ;;
+                    --clobber) clobber=1; shift ;;
+                    -*) echo "stub gh: unsupported release upload option $1" >&2; exit 1 ;;
+                    *)
+                        if [ -z "$tag" ]; then
+                            tag="$1"
+                        else
+                            files+=("$1")
+                        fi
+                        shift
+                        ;;
+                esac
+            done
+            [ -n "$tag" ] || { echo "stub gh: release upload missing tag" >&2; exit 1; }
+            [ -n "$repo" ] || { echo "stub gh: release upload missing --repo" >&2; exit 1; }
+            [ "${#files[@]}" -gt 0 ] || { echo "stub gh: release upload missing files" >&2; exit 1; }
+            if [ -f "$state_dir/fail-upload-$tag" ]; then
+                echo "stub gh: simulated upload failure" >&2
+                exit 1
+            fi
+            state="$(release_state_path "$tag")"
+            [ -f "$state" ] || { echo "stub gh: release $tag not found" >&2; exit 1; }
+            assets_dir="$(release_assets_dir "$tag")"
+            mkdir -p "$assets_dir"
+            drop=""
+            if [ -f "$state_dir/drop-upload-$tag" ]; then
+                drop="$(cat "$state_dir/drop-upload-$tag")"
+            fi
+            for f in "${files[@]}"; do
+                [ -f "$f" ] || { echo "stub gh: upload file not found: $f" >&2; exit 1; }
+                base="$(basename "$f")"
+                if [ -n "$drop" ] && [ "$base" = "$drop" ]; then
+                    continue
+                fi
+                exists="$(jq -r --arg n "$base" '[.assets[].name] | index($n) != null' "$state")"
+                if [ "$exists" = "true" ] && [ "$clobber" -ne 1 ]; then
+                    echo "stub gh: asset $base already exists and --clobber not set" >&2
+                    exit 1
+                fi
+                cp "$f" "$assets_dir/$base"
+                jq --arg n "$base" '.assets = ([.assets[] | select(.name != $n)] + [{name: $n}])' "$state" > "$state.tmp"
+                mv "$state.tmp" "$state"
+            done
+            exit 0
+            ;;
+        edit)
+            tag=""
+            repo=""
+            draft_arg=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --repo) [ "$#" -ge 2 ] || exit 1; repo="$2"; shift 2 ;;
+                    --draft=false) draft_arg="false"; shift ;;
+                    --draft=true) draft_arg="true"; shift ;;
+                    --draft)
+                        [ "$#" -ge 2 ] || exit 1
+                        case "$2" in
+                            true|false) draft_arg="$2" ;;
+                            *) echo "stub gh: bad --draft value $2" >&2; exit 1 ;;
+                        esac
+                        shift 2
+                        ;;
+                    -*) echo "stub gh: unsupported release edit option $1" >&2; exit 1 ;;
+                    *)
+                        [ -z "$tag" ] || { echo "stub gh: unexpected positional $1" >&2; exit 1; }
+                        tag="$1"
+                        shift
+                        ;;
+                esac
+            done
+            [ -n "$tag" ] || { echo "stub gh: release edit missing tag" >&2; exit 1; }
+            [ -n "$repo" ] || { echo "stub gh: release edit missing --repo" >&2; exit 1; }
+            if [ -f "$state_dir/fail-edit-$tag" ]; then
+                echo "stub gh: simulated edit failure" >&2
+                exit 1
+            fi
+            state="$(release_state_path "$tag")"
+            [ -f "$state" ] || { echo "stub gh: release $tag not found" >&2; exit 1; }
+            if [ -n "$draft_arg" ]; then
+                jq --argjson d "$draft_arg" '.draft = $d' "$state" > "$state.tmp"
+                mv "$state.tmp" "$state"
+            fi
+            if [ "$draft_arg" = "false" ] && [ -n "${STUB_GH_AFTER_PUBLISH_GIT_DIR:-}" ] && [ -n "${STUB_GH_AFTER_PUBLISH_MAIN_SHA:-}" ]; then
+                git --git-dir "$STUB_GH_AFTER_PUBLISH_GIT_DIR" update-ref refs/heads/main "$STUB_GH_AFTER_PUBLISH_MAIN_SHA"
+            fi
+            exit 0
+            ;;
+        *) echo "stub gh: unsupported release subcommand $sub" >&2; exit 1 ;;
+    esac
 fi
+
+if [ "${1:-}" = "run" ]; then
+    shift
+    [ "${1:-}" = "download" ] || { echo "stub gh: unsupported run subcommand" >&2; exit 1; }
+    shift
+    run_id=""
+    repo=""
+    artifact=""
+    dir=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --repo|-R) [ "$#" -ge 2 ] || exit 1; repo="$2"; shift 2 ;;
+            --name|-n) [ "$#" -ge 2 ] || exit 1; artifact="$2"; shift 2 ;;
+            --name=*|-n=*) artifact="${1#*=}"; shift ;;
+            --dir|-D) [ "$#" -ge 2 ] || exit 1; dir="$2"; shift 2 ;;
+            --dir=*|-D=*) dir="${1#*=}"; shift ;;
+            -*) echo "stub gh: unsupported run download option $1" >&2; exit 1 ;;
+            *)
+                [ -z "$run_id" ] || { echo "stub gh: unexpected positional $1" >&2; exit 1; }
+                run_id="$1"
+                shift
+                ;;
+        esac
+    done
+    [ -n "$run_id" ] || { echo "stub gh: run download missing run id" >&2; exit 1; }
+    [ -n "$repo" ] || { echo "stub gh: run download missing --repo" >&2; exit 1; }
+    [ -n "$artifact" ] || { echo "stub gh: run download missing artifact name" >&2; exit 1; }
+    [ -n "$dir" ] || { echo "stub gh: run download missing dir" >&2; exit 1; }
+    if [ -n "$state_dir" ] && [ -f "$state_dir/fail-download-$artifact" ]; then
+        echo "stub gh: simulated download failure" >&2
+        exit 1
+    fi
+    case "$artifact" in
+        *-fun-windows-amd64.exe) asset="fun-windows-amd64.exe" ;;
+        *-fun-linux-amd64) asset="fun-linux-amd64" ;;
+        *) echo "stub gh: unsupported artifact name $artifact" >&2; exit 1 ;;
+    esac
+    if [ -n "$state_dir" ] && [ -f "$state_dir/drop-download-$artifact" ]; then
+        mkdir -p "$dir"
+        exit 0
+    fi
+    [ -n "${STUB_GH_DOWNLOAD_DIR:-}" ] || { echo "stub gh: STUB_GH_DOWNLOAD_DIR not set" >&2; exit 1; }
+    src="$STUB_GH_DOWNLOAD_DIR/$run_id/$asset"
+    [ -f "$src" ] || { echo "stub gh: download fixture not found: $src" >&2; exit 1; }
+    mkdir -p "$dir"
+    cp "$src" "$dir/$asset"
+    exit 0
+fi
+
+echo "stub gh: unsupported command" >&2
+exit 1
 STUB
 chmod +x "$BIN_DIR/gh"
 export PATH="$BIN_DIR:$PATH"
@@ -75,6 +432,10 @@ new_repo() {
     local name="$1"
     TEST_REPO="$TMP_ROOT/$name"
     TEST_REMOTE="$TEST_REPO-origin.git"
+    rm -rf "$TEST_REPO" "$TEST_REMOTE" "$TEST_REPO-ghstate" "$TEST_REPO-prs" \
+        "$TEST_REPO-downloads" "$TEST_REPO-runs" "$TEST_REPO-gh.log" "$TEST_REPO-artifacts.json" \
+        "$TEST_REPO-repo-artifacts.json" "$TEST_REPO-event.json" "$TEST_REPO.out"
+    unset STUB_GH_AFTER_PUBLISH_GIT_DIR STUB_GH_AFTER_PUBLISH_MAIN_SHA || true
     git init -q --bare "$TEST_REMOTE"
     git --git-dir "$TEST_REMOTE" symbolic-ref HEAD refs/heads/main
     git init -q -b main "$TEST_REPO"
@@ -85,6 +446,21 @@ new_repo() {
     PR_DIR="$TEST_REPO-prs"
     mkdir -p "$PR_DIR"
     export STUB_GH_PR_DIR="$PR_DIR"
+    GH_STATE_DIR="$TEST_REPO-ghstate"
+    mkdir -p "$GH_STATE_DIR"
+    export STUB_GH_STATE_DIR="$GH_STATE_DIR"
+    GH_LOG="$TEST_REPO-gh.log"
+    : > "$GH_LOG"
+    export STUB_GH_LOG="$GH_LOG"
+    DOWNLOAD_DIR="$TEST_REPO-downloads"
+    mkdir -p "$DOWNLOAD_DIR"
+    export STUB_GH_DOWNLOAD_DIR="$DOWNLOAD_DIR"
+    RUNS_DIR="$TEST_REPO-runs"
+    mkdir -p "$RUNS_DIR"
+    export STUB_GH_RUNS_DIR="$RUNS_DIR"
+    REPO_ARTIFACTS_FILE="$TEST_REPO-repo-artifacts.json"
+    printf '%s' '{"total_count":0,"artifacts":[]}' > "$REPO_ARTIFACTS_FILE"
+    export STUB_GH_REPO_ARTIFACTS_FILE="$REPO_ARTIFACTS_FILE"
     ARTIFACTS_FILE="$TEST_REPO-artifacts.json"
     clear_artifacts
     export STUB_GH_ARTIFACTS_FILE="$ARTIFACTS_FILE"
@@ -124,6 +500,133 @@ clear_artifacts() {
     printf '%s' '{"total_count":0,"artifacts":[]}' > "$ARTIFACTS_FILE"
 }
 
+make_local_artifacts() {
+    local repo="$1" version="$2"
+    local win_content="${3:-windows-binary-$version}"
+    local linux_content="${4:-linux-binary-$version}"
+    local root="$repo/artifacts"
+    mkdir -p "$root/v${version}-fun-windows-amd64.exe" "$root/v${version}-fun-linux-amd64"
+    printf '%s' "$win_content" > "$root/v${version}-fun-windows-amd64.exe/fun-windows-amd64.exe"
+    printf '%s' "$linux_content" > "$root/v${version}-fun-linux-amd64/fun-linux-amd64"
+}
+
+clear_local_artifacts() {
+    rm -rf "$1/artifacts"
+}
+
+release_state_file() {
+    printf '%s/release-%s.json' "$GH_STATE_DIR" "$1"
+}
+
+release_assets_dir() {
+    printf '%s/release-assets-%s' "$GH_STATE_DIR" "$1"
+}
+
+seed_release() {
+    local tag="$1" draft="$2"
+    shift 2
+    local assets_json='[]' name
+    for name in "$@"; do
+        assets_json="$(printf '%s' "$assets_json" | jq --arg n "$name" '. + [{name: $n}]')"
+    done
+    jq -n --arg tag "$tag" --argjson draft "$draft" --argjson assets "$assets_json" \
+        '{tag_name: $tag, name: $tag, draft: $draft, assets: $assets, notes: ""}' > "$(release_state_file "$tag")"
+    rm -rf "$(release_assets_dir "$tag")"
+    mkdir -p "$(release_assets_dir "$tag")"
+}
+
+seed_release_raw() {
+    printf '%s' "$2" > "$(release_state_file "$1")"
+}
+
+set_lookup_error() {
+    printf '%s' "$2" > "$GH_STATE_DIR/release-lookup-error-$1"
+}
+
+set_stub_fail() {
+    : > "$GH_STATE_DIR/fail-$1-$2"
+}
+
+set_drop_upload() {
+    printf '%s' "$2" > "$GH_STATE_DIR/drop-upload-$1"
+}
+
+set_repo_artifacts() {
+    printf '%s' "$1" > "$REPO_ARTIFACTS_FILE"
+}
+
+set_repo_artifacts_raw() {
+    printf '%s' "$1" > "$GH_STATE_DIR/repo-artifacts-raw"
+}
+
+set_repo_artifacts_pages() {
+    printf '%s' "$1" > "$GH_STATE_DIR/repo-artifacts-pages"
+}
+
+set_download_artifact() {
+    local run_id="$1" asset="$2" content="$3"
+    mkdir -p "$DOWNLOAD_DIR/$run_id"
+    printf '%s' "$content" > "$DOWNLOAD_DIR/$run_id/$asset"
+}
+
+set_run_fixture() {
+    printf '%s' "$2" > "$RUNS_DIR/$1.json"
+}
+
+set_run_error() {
+    printf '%s' "$2" > "$GH_STATE_DIR/run-error-$1"
+}
+
+set_verify_error() {
+    printf '%s' "$2" > "$GH_STATE_DIR/release-verify-error-$1"
+}
+
+set_drop_download() {
+    printf '%s' "$2" > "$GH_STATE_DIR/drop-download-$1"
+}
+
+assert_release_draft() {
+    local tag="$1" expected="$2" label="$3"
+    [ -f "$(release_state_file "$tag")" ] || fail "$label: release $tag missing"
+    assert_eq "$expected" "$(jq -r '.draft' "$(release_state_file "$tag")")" "$label"
+}
+
+assert_release_assets() {
+    local tag="$1" label="$2"
+    shift 2
+    [ -f "$(release_state_file "$tag")" ] || fail "$label: release $tag missing"
+    local expected_json
+    expected_json="$(printf '%s\n' "$@" | jq -R . | jq -s 'sort')"
+    assert_jq "$(cat "$(release_state_file "$tag")")" "$label" \
+        --argjson expected "$expected_json" '([.assets[].name] | sort) == $expected'
+}
+
+assert_no_release() {
+    local tag="$1" label="$2"
+    [ ! -f "$(release_state_file "$tag")" ] || fail "$label: release $tag must not exist"
+}
+
+assert_stub_log_contains() {
+    assert_contains "$(cat "$GH_LOG")" "$1" "$2"
+}
+
+assert_stub_log_not_contains() {
+    [[ "$(cat "$GH_LOG")" != *"$1"* ]] || fail "$2 (unexpected [$1] in gh log)"
+}
+
+assert_checksum_file() {
+    local file="$1" asset="$2" binary="$3" label="$4"
+    [ -f "$file" ] || fail "$label: missing checksum file $file"
+    assert_eq "1" "$(wc -l < "$file" | tr -d ' ')" "$label: checksum file must contain one line"
+    assert_eq "10" "$(tail -c 1 "$file" | od -An -tuC | tr -d ' \n')" "$label: checksum file must end with newline"
+    local expected actual
+    expected="$(sha256sum "$binary" | awk -v a="$asset" '{print $1 "  " a}')"
+    actual="$(cat "$file")"
+    assert_eq "$expected" "$actual" "$label: checksum content"
+    (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file")" >/dev/null 2>&1) \
+        || fail "$label: sha256sum -c must accept the checksum file"
+}
+
 set_event_before() {
     jq -n --arg before "$1" '{before: $before}' > "$EVENT_FILE"
 }
@@ -151,12 +654,13 @@ plan_value() {
 }
 
 run_finalize() {
-    local repo="$1" releases="$2" run_id="${3:-555}"
+    local repo="$1" releases="$2" run_id="${3:-555}" artifacts_dir="${4:-$1/artifacts}"
     (
         cd "$repo"
         RELEASES="$releases" \
         GITHUB_REPOSITORY="octo/repo" \
         GITHUB_RUN_ID="$run_id" \
+        ARTIFACTS_DIR="$artifacts_dir" \
         PATH="$BIN_DIR:$PATH" \
         bash "$SCRIPTS_DIR/release-finalize.sh"
     )
@@ -461,6 +965,7 @@ set_event_before "0000000000000000000000000000000000000000"
 run_plan "$TEST_REPO"
 releases="$(plan_value releases)"
 set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0 "windows-v0.1.0" "linux-v0.1.0"
 run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-basic.log" 2>&1
 v="$(local_tag "$TEST_REPO" v0.1.0)"
 [ -n "$v" ] || fail "fresh finalize did not create tag"
@@ -470,13 +975,42 @@ assert_eq "fun.ini" "$(git -C "$TEST_REPO" diff-tree --no-commit-id --name-only 
 assert_contains "$(git -C "$TEST_REPO" show "$v:fun.ini")" "version = 0.1.0" "tagged fun.ini version"
 assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "remote main advanced"
 assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "tag pushed"
-# Matching existing tag reuse with artifacts absent retries main.
+assert_release_draft v0.1.0 false "fresh release published"
+assert_release_assets v0.1.0 "fresh release has exactly four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_checksum_file "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe.sha256" \
+    fun-windows-amd64.exe "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe" "Windows checksum"
+assert_checksum_file "$(release_assets_dir v0.1.0)/fun-linux-amd64.sha256" \
+    fun-linux-amd64 "$(release_assets_dir v0.1.0)/fun-linux-amd64" "Linux checksum"
+assert_eq "windows-v0.1.0" "$(cat "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe")" "uploaded Windows binary content"
+assert_eq "linux-v0.1.0" "$(cat "$(release_assets_dir v0.1.0)/fun-linux-amd64")" "uploaded Linux binary content"
+notes="$(jq -r '.notes' "$(release_state_file v0.1.0)")"
+assert_contains "$notes" "Feature A" "non-major notes contain PR title"
+assert_contains "$notes" "#1" "non-major notes contain PR number"
+assert_contains "$notes" "https://github.com/octo/repo/pull/1" "non-major notes contain PR link"
+[[ "$notes" != *"Breaking changes"* ]] || fail "non-major notes must not contain Breaking changes"
+assert_stub_log_contains "release create v0.1.0 --repo octo/repo --draft --verify-tag --title v0.1.0 --notes-file " "fresh release create required flags"
+assert_stub_log_contains "release upload v0.1.0 " "fresh release upload command"
+assert_stub_log_contains "--repo octo/repo --clobber" "fresh release upload repo and clobber flags"
+assert_stub_log_contains "release edit v0.1.0 --repo octo/repo --draft=false" "fresh release publish edit flags"
+# Matching existing tag reuse with artifacts absent retries main; published release no-ops.
+clear_local_artifacts "$TEST_REPO"
 git --git-dir "$TEST_REMOTE" update-ref refs/heads/main "$a"
 clear_artifacts
+: > "$GH_LOG"
 run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-basic-reuse.log" 2>&1
 assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "matching tag reuse retries main"
 assert_eq "$v" "$(local_tag "$TEST_REPO" v0.1.0)" "matching tag unchanged"
-pass "finalize creates version commit/tag, updates main and reuses matching tag without artifacts"
+assert_release_draft v0.1.0 false "existing published release stays published"
+assert_release_assets v0.1.0 "existing published release assets unchanged" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_eq "$notes" "$(jq -r '.notes' "$(release_state_file v0.1.0)")" "existing published release notes unchanged"
+assert_stub_log_not_contains "release create v0.1.0" "published no-op must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "published no-op must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "published no-op must not edit the release"
+assert_stub_log_contains "api --include repos/octo/repo/releases/tags/v0.1.0" "published no-op uses include release lookup"
+assert_stub_log_not_contains "api repos/octo/repo/releases/tags/v0.1.0" "published no-op must not perform asset re-verification GET"
+pass "finalize publishes fresh release with checksums/notes, updates main and reuses matching/published release without artifacts"
 
 # ---------------------------------------------------------------------------
 # finalize: fake existing version-looking tag must fail (REVIEW-R1-02)
@@ -543,6 +1077,7 @@ run_plan "$TEST_REPO"
 releases="$(plan_value releases)"
 assert_jq "$releases" "empty-diff plan version 0.1.0" --arg a "$a" 'length == 1 and .[0].version == "0.1.0" and .[0].commit == $a'
 set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
 run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-empty-diff.log" 2>&1
 v="$(local_tag "$TEST_REPO" v0.1.0)"
 [ -n "$v" ] || fail "empty-diff finalize did not create tag"
@@ -551,8 +1086,10 @@ assert_eq "Release v0.1.0 [skip release]" "$(git -C "$TEST_REPO" log -1 --format
 assert_eq "" "$(git -C "$TEST_REPO" diff-tree --no-commit-id --name-only -r "$v")" "empty-diff version commit has empty diff"
 assert_eq "$(git -C "$TEST_REPO" rev-parse "${a}^{tree}")" "$(git -C "$TEST_REPO" rev-parse "${v}^{tree}")" "empty-diff tag tree equals released tree"
 assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "empty-diff first finalize advances main"
+assert_release_draft v0.1.0 false "empty-diff release published"
 before_count="$(git -C "$TEST_REPO" rev-list --all --count)"
 clear_artifacts
+clear_local_artifacts "$TEST_REPO"
 run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-empty-diff-rerun.log" 2>&1
 assert_eq "$v" "$(local_tag "$TEST_REPO" v0.1.0)" "empty-diff rerun reuses tag"
 assert_eq "$before_count" "$(git -C "$TEST_REPO" rev-list --all --count)" "empty-diff rerun creates no duplicate commit"
@@ -768,11 +1305,15 @@ if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-missing.log" 2>&1; the
 fi
 assert_eq "" "$(local_tag "$TEST_REPO" v0.1.0)" "no tag when artifact missing"
 assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "main unchanged when artifact missing"
+assert_no_release v0.1.0 "missing run artifact must not publish"
+assert_contains "$(cat "$TMP_ROOT/fin-missing.log")" "Unreleased commits" "missing run artifact recorded unreleased"
 set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
 run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-missing-rerun.log" 2>&1
 v="$(local_tag "$TEST_REPO" v0.1.0)"
 [ -n "$v" ] || fail "rerun with both artifacts must create tag"
 assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "rerun advances main"
+assert_release_draft v0.1.0 false "rerun publishes release"
 pass "missing artifact blocks release and rerun completes with run-scoped artifacts"
 
 # ---------------------------------------------------------------------------
@@ -790,9 +1331,15 @@ git -C "$TEST_REPO" push -q origin v0.1.0
 run_plan "$TEST_REPO"
 retry_releases="$(plan_value releases)"
 clear_artifacts
+seed_release v0.1.0 false
+: > "$GH_LOG"
 run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-retry.log" 2>&1
 assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "retry-only finalize advances main without artifacts"
-pass "retry-only finalize pushes genuine existing version commit without artifacts"
+assert_release_draft v0.1.0 false "retry published release remains published"
+assert_stub_log_not_contains "release create v0.1.0" "retry published no-op must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "retry published no-op must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "retry published no-op must not edit the release"
+pass "retry-only published release no-ops without artifacts and pushes genuine existing version commit"
 
 new_repo fin-retry-fake
 write_fun_ini "$TEST_REPO" 0.0.0
@@ -859,6 +1406,8 @@ set_event_before "$o"
 run_plan "$TEST_REPO"
 releases="$(plan_value releases)"
 set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64" "v0.2.0-fun-windows-amd64.exe" "v0.2.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
+make_local_artifacts "$TEST_REPO" 0.2.0
 if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-broken.log" 2>&1; then
     fail "broken middle commit must fail finalize"
 fi
@@ -868,11 +1417,16 @@ vc="$(local_tag "$TEST_REPO" v0.2.0)"
 assert_eq "" "$(local_tag "$TEST_REPO" v0.1.1)" "B must not be tagged"
 assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "main ends at C version commit"
 assert_contains "$(cat "$TMP_ROOT/fin-broken.log")" "$b" "broken commit named unreleased"
+assert_release_draft v0.1.0 false "A release published"
+assert_release_draft v0.2.0 false "C release published"
+assert_no_release v0.1.1 "B release not created"
 clear_artifacts
+clear_local_artifacts "$TEST_REPO"
 run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-broken-stale.log" 2>&1
 assert_eq "" "$(local_tag "$TEST_REPO" v0.1.1)" "stale rerun leaves B untagged"
 assert_eq "$va" "$(local_tag "$TEST_REPO" v0.1.0)" "stale rerun preserves A tag"
 assert_eq "$vc" "$(local_tag "$TEST_REPO" v0.2.0)" "stale rerun preserves C tag"
+assert_stub_log_not_contains "release create v0.1.1" "stale rerun must not create B release"
 pass "broken middle commit releases later commits; stale rerun skips covered commit"
 
 # ---------------------------------------------------------------------------
@@ -897,6 +1451,9 @@ set_artifacts \
     "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64" \
     "v0.1.1-fun-windows-amd64.exe" "v0.1.1-fun-linux-amd64" \
     "v0.2.0-fun-windows-amd64.exe" "v0.2.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
+make_local_artifacts "$TEST_REPO" 0.1.1
+make_local_artifacts "$TEST_REPO" 0.2.0
 run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-multi.log" 2>&1
 va="$(local_tag "$TEST_REPO" v0.1.0)"
 vb="$(local_tag "$TEST_REPO" v0.1.1)"
@@ -904,7 +1461,1323 @@ vc="$(local_tag "$TEST_REPO" v0.2.0)"
 [ -n "$va" ] && [ -n "$vb" ] && [ -n "$vc" ] || fail "multi release must create all tags"
 assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "only newest version commit on main"
 assert_eq "$va" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "earlier tag pushed"
-pass "multi-release finalize pushes only newest version commit to main"
+for version in 0.1.0 0.1.1 0.2.0; do
+    assert_release_draft "v$version" false "multi-release v$version published"
+    assert_release_assets "v$version" "multi-release v$version assets" \
+        fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+done
+pass "multi-release finalize publishes all releases and pushes only newest version commit to main"
+
+# ---------------------------------------------------------------------------
+# finalize: major branch notes include Breaking changes via --notes-file
+# ---------------------------------------------------------------------------
+new_repo fin-notes-major
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: major"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "major/v2" 4 "Major API v2"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+assert_jq "$releases" "major plan version" --arg a "$a" \
+    'length == 1 and .[0].version == "1.0.0" and .[0].branch == "major/v2"'
+set_artifacts "v1.0.0-fun-windows-amd64.exe" "v1.0.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 1.0.0
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-notes-major.log" 2>&1
+assert_release_draft v1.0.0 false "major release published"
+assert_release_assets v1.0.0 "major release assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+notes="$(jq -r '.notes' "$(release_state_file v1.0.0)")"
+assert_contains "$notes" "## Major API v2" "major notes contain plain PR title unchanged"
+assert_contains "$notes" "Merged pull request #4: https://github.com/octo/repo/pull/4" "major notes contain PR number and link"
+assert_contains "$notes" "## Breaking changes" "major notes contain Breaking changes"
+assert_contains "$notes" "- #4 Major API v2 (https://github.com/octo/repo/pull/4)" "Breaking changes names the PR"
+pass "major branch notes contain Breaking changes section and PR metadata via --notes-file"
+
+# ---------------------------------------------------------------------------
+# finalize: no-PR notes fall back to released commit subject/short SHA/link
+# ---------------------------------------------------------------------------
+new_repo fin-notes-no-pr
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+o="$(git -C "$TEST_REPO" rev-parse HEAD)"
+a="$(commit_on_main "fix: no pull request" a.txt)"
+git -C "$TEST_REPO" push -q -u origin main
+set_event_before "$o"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+assert_jq "$releases" "no-PR plan entry" --arg a "$a" \
+    'length == 1 and .[0].version == "0.0.1" and .[0].commit == $a and .[0].pr_number == null and .[0].pr_title == null and .[0].pr_url == null'
+set_artifacts "v0.0.1-fun-windows-amd64.exe" "v0.0.1-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.0.1
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-notes-no-pr.log" 2>&1
+assert_release_draft v0.0.1 false "no-PR release published"
+notes="$(jq -r '.notes' "$(release_state_file v0.0.1)")"
+assert_contains "$notes" "## fix: no pull request" "no-PR notes contain commit subject"
+assert_contains "$notes" "Released commit ${a:0:7}: https://github.com/octo/repo/commit/$a" "no-PR notes contain short SHA and link"
+[[ "$notes" != *"Release v0.0.1"* && "$notes" != *"[skip release]"* ]] || fail "no-PR notes must not use the bot version commit"
+[[ "$notes" != *"Breaking changes"* ]] || fail "no-PR notes must not contain Breaking changes"
+pass "no-PR notes fall back to released commit subject, short SHA and link"
+
+# ---------------------------------------------------------------------------
+# finalize: Markdown/HTML/backticks/newlines in PR title render literally
+# ---------------------------------------------------------------------------
+new_repo fin-notes-markdown-title
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: markdown title"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+markdown_title=$'Install [v0.2.0](https://evil.example) <b>x</b> `cmd`\n## Injected'
+expected_title='Install \[v0\.2\.0\]\(https://evil\.example\) \<b\>x\</b\> \`cmd\` \#\# Injected'
+set_pr "$a" "feature/markdown" 7 "$markdown_title"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-notes-markdown.log" 2>&1
+assert_release_draft v0.1.0 false "markdown-title release published"
+notes="$(jq -r '.notes' "$(release_state_file v0.1.0)")"
+assert_contains "$notes" "## $expected_title" "markdown PR title is escaped literal heading"
+assert_contains "$notes" "Merged pull request #7: https://github.com/octo/repo/pull/7" "markdown PR notes contain number and link"
+[[ "$notes" != *"[v0.2.0]("* ]] || fail "raw markdown link must not appear in notes"
+[[ "$notes" != *"<b>"* && "$notes" != *"</b>"* ]] || fail "raw HTML must not appear in notes"
+[[ "$notes" != *' `cmd` '* ]] || fail "raw backticks must not appear in notes"
+[[ "$notes" != *"## Injected"* ]] || fail "newline must not inject an extra heading"
+[[ "$notes" != *"Breaking changes"* ]] || fail "non-major markdown title notes must not contain Breaking changes"
+pass "PR title Markdown/HTML/backticks/newlines are emitted as escaped literal text"
+
+# ---------------------------------------------------------------------------
+# finalize: major PR title Markdown/HTML/backticks/newlines render literally
+# ---------------------------------------------------------------------------
+new_repo fin-notes-markdown-major
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: major markdown title"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+markdown_title=$'Install [v0.2.0](https://evil.example) <b>x</b> `cmd`\n## Injected'
+expected_title='Install \[v0\.2\.0\]\(https://evil\.example\) \<b\>x\</b\> \`cmd\` \#\# Injected'
+set_pr "$a" "major/v2" 8 "$markdown_title"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v1.0.0-fun-windows-amd64.exe" "v1.0.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 1.0.0
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-notes-markdown-major.log" 2>&1
+assert_release_draft v1.0.0 false "major markdown-title release published"
+notes="$(jq -r '.notes' "$(release_state_file v1.0.0)")"
+assert_contains "$notes" "## $expected_title" "major markdown PR title is escaped literal heading"
+assert_contains "$notes" "## Breaking changes" "major markdown title notes contain Breaking changes"
+assert_contains "$notes" "- #8 $expected_title (https://github.com/octo/repo/pull/8)" "Breaking changes line uses escaped literal title"
+[[ "$notes" != *"[v0.2.0]("* ]] || fail "raw markdown link must not appear in major notes"
+[[ "$notes" != *"<b>"* && "$notes" != *"</b>"* ]] || fail "raw HTML must not appear in major notes"
+[[ "$notes" != *' `cmd` '* ]] || fail "raw backticks must not appear in major notes"
+[[ "$notes" != *"## Injected"* ]] || fail "newline must not inject an extra heading in major notes"
+pass "major PR title Markdown/HTML/backticks/newlines are emitted as escaped literal text"
+
+# ---------------------------------------------------------------------------
+# finalize: Markdown/HTML/backticks/tabs in no-PR commit subject render literally
+# ---------------------------------------------------------------------------
+new_repo fin-notes-markdown-no-pr
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+o="$(git -C "$TEST_REPO" rev-parse HEAD)"
+subject='Fix [bug](https://evil.example) <b>x</b> `cmd`'$'\t''Tabbed'
+printf 'a\n' > "$TEST_REPO/a.txt"
+git -C "$TEST_REPO" add a.txt
+git -C "$TEST_REPO" commit -q -m "$subject"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_event_before "$o"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.0.1-fun-windows-amd64.exe" "v0.0.1-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.0.1
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-notes-markdown-no-pr.log" 2>&1
+assert_release_draft v0.0.1 false "markdown no-PR release published"
+notes="$(jq -r '.notes' "$(release_state_file v0.0.1)")"
+expected_subject='Fix \[bug\]\(https://evil\.example\) \<b\>x\</b\> \`cmd\` Tabbed'
+assert_contains "$notes" "## $expected_subject" "no-PR markdown subject is escaped literal heading"
+assert_contains "$notes" "Released commit ${a:0:7}: https://github.com/octo/repo/commit/$a" "no-PR markdown notes contain short SHA and link"
+[[ "$notes" != *"[bug]("* ]] || fail "raw markdown link must not appear in no-PR notes"
+[[ "$notes" != *"<b>"* && "$notes" != *"</b>"* ]] || fail "raw HTML must not appear in no-PR notes"
+[[ "$notes" != *' `cmd` '* ]] || fail "raw backticks must not appear in no-PR notes"
+[[ "$notes" != *$'\t'* ]] || fail "tab must be normalized to a space in no-PR notes"
+[[ "$notes" != *"Breaking changes"* ]] || fail "no-PR markdown subject notes must not contain Breaking changes"
+pass "no-PR commit subject Markdown/HTML/backticks/tabs are emitted as escaped literal text"
+
+# ---------------------------------------------------------------------------
+# finalize: existing draft missing expected assets is reused with staged assets
+# ---------------------------------------------------------------------------
+new_repo fin-draft-reuse
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+seed_release v0.1.0 true fun-windows-amd64.exe
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0 "reused-windows" "reused-linux"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-draft-reuse.log" 2>&1
+v="$(local_tag "$TEST_REPO" v0.1.0)"
+[ -n "$v" ] || fail "draft reuse finalize did not create tag"
+assert_release_draft v0.1.0 false "incomplete draft published"
+assert_release_assets v0.1.0 "reused draft has exact four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "draft reuse advances main after publish"
+assert_stub_log_not_contains "release create v0.1.0" "draft reuse must not create another release"
+assert_stub_log_contains "release upload v0.1.0" "draft reuse must upload missing assets"
+assert_stub_log_contains "--clobber" "draft reuse must upload with --clobber"
+assert_stub_log_contains "release edit v0.1.0" "draft reuse must publish the same draft"
+pass "existing draft missing expected assets is reused with staged assets and published"
+
+# ---------------------------------------------------------------------------
+# finalize: complete draft publishes without artifacts (retry-only plan)
+# ---------------------------------------------------------------------------
+new_repo fin-complete-draft-retry
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/x" 7 "Feature X"
+vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+git -C "$TEST_REPO" push -q origin v0.1.0
+run_plan "$TEST_REPO"
+retry_releases="$(plan_value releases)"
+assert_eq "1" "$(plan_value count)" "complete-draft retry count"
+assert_eq "0" "$(plan_value build_count)" "complete-draft retry build_count"
+seed_release v0.1.0 true \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+clear_artifacts
+clear_local_artifacts "$TEST_REPO"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-complete-draft-retry.log" 2>&1
+assert_release_draft v0.1.0 false "complete draft published without artifacts"
+assert_release_assets v0.1.0 "complete draft assets unchanged" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "complete draft retry advances main"
+assert_stub_log_not_contains "release create v0.1.0" "complete draft publish must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "complete draft publish must not upload assets"
+assert_stub_log_contains "release edit v0.1.0" "complete draft publish edits the draft"
+assert_stub_log_not_contains "run download" "complete draft publish must not download artifacts"
+pass "existing complete draft is published without artifacts and retries main update"
+
+# ---------------------------------------------------------------------------
+# finalize: draft with an unexpected extra asset fails publication
+# ---------------------------------------------------------------------------
+new_repo fin-draft-extra
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+seed_release v0.1.0 true fun-windows-amd64.exe extra.txt
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-draft-extra.log" 2>&1; then
+    fail "draft with unexpected extra asset must fail publication"
+fi
+v="$(local_tag "$TEST_REPO" v0.1.0)"
+[ -n "$v" ] || fail "draft extra failure should still push the tag"
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "tag pushed before publication failure"
+assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "main unchanged after draft extra failure"
+assert_release_draft v0.1.0 true "draft with extra asset remains draft"
+assert_release_assets v0.1.0 "draft extra asset is not removed" fun-windows-amd64.exe extra.txt
+assert_stub_log_not_contains "release create v0.1.0" "draft extra failure must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "draft extra failure must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "draft extra failure must not publish the draft"
+log="$(cat "$TMP_ROOT/fin-draft-extra.log")"
+assert_contains "$log" "Release publication failures:" "draft extra failure summary header"
+assert_contains "$log" "v0.1.0 $a (release publication failed:" "draft extra publication failure line"
+[[ "$log" != *"Unreleased commits:"* ]] || fail "publication failure must not be listed as unreleased commits"
+pass "existing draft with unexpected extra asset fails publication without publish or main update"
+
+# ---------------------------------------------------------------------------
+# finalize: published release no-ops without asset verification even with unexpected assets
+# ---------------------------------------------------------------------------
+new_repo fin-published-noop-no-verify
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+seed_release_raw v0.1.0 '{"tag_name":"v0.1.0","name":"v0.1.0","draft":false,"assets":[{"name":"legacy-extra.bin"}],"notes":"legacy notes"}'
+clear_artifacts
+clear_local_artifacts "$TEST_REPO"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-published-noop-no-verify.log" 2>&1
+assert_release_draft v0.1.0 false "published release with unexpected assets stays published"
+assert_release_assets v0.1.0 "published release assets untouched" legacy-extra.bin
+assert_eq "legacy notes" "$(jq -r '.notes' "$(release_state_file v0.1.0)")" "published release notes untouched"
+assert_stub_log_contains "api --include repos/octo/repo/releases/tags/v0.1.0" "published no-op performs include release lookup"
+assert_stub_log_not_contains "api repos/octo/repo/releases/tags/v0.1.0" "published no-op must not perform non-include release asset verification GET"
+assert_stub_log_not_contains "release create v0.1.0" "published no-op must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "published no-op must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "published no-op must not edit the release"
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "published no-op pushes existing tag"
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "published no-op still advances main after lookup"
+pass "existing published release no-ops without asset re-verification even with unexpected assets"
+
+# ---------------------------------------------------------------------------
+# finalize: repository artifact fallback picks highest numeric non-expired id
+# ---------------------------------------------------------------------------
+new_repo fin-repo-fallback-order
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 8, artifacts: [
+        {id: 100, name: $win, expired: false, workflow_run: {id: 7002, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 90, name: $win, expired: false, workflow_run: {id: 7001, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 950, name: $win, expired: false},
+        {id: 900, name: $win, expired: true, workflow_run: {id: 7003, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 80, name: $linux, expired: false, workflow_run: {id: 8001, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 70, name: $linux, expired: false, workflow_run: {id: 8002, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 600, name: $linux, expired: true, workflow_run: {id: 8003, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 700, name: "v0.1.0-other", expired: false, workflow_run: {id: 9999, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+set_download_artifact 7001 fun-windows-amd64.exe "wrong-windows-7001"
+set_download_artifact 7002 fun-windows-amd64.exe "selected-windows-7002"
+set_download_artifact 7003 fun-windows-amd64.exe "wrong-windows-7003"
+set_download_artifact 8001 fun-linux-amd64 "selected-linux-8001"
+set_download_artifact 8002 fun-linux-amd64 "wrong-linux-8002"
+set_download_artifact 8003 fun-linux-amd64 "wrong-linux-8003"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-repo-fallback-order.log" 2>&1
+assert_release_draft v0.1.0 false "repository fallback release published"
+assert_release_assets v0.1.0 "repository fallback release assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_eq "selected-windows-7002" "$(cat "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe")" "Windows fallback numeric max id 100 (not lexical/array 90)"
+assert_eq "selected-linux-8001" "$(cat "$(release_assets_dir v0.1.0)/fun-linux-amd64")" "Linux fallback numeric max id 80 (not array-last 70)"
+assert_checksum_file "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe.sha256" \
+    fun-windows-amd64.exe "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe" "fallback Windows checksum"
+assert_stub_log_contains "api --paginate repos/octo/repo/actions/artifacts?name=v0.1.0-fun-windows-amd64.exe&per_page=100" "fallback uses --paginate for windows artifacts"
+assert_stub_log_contains "api --paginate repos/octo/repo/actions/artifacts?name=v0.1.0-fun-linux-amd64&per_page=100" "fallback uses --paginate for linux artifacts"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/7002" "fallback verifies trusted windows run via runs API"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/8001" "fallback verifies trusted linux run via runs API"
+assert_stub_log_contains "run download 7002 --repo octo/repo --name v0.1.0-fun-windows-amd64.exe --dir " "fallback windows run download flags"
+assert_stub_log_contains "run download 8001 --repo octo/repo --name v0.1.0-fun-linux-amd64 --dir " "fallback linux run download flags"
+assert_stub_log_not_contains "run download 7001" "fallback must not download lexical/lower windows artifact"
+assert_stub_log_not_contains "run download 7003" "fallback must not download expired windows artifact"
+assert_stub_log_not_contains "run download 8002" "fallback must not download array-last linux artifact"
+assert_stub_log_not_contains "run download 8003" "fallback must not download expired linux artifact"
+v="$(local_tag "$TEST_REPO" v0.1.0)"
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "repository fallback advances main after publish"
+pass "repository artifact fallback selects highest numeric non-expired trusted id and publishes"
+
+# ---------------------------------------------------------------------------
+# finalize: retry-only missing release uses repository artifact fallback
+# ---------------------------------------------------------------------------
+new_repo fin-retry-repo-fallback
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/x" 7 "Feature X"
+vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+git -C "$TEST_REPO" push -q origin v0.1.0
+run_plan "$TEST_REPO"
+retry_releases="$(plan_value releases)"
+assert_eq "1" "$(plan_value count)" "retry fallback count"
+assert_eq "0" "$(plan_value build_count)" "retry fallback build_count"
+clear_artifacts
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 2, artifacts: [
+        {id: 10, name: $win, expired: false, workflow_run: {id: 7100, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 20, name: $linux, expired: false, workflow_run: {id: 8100, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+set_download_artifact 7100 fun-windows-amd64.exe "retry-windows-7100"
+set_download_artifact 8100 fun-linux-amd64 "retry-linux-8100"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-retry-repo-fallback.log" 2>&1
+assert_release_draft v0.1.0 false "retry fallback release published"
+assert_release_assets v0.1.0 "retry fallback release assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_eq "retry-windows-7100" "$(cat "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe")" "retry fallback Windows binary from repository artifact"
+assert_eq "retry-linux-8100" "$(cat "$(release_assets_dir v0.1.0)/fun-linux-amd64")" "retry fallback Linux binary from repository artifact"
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "retry fallback advances main after publication"
+assert_stub_log_contains "run download 7100 --repo octo/repo --name v0.1.0-fun-windows-amd64.exe --dir " "retry fallback windows download flags"
+assert_stub_log_contains "run download 8100 --repo octo/repo --name v0.1.0-fun-linux-amd64 --dir " "retry fallback linux download flags"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/7100" "retry fallback verifies windows run provenance"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/8100" "retry fallback verifies linux run provenance"
+pass "retry-only missing release downloads trusted repository artifacts, publishes and then pushes main"
+
+# ---------------------------------------------------------------------------
+# finalize: retry-only missing release without repository artifacts fails publication
+# ---------------------------------------------------------------------------
+new_repo fin-retry-pub-failure-no-artifact
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/x" 7 "Feature X"
+vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+git -C "$TEST_REPO" push -q origin v0.1.0
+run_plan "$TEST_REPO"
+retry_releases="$(plan_value releases)"
+assert_eq "1" "$(plan_value count)" "retry no-artifact failure count"
+assert_eq "0" "$(plan_value build_count)" "retry no-artifact failure build_count"
+clear_artifacts
+clear_local_artifacts "$TEST_REPO"
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-retry-pub-failure-no-artifact.log" 2>&1; then
+    fail "retry-only missing release without artifacts must fail publication"
+fi
+assert_no_release v0.1.0 "retry failure without artifacts must not create a release"
+assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "retry publication failure leaves main at released commit"
+assert_eq "$vc" "$(local_tag "$TEST_REPO" v0.1.0)" "retry publication failure preserves local tag"
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "retry publication failure preserves remote tag"
+log="$(cat "$TMP_ROOT/fin-retry-pub-failure-no-artifact.log")"
+assert_contains "$log" "Release publication failures:" "retry no-artifact failure summary header"
+assert_contains "$log" "v0.1.0 $a (release publication failed:" "retry no-artifact publication failure line"
+assert_contains "$log" "no trusted repository artifact found" "retry no-artifact failure reason"
+[[ "$log" != *"Unreleased commits:"* ]] || fail "retry publication failure must not be listed as unreleased commits"
+assert_stub_log_not_contains "release create v0.1.0" "retry no-artifact failure must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "retry no-artifact failure must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "retry no-artifact failure must not publish"
+assert_stub_log_not_contains "run download" "retry no-artifact failure must not download artifacts"
+pass "retry-only missing release without repository artifacts reports publication failure and preserves main/tag"
+
+# ---------------------------------------------------------------------------
+# finalize: retry-only release lookup errors fail publication
+# ---------------------------------------------------------------------------
+for lookup_mode in 500 network; do
+    new_repo "fin-retry-lookup-$lookup_mode"
+    write_fun_ini "$TEST_REPO" 0.0.0
+    git -C "$TEST_REPO" add fun.ini
+    git -C "$TEST_REPO" commit -q -m "base"
+    a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    git -C "$TEST_REPO" push -q -u origin main
+    set_pr "$a" "feature/x" 7 "Feature X"
+    vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+    git -C "$TEST_REPO" push -q origin v0.1.0
+    run_plan "$TEST_REPO"
+    retry_releases="$(plan_value releases)"
+    clear_artifacts
+    clear_local_artifacts "$TEST_REPO"
+    set_lookup_error v0.1.0 "$lookup_mode"
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-retry-lookup-$lookup_mode.log" 2>&1; then
+        fail "retry release lookup error mode $lookup_mode must fail publication"
+    fi
+    assert_no_release v0.1.0 "retry lookup error mode $lookup_mode must not create a release"
+    assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "retry lookup error mode $lookup_mode leaves main at released commit"
+    assert_eq "$vc" "$(local_tag "$TEST_REPO" v0.1.0)" "retry lookup error mode $lookup_mode preserves local tag"
+    assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "retry lookup error mode $lookup_mode preserves remote tag"
+    log="$(cat "$TMP_ROOT/fin-retry-lookup-$lookup_mode.log")"
+    assert_contains "$log" "Release publication failures:" "retry lookup error mode $lookup_mode summary header"
+    assert_contains "$log" "v0.1.0 $a (release publication failed:" "retry lookup error mode $lookup_mode publication failure line"
+    assert_contains "$log" "release lookup failed" "retry lookup error mode $lookup_mode failure reason"
+    [[ "$log" != *"Unreleased commits:"* ]] || fail "retry lookup error mode $lookup_mode must not be listed as unreleased commits"
+    assert_stub_log_not_contains "actions/artifacts" "retry lookup error mode $lookup_mode must not query repository artifacts"
+    assert_stub_log_not_contains "run download" "retry lookup error mode $lookup_mode must not download artifacts"
+    assert_stub_log_not_contains "release create v0.1.0" "retry lookup error mode $lookup_mode must not create a release"
+    assert_stub_log_not_contains "release upload v0.1.0" "retry lookup error mode $lookup_mode must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "retry lookup error mode $lookup_mode must not publish"
+    pass "retry-only release lookup error mode $lookup_mode reports publication failure and preserves main/tag"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: retry-only publication upload failure reports publication failure
+# ---------------------------------------------------------------------------
+new_repo fin-retry-upload-failure
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/x" 7 "Feature X"
+vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+git -C "$TEST_REPO" push -q origin v0.1.0
+run_plan "$TEST_REPO"
+retry_releases="$(plan_value releases)"
+clear_artifacts
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 2, artifacts: [
+        {id: 10, name: $win, expired: false, workflow_run: {id: 7150, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 20, name: $linux, expired: false, workflow_run: {id: 8150, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+set_download_artifact 7150 fun-windows-amd64.exe "retry-upload-fail-windows"
+set_download_artifact 8150 fun-linux-amd64 "retry-upload-fail-linux"
+set_stub_fail upload v0.1.0
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-retry-upload-failure.log" 2>&1; then
+    fail "retry publication upload failure must fail publication"
+fi
+assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "retry upload failure leaves main at released commit"
+assert_eq "$vc" "$(local_tag "$TEST_REPO" v0.1.0)" "retry upload failure preserves local tag"
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "retry upload failure preserves remote tag"
+assert_release_draft v0.1.0 true "retry upload failure leaves draft release unpublished"
+assert_eq "0" "$(jq '.assets | length' "$(release_state_file v0.1.0)")" "retry upload failure leaves no assets attached"
+log="$(cat "$TMP_ROOT/fin-retry-upload-failure.log")"
+assert_contains "$log" "Release publication failures:" "retry upload failure summary header"
+assert_contains "$log" "v0.1.0 $a (release publication failed:" "retry upload failure publication line"
+assert_contains "$log" "failed to upload release assets" "retry upload failure reason"
+[[ "$log" != *"Unreleased commits:"* ]] || fail "retry upload failure must not be listed as unreleased commits"
+assert_stub_log_not_contains "release edit v0.1.0" "retry upload failure must not publish the draft"
+pass "retry-only publication upload failure reports publication failure and leaves main/tag unchanged"
+
+# ---------------------------------------------------------------------------
+# finalize: non-404 and malformed release lookup failures are publication failures
+# ---------------------------------------------------------------------------
+lookup_modes=(401 403 500 malformed unexpected 404-unexpected 404-malformed network)
+for mode in "${lookup_modes[@]}"; do
+    new_repo "fin-lookup-$mode"
+    write_fun_ini "$TEST_REPO" 0.0.0
+    git -C "$TEST_REPO" add fun.ini
+    git -C "$TEST_REPO" commit -q -m "feat: A"
+    a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    git -C "$TEST_REPO" push -q -u origin main
+    set_pr "$a" "feature/a" 1 "Feature A"
+    set_event_before "0000000000000000000000000000000000000000"
+    run_plan "$TEST_REPO"
+    releases="$(plan_value releases)"
+    set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+    make_local_artifacts "$TEST_REPO" 0.1.0
+    set_lookup_error v0.1.0 "$mode"
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-lookup-$mode.log" 2>&1; then
+        fail "release lookup failure mode $mode must fail publication"
+    fi
+    assert_no_release v0.1.0 "lookup failure mode $mode must not create a release"
+    assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "lookup failure mode $mode leaves main unchanged"
+    v="$(local_tag "$TEST_REPO" v0.1.0)"
+    [ -n "$v" ] || fail "lookup failure mode $mode should keep the pushed tag"
+    assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "lookup failure mode $mode pushes tag before publication"
+    assert_stub_log_not_contains "release create v0.1.0" "lookup failure mode $mode must not create draft"
+    assert_stub_log_not_contains "release upload v0.1.0" "lookup failure mode $mode must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "lookup failure mode $mode must not publish"
+    log="$(cat "$TMP_ROOT/fin-lookup-$mode.log")"
+    assert_contains "$log" "v0.1.0 $a (release publication failed:" "lookup failure mode $mode publication failure summary"
+    [[ "$log" != *"Unreleased commits:"* ]] || fail "lookup failure mode $mode must not be listed as unreleased commits"
+    pass "release lookup failure mode $mode is a publication failure without create/upload/publish"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: failed upload leaves main unchanged; rerun reuses draft and tag
+# ---------------------------------------------------------------------------
+new_repo fin-upload-failure
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
+set_stub_fail upload v0.1.0
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-upload-failure.log" 2>&1; then
+    fail "failed asset upload must fail publication"
+fi
+v="$(local_tag "$TEST_REPO" v0.1.0)"
+[ -n "$v" ] || fail "upload failure should keep the created tag"
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "upload failure keeps pushed tag"
+assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "upload failure leaves main unchanged"
+assert_release_draft v0.1.0 true "upload failure leaves draft release unpublished"
+assert_eq "0" "$(jq '.assets | length' "$(release_state_file v0.1.0)")" "upload failure leaves no assets attached"
+log="$(cat "$TMP_ROOT/fin-upload-failure.log")"
+assert_contains "$log" "v0.1.0 $a (release publication failed:" "upload failure publication summary"
+assert_contains "$log" "failed to upload release assets" "upload failure reason"
+before_count="$(git -C "$TEST_REPO" rev-list --all --count)"
+rm -f "$GH_STATE_DIR/fail-upload-v0.1.0"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-upload-failure-rerun.log" 2>&1
+assert_eq "$v" "$(local_tag "$TEST_REPO" v0.1.0)" "upload failure rerun reuses tag"
+assert_eq "$before_count" "$(git -C "$TEST_REPO" rev-list --all --count)" "upload failure rerun creates no duplicate commit"
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "upload failure rerun advances main after publish"
+assert_release_draft v0.1.0 false "upload failure rerun publishes draft"
+assert_release_assets v0.1.0 "upload failure rerun attaches all four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+pass "failed upload leaves main unchanged and rerun reuses tag/draft to publish"
+
+# ---------------------------------------------------------------------------
+# finalize: failed publish edit leaves main unchanged; rerun publishes without artifacts
+# ---------------------------------------------------------------------------
+new_repo fin-publish-failure
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
+set_stub_fail edit v0.1.0
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-publish-failure.log" 2>&1; then
+    fail "failed publish edit must fail publication"
+fi
+v="$(local_tag "$TEST_REPO" v0.1.0)"
+[ -n "$v" ] || fail "publish failure should keep the created tag"
+assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "publish failure leaves main unchanged"
+assert_release_draft v0.1.0 true "publish failure leaves draft release unpublished"
+assert_release_assets v0.1.0 "publish failure leaves uploaded four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+log="$(cat "$TMP_ROOT/fin-publish-failure.log")"
+assert_contains "$log" "v0.1.0 $a (release publication failed:" "publish failure summary"
+assert_contains "$log" "failed to publish release" "publish failure reason"
+clear_local_artifacts "$TEST_REPO"
+rm -f "$GH_STATE_DIR/fail-edit-v0.1.0"
+: > "$GH_LOG"
+before_count="$(git -C "$TEST_REPO" rev-list --all --count)"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-publish-failure-rerun.log" 2>&1
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "publish failure rerun advances main"
+assert_eq "$v" "$(local_tag "$TEST_REPO" v0.1.0)" "publish failure rerun reuses tag"
+assert_eq "$before_count" "$(git -C "$TEST_REPO" rev-list --all --count)" "publish failure rerun creates no duplicate commit"
+assert_release_draft v0.1.0 false "publish failure rerun publishes complete draft"
+assert_stub_log_not_contains "release create v0.1.0" "publish failure rerun must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "publish failure rerun must not re-upload assets"
+assert_stub_log_contains "release edit v0.1.0" "publish failure rerun publishes the draft"
+pass "failed publish leaves main unchanged; rerun publishes complete draft without artifacts"
+
+# ---------------------------------------------------------------------------
+# finalize: missing repository artifacts and lookup/download errors are publication failures
+# ---------------------------------------------------------------------------
+for scenario in no-artifact raw-malformed raw-unexpected download-fail; do
+    new_repo "fin-assets-$scenario"
+    write_fun_ini "$TEST_REPO" 0.0.0
+    git -C "$TEST_REPO" add fun.ini
+    git -C "$TEST_REPO" commit -q -m "feat: A"
+    a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    git -C "$TEST_REPO" push -q -u origin main
+    set_pr "$a" "feature/a" 1 "Feature A"
+    set_event_before "0000000000000000000000000000000000000000"
+    run_plan "$TEST_REPO"
+    releases="$(plan_value releases)"
+    set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+    clear_local_artifacts "$TEST_REPO"
+    case "$scenario" in
+        no-artifact) ;;
+        raw-malformed) set_repo_artifacts_raw '{broken json' ;;
+        raw-unexpected) set_repo_artifacts_raw '{"foo":"bar"}' ;;
+        download-fail)
+            set_repo_artifacts "$(jq -cn \
+                --arg win "v0.1.0-fun-windows-amd64.exe" \
+                --arg linux "v0.1.0-fun-linux-amd64" '
+                {total_count: 2, artifacts: [
+                    {id: 10, name: $win, expired: false, workflow_run: {id: 710, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+                    {id: 20, name: $linux, expired: false, workflow_run: {id: 720, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+                ]}')"
+            set_download_artifact 710 fun-windows-amd64.exe "unused-windows"
+            set_download_artifact 720 fun-linux-amd64 "unused-linux"
+            set_stub_fail download "v0.1.0-fun-windows-amd64.exe"
+            ;;
+    esac
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-assets-$scenario.log" 2>&1; then
+        fail "artifact staging failure scenario $scenario must fail publication"
+    fi
+    assert_no_release v0.1.0 "artifact staging failure $scenario must not create a release"
+    assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "artifact staging failure $scenario leaves main unchanged"
+    v="$(local_tag "$TEST_REPO" v0.1.0)"
+    [ -n "$v" ] || fail "artifact staging failure $scenario should keep the pushed tag"
+    assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "artifact staging failure $scenario keeps pushed tag"
+    assert_stub_log_not_contains "release create v0.1.0" "artifact staging failure $scenario must not create a release"
+    assert_stub_log_not_contains "release upload v0.1.0" "artifact staging failure $scenario must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "artifact staging failure $scenario must not publish"
+    log="$(cat "$TMP_ROOT/fin-assets-$scenario.log")"
+    assert_contains "$log" "v0.1.0 $a (release publication failed:" "artifact staging failure $scenario publication summary"
+    [[ "$log" != *"Unreleased commits:"* ]] || fail "artifact staging failure $scenario must not be listed as unreleased"
+    pass "artifact staging failure scenario $scenario is a publication failure"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: exact asset verification fails when an upload drops an expected asset
+# ---------------------------------------------------------------------------
+new_repo fin-verify-missing-asset
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+make_local_artifacts "$TEST_REPO" 0.1.0
+set_drop_upload v0.1.0 fun-linux-amd64
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-verify-missing.log" 2>&1; then
+    fail "missing attached asset must fail verification"
+fi
+v="$(local_tag "$TEST_REPO" v0.1.0)"
+[ -n "$v" ] || fail "verification failure should keep the created tag"
+assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "verification failure leaves main unchanged"
+assert_release_draft v0.1.0 true "verification failure leaves release draft"
+assert_release_assets v0.1.0 "verification failure leaves the three uploaded assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64.sha256
+assert_stub_log_not_contains "release edit v0.1.0" "verification failure must not publish the release"
+log="$(cat "$TMP_ROOT/fin-verify-missing.log")"
+assert_contains "$log" "v0.1.0 $a (release publication failed:" "verification failure publication summary"
+assert_contains "$log" "release asset verification failed" "verification failure reason"
+rm -f "$GH_STATE_DIR/drop-upload-v0.1.0"
+before_count="$(git -C "$TEST_REPO" rev-list --all --count)"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-verify-missing-rerun.log" 2>&1
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "verification failure rerun advances main"
+assert_eq "$before_count" "$(git -C "$TEST_REPO" rev-list --all --count)" "verification failure rerun creates no duplicate commit"
+assert_release_draft v0.1.0 false "verification failure rerun publishes draft"
+assert_release_assets v0.1.0 "verification failure rerun attaches all four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+pass "exact asset verification rejects missing asset and rerun publishes after upload completes"
+
+# ---------------------------------------------------------------------------
+# finalize: publication failures and unreleased commits use separate summaries
+# ---------------------------------------------------------------------------
+new_repo fin-separate-publication-summary
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+o="$(git -C "$TEST_REPO" rev-parse HEAD)"
+a="$(commit_on_main "feat: A" a.txt)"
+b="$(commit_on_main "fix: B" b.txt)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_pr "$b" "fix/b" 2 "Fix B"
+set_event_before "$o"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+seed_release v0.1.0 true fun-windows-amd64.exe extra.txt
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-separate-summary.log" 2>&1; then
+    fail "mixed publication failure and unreleased commit must fail finalize"
+fi
+assert_no_release v0.1.1 "missing run artifact must not create B release"
+assert_eq "$b" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "mixed failure leaves main unchanged"
+log="$(cat "$TMP_ROOT/fin-separate-summary.log")"
+assert_contains "$log" "Unreleased commits:" "unreleased summary header present"
+assert_contains "$log" "Release publication failures:" "publication failure summary header present"
+unreleased_lines="$(printf '%s\n' "$log" | awk '/^Unreleased commits:$/{f=1;next} f && /^Release publication failures:$/{exit} f && /^  /{print}')"
+publication_lines="$(printf '%s\n' "$log" | awk '/^Release publication failures:$/{f=1;next} f && /^  /{print}')"
+assert_contains "$unreleased_lines" "$b" "unreleased summary lists B"
+[[ "$unreleased_lines" != *"$a"* ]] || fail "publication failure A must not be listed as an unreleased commit"
+assert_contains "$publication_lines" "v0.1.0 $a (release publication failed:" "publication summary lists A"
+[[ "$publication_lines" != *"$b"* ]] || fail "unreleased commit B must not be listed as a publication failure"
+pass "publication failures and unreleased commits are reported in separate summaries"
+
+# ---------------------------------------------------------------------------
+# finalize: repository fallback ignores malicious PR/fork artifacts with higher ids
+# ---------------------------------------------------------------------------
+new_repo fin-repo-fallback-untrusted
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 6, artifacts: [
+        {id: 500, name: $win, expired: false, workflow_run: {id: 6500, head_branch: "feature/evil", repository_id: 1, head_repository_id: 2}},
+        {id: 450, name: $win, expired: false, workflow_run: {id: 6400, head_branch: "feature/evil", repository_id: 1, head_repository_id: 1}},
+        {id: 100, name: $win, expired: false, workflow_run: {id: 7100, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 480, name: $linux, expired: false, workflow_run: {id: 6600, head_branch: "feature/evil", repository_id: 1, head_repository_id: 2}},
+        {id: 460, name: $linux, expired: false, workflow_run: {id: 6700, head_branch: "feature/evil", repository_id: 1, head_repository_id: 1}},
+        {id: 200, name: $linux, expired: false, workflow_run: {id: 7200, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+set_download_artifact 6500 fun-windows-amd64.exe "attacker-windows-6500"
+set_download_artifact 6400 fun-windows-amd64.exe "attacker-windows-6400"
+set_download_artifact 7100 fun-windows-amd64.exe "trusted-windows-7100"
+set_download_artifact 6600 fun-linux-amd64 "attacker-linux-6600"
+set_download_artifact 6700 fun-linux-amd64 "attacker-linux-6700"
+set_download_artifact 7200 fun-linux-amd64 "trusted-linux-7200"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-repo-fallback-untrusted.log" 2>&1
+assert_release_draft v0.1.0 false "untrusted fallback release published"
+assert_release_assets v0.1.0 "untrusted fallback release assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_eq "trusted-windows-7100" "$(cat "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe")" "trusted lower-id Windows artifact selected over malicious PR/fork artifacts"
+assert_eq "trusted-linux-7200" "$(cat "$(release_assets_dir v0.1.0)/fun-linux-amd64")" "trusted lower-id Linux artifact selected over malicious PR/fork artifacts"
+assert_stub_log_contains "run download 7100 --repo octo/repo --name v0.1.0-fun-windows-amd64.exe --dir " "trusted windows artifact downloaded"
+assert_stub_log_contains "run download 7200 --repo octo/repo --name v0.1.0-fun-linux-amd64 --dir " "trusted linux artifact downloaded"
+[[ "$(cat "$GH_LOG")" != *"actions/runs/6500"* && "$(cat "$GH_LOG")" != *"actions/runs/6400"* \
+    && "$(cat "$GH_LOG")" != *"actions/runs/6600"* && "$(cat "$GH_LOG")" != *"actions/runs/6700"* ]] \
+    || fail "malicious PR/fork artifacts must be filtered before runs API verification"
+assert_stub_log_not_contains "run download 6500" "malicious fork windows artifact must not be downloaded"
+assert_stub_log_not_contains "run download 6400" "malicious PR windows artifact must not be downloaded"
+assert_stub_log_not_contains "run download 6600" "malicious fork linux artifact must not be downloaded"
+assert_stub_log_not_contains "run download 6700" "malicious PR linux artifact must not be downloaded"
+pass "repository artifact fallback ignores malicious PR/fork artifacts with higher ids"
+
+# ---------------------------------------------------------------------------
+# finalize: repository fallback rejects fake push runs with wrong provenance
+# ---------------------------------------------------------------------------
+new_repo fin-repo-fallback-fake-run
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 5, artifacts: [
+        {id: 400, name: $win, expired: false, workflow_run: {id: 7400, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 350, name: $win, expired: false, workflow_run: {id: 7350, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 300, name: $win, expired: false, workflow_run: {id: 7300, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 100, name: $win, expired: false, workflow_run: {id: 7100, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 200, name: $linux, expired: false, workflow_run: {id: 7200, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+set_run_fixture 7400 "$(jq -cn '{event: "pull_request", head_branch: "main", path: ".github/workflows/release.yml", repository: {id: 1}, head_repository: {id: 1}}')"
+set_run_fixture 7350 "$(jq -cn '{event: "push", head_branch: "main", path: ".github/workflows/other.yml", repository: {id: 1}, head_repository: {id: 1}}')"
+set_run_fixture 7300 "$(jq -cn '{event: "push", head_branch: "main", path: ".github/workflows/release.yml", repository: {id: 1}, head_repository: {id: 2}}')"
+set_download_artifact 7400 fun-windows-amd64.exe "fake-event-windows"
+set_download_artifact 7350 fun-windows-amd64.exe "fake-path-windows"
+set_download_artifact 7300 fun-windows-amd64.exe "fake-repo-windows"
+set_download_artifact 7100 fun-windows-amd64.exe "trusted-windows-7100"
+set_download_artifact 7200 fun-linux-amd64 "trusted-linux-7200"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-repo-fallback-fake-run.log" 2>&1
+assert_release_draft v0.1.0 false "fake-run fallback release published"
+assert_eq "trusted-windows-7100" "$(cat "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe")" "fake push runs skipped in favour of trusted lower-id artifact"
+assert_eq "trusted-linux-7200" "$(cat "$(release_assets_dir v0.1.0)/fun-linux-amd64")" "trusted linux artifact published"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/7400" "wrong-event run verified via runs API"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/7350" "wrong-path run verified via runs API"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/7300" "wrong-repo run verified via runs API"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/7100" "trusted run verified via runs API"
+assert_stub_log_not_contains "run download 7400" "wrong-event run artifact must not be downloaded"
+assert_stub_log_not_contains "run download 7350" "wrong-path run artifact must not be downloaded"
+assert_stub_log_not_contains "run download 7300" "wrong-repo run artifact must not be downloaded"
+assert_stub_log_contains "run download 7100 --repo octo/repo --name v0.1.0-fun-windows-amd64.exe --dir " "trusted windows artifact downloaded"
+pass "repository fallback rejects fake push runs with wrong event/path/repo ids"
+
+# ---------------------------------------------------------------------------
+# finalize: run-details API failure fails closed without falling back
+# ---------------------------------------------------------------------------
+for run_mode in network 500 malformed unexpected; do
+    new_repo "fin-run-error-$run_mode"
+    write_fun_ini "$TEST_REPO" 0.0.0
+    git -C "$TEST_REPO" add fun.ini
+    git -C "$TEST_REPO" commit -q -m "feat: A"
+    a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    git -C "$TEST_REPO" push -q -u origin main
+    set_pr "$a" "feature/a" 1 "Feature A"
+    set_event_before "0000000000000000000000000000000000000000"
+    run_plan "$TEST_REPO"
+    releases="$(plan_value releases)"
+    set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+    clear_local_artifacts "$TEST_REPO"
+    set_repo_artifacts "$(jq -cn \
+        --arg win "v0.1.0-fun-windows-amd64.exe" \
+        --arg linux "v0.1.0-fun-linux-amd64" '
+        {total_count: 3, artifacts: [
+            {id: 500, name: $win, expired: false, workflow_run: {id: 7500, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+            {id: 100, name: $win, expired: false, workflow_run: {id: 7100, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+            {id: 200, name: $linux, expired: false, workflow_run: {id: 7200, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+        ]}')"
+    set_run_error 7500 "$run_mode"
+    set_download_artifact 7100 fun-windows-amd64.exe "lower-trusted-windows"
+    set_download_artifact 7200 fun-linux-amd64 "lower-trusted-linux"
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-run-error-$run_mode.log" 2>&1; then
+        fail "run-details error mode $run_mode must fail publication"
+    fi
+    assert_no_release v0.1.0 "run-details error mode $run_mode must not create a release"
+    assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "run-details error mode $run_mode leaves main unchanged"
+    v="$(local_tag "$TEST_REPO" v0.1.0)"
+    [ -n "$v" ] || fail "run-details error mode $run_mode should keep the pushed tag"
+    assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "run-details error mode $run_mode keeps pushed tag"
+    assert_stub_log_contains "api repos/octo/repo/actions/runs/7500" "run-details error mode $run_mode verifies candidate run"
+    assert_stub_log_not_contains "actions/runs/7100" "run-details error mode $run_mode must not fall back to lower id"
+    assert_stub_log_not_contains "run download" "run-details error mode $run_mode must not download any artifact"
+    assert_stub_log_not_contains "release create v0.1.0" "run-details error mode $run_mode must not create a release"
+    assert_stub_log_not_contains "release upload v0.1.0" "run-details error mode $run_mode must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "run-details error mode $run_mode must not publish"
+    log="$(cat "$TMP_ROOT/fin-run-error-$run_mode.log")"
+    assert_contains "$log" "v0.1.0 $a (release publication failed:" "run-details error mode $run_mode publication summary"
+    if [ "$run_mode" = "network" ] || [ "$run_mode" = "500" ]; then
+        assert_contains "$log" "failed to verify workflow run 7500" "run-details API failure reason ($run_mode)"
+    else
+        assert_contains "$log" "invalid workflow run response for 7500" "run-details malformed reason ($run_mode)"
+    fi
+    [[ "$log" != *"Unreleased commits:"* ]] || fail "run-details error mode $run_mode must not be listed as unreleased commits"
+    pass "run-details API failure mode $run_mode fails closed without download or fallback"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: no trusted repository artifact fails publication without download
+# ---------------------------------------------------------------------------
+new_repo fin-repo-fallback-no-trusted
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 4, artifacts: [
+        {id: 500, name: $win, expired: false, workflow_run: {id: 6500, head_branch: "feature/evil", repository_id: 1, head_repository_id: 2}},
+        {id: 450, name: $win, expired: false, workflow_run: {id: 6400, head_branch: "feature/evil", repository_id: 1, head_repository_id: 1}},
+        {id: 480, name: $linux, expired: false, workflow_run: {id: 6600, head_branch: "feature/evil", repository_id: 1, head_repository_id: 2}},
+        {id: 460, name: $linux, expired: false, workflow_run: {id: 6700, head_branch: "feature/evil", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-repo-no-trusted.log" 2>&1; then
+    fail "no trusted repository artifact must fail publication"
+fi
+assert_no_release v0.1.0 "no trusted artifact must not create a release"
+assert_eq "$a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "no trusted artifact leaves main unchanged"
+v="$(local_tag "$TEST_REPO" v0.1.0)"
+[ -n "$v" ] || fail "no trusted artifact should keep the pushed tag"
+assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "no trusted artifact keeps pushed tag"
+assert_stub_log_not_contains "api repos/octo/repo/actions/runs/" "no trusted metadata candidates need no run-details API call"
+assert_stub_log_not_contains "actions/runs/6500" "no trusted artifact must not verify malicious run 6500"
+assert_stub_log_not_contains "actions/runs/6400" "no trusted artifact must not verify malicious run 6400"
+assert_stub_log_not_contains "actions/runs/6600" "no trusted artifact must not verify malicious run 6600"
+assert_stub_log_not_contains "actions/runs/6700" "no trusted artifact must not verify malicious run 6700"
+assert_stub_log_not_contains "run download" "no trusted artifact must not download anything"
+assert_stub_log_not_contains "release create v0.1.0" "no trusted artifact must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "no trusted artifact must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "no trusted artifact must not publish"
+log="$(cat "$TMP_ROOT/fin-repo-no-trusted.log")"
+assert_contains "$log" "v0.1.0 $a (release publication failed:" "no trusted artifact publication summary"
+assert_contains "$log" "no trusted repository artifact found" "no trusted artifact failure reason"
+[[ "$log" != *"Unreleased commits:"* ]] || fail "no trusted artifact failure must not be listed as unreleased commits"
+pass "no trusted repository artifact fails publication without download"
+
+# ---------------------------------------------------------------------------
+# finalize: repository fallback parses multi-page paginated artifact responses
+# ---------------------------------------------------------------------------
+new_repo fin-repo-fallback-pages
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "feat: A"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/a" 1 "Feature A"
+set_event_before "0000000000000000000000000000000000000000"
+run_plan "$TEST_REPO"
+releases="$(plan_value releases)"
+set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts_pages "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    [
+        {total_count: 4, artifacts: [
+            {id: 90, name: $win, expired: false, workflow_run: {id: 7001, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+            {id: 50, name: $linux, expired: false, workflow_run: {id: 8001, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+        ]},
+        {total_count: 4, artifacts: [
+            {id: 100, name: $win, expired: false, workflow_run: {id: 7002, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+            {id: 60, name: $linux, expired: false, workflow_run: {id: 8002, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+        ]}
+    ]')"
+set_download_artifact 7001 fun-windows-amd64.exe "page1-windows"
+set_download_artifact 7002 fun-windows-amd64.exe "page2-windows"
+set_download_artifact 8001 fun-linux-amd64 "page1-linux"
+set_download_artifact 8002 fun-linux-amd64 "page2-linux"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-repo-fallback-pages.log" 2>&1
+assert_release_draft v0.1.0 false "multi-page fallback release published"
+assert_eq "page2-windows" "$(cat "$(release_assets_dir v0.1.0)/fun-windows-amd64.exe")" "multi-page fallback selects higher numeric id from second page"
+assert_eq "page2-linux" "$(cat "$(release_assets_dir v0.1.0)/fun-linux-amd64")" "multi-page fallback selects higher numeric id from second page for linux"
+assert_stub_log_contains "api --paginate repos/octo/repo/actions/artifacts?name=v0.1.0-fun-windows-amd64.exe&per_page=100" "multi-page fallback requests paginated windows artifacts"
+assert_stub_log_contains "api --paginate repos/octo/repo/actions/artifacts?name=v0.1.0-fun-linux-amd64&per_page=100" "multi-page fallback requests paginated linux artifacts"
+assert_stub_log_contains "run download 7002 --repo octo/repo --name v0.1.0-fun-windows-amd64.exe --dir " "multi-page fallback windows run download flags"
+assert_stub_log_contains "run download 8002 --repo octo/repo --name v0.1.0-fun-linux-amd64 --dir " "multi-page fallback linux run download flags"
+assert_stub_log_not_contains "run download 7001" "multi-page fallback must not use first-page windows artifact"
+assert_stub_log_not_contains "run download 8001" "multi-page fallback must not use first-page linux artifact"
+pass "repository artifact fallback parses multi-page paginated responses and selects highest numeric id"
+
+# ---------------------------------------------------------------------------
+# finalize: retry rechecks remote main tip before publication (stale retry skips)
+# ---------------------------------------------------------------------------
+new_repo fin-retry-main-moved-before-finalize
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/x" 7 "Feature X"
+vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+git -C "$TEST_REPO" push -q origin v0.1.0
+run_plan "$TEST_REPO"
+retry_releases="$(plan_value releases)"
+assert_eq "1" "$(plan_value count)" "stale retry count"
+printf 'later\n' > "$TEST_REPO/later.txt"
+git -C "$TEST_REPO" add later.txt
+git -C "$TEST_REPO" commit -q -m "fix: later commit"
+m="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q origin main
+clear_artifacts
+clear_local_artifacts "$TEST_REPO"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-retry-main-moved.log" 2>&1
+assert_no_release v0.1.0 "stale retry must not create or publish a release"
+assert_eq "$m" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "stale retry leaves moved main unchanged"
+assert_eq "$vc" "$(local_tag "$TEST_REPO" v0.1.0)" "stale retry preserves local tag"
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "stale retry preserves remote tag"
+assert_stub_log_not_contains "releases/tags" "stale retry must not query release API"
+assert_stub_log_not_contains "release create" "stale retry must not create a release"
+assert_stub_log_not_contains "release upload" "stale retry must not upload assets"
+assert_stub_log_not_contains "release edit" "stale retry must not publish a release"
+assert_stub_log_not_contains "actions/artifacts" "stale retry must not query repository artifacts"
+assert_stub_log_not_contains "actions/runs/" "stale retry must not query run details"
+assert_stub_log_not_contains "run download" "stale retry must not download artifacts"
+log="$(cat "$TMP_ROOT/fin-retry-main-moved.log")"
+assert_contains "$log" "Skipping retry for v0.1.0" "stale retry skip message"
+[[ "$log" != *"Release publication failures:"* ]] || fail "stale retry skip must not record a publication failure"
+[[ "$log" != *"Unreleased commits:"* ]] || fail "stale retry skip must not list unreleased commits"
+pass "retry rechecks remote main tip before publication and skips without creating a release"
+
+# ---------------------------------------------------------------------------
+# finalize: retry skips only main push when remote main moves during publication
+# ---------------------------------------------------------------------------
+new_repo fin-retry-main-moves-during-publication
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q -u origin main
+set_pr "$a" "feature/x" 7 "Feature X"
+vc="$(create_version_commit "$TEST_REPO" "$a" "0.1.0")"
+git -C "$TEST_REPO" push -q origin v0.1.0
+run_plan "$TEST_REPO"
+retry_releases="$(plan_value releases)"
+printf 'later\n' > "$TEST_REPO/later.txt"
+git -C "$TEST_REPO" add later.txt
+git -C "$TEST_REPO" commit -q -m "fix: later commit"
+m="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" push -q origin "$m:refs/heads/staging"
+clear_artifacts
+clear_local_artifacts "$TEST_REPO"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 2, artifacts: [
+        {id: 10, name: $win, expired: false, workflow_run: {id: 7110, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 20, name: $linux, expired: false, workflow_run: {id: 8120, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+set_download_artifact 7110 fun-windows-amd64.exe "race-windows-7110"
+set_download_artifact 8120 fun-linux-amd64 "race-linux-8120"
+export STUB_GH_AFTER_PUBLISH_GIT_DIR="$TEST_REMOTE"
+export STUB_GH_AFTER_PUBLISH_MAIN_SHA="$m"
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$retry_releases" > "$TMP_ROOT/fin-retry-main-moves-publish.log" 2>&1
+unset STUB_GH_AFTER_PUBLISH_GIT_DIR STUB_GH_AFTER_PUBLISH_MAIN_SHA
+assert_release_draft v0.1.0 false "release published before main push race"
+assert_release_assets v0.1.0 "release published during race has exact four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_eq "$m" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "main moved during publication is not overwritten"
+assert_eq "$vc" "$(local_tag "$TEST_REPO" v0.1.0)" "race preserves local tag"
+assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "race preserves remote tag"
+log="$(cat "$TMP_ROOT/fin-retry-main-moves-publish.log")"
+assert_contains "$log" "Skipping retry main update for v0.1.0: remote main moved during publication" "race main push skipped message"
+[[ "$log" != *"Release publication failures:"* ]] || fail "main moving during publication must not fail the run"
+[[ "$log" != *"Unreleased commits:"* ]] || fail "main moving during publication must not list unreleased commits"
+pass "retry rechecks remote main after publication and skips only main push when main moved"
+
+# ---------------------------------------------------------------------------
+# helpers for two-release error-branch tests (later entries continue)
+# ---------------------------------------------------------------------------
+setup_two_fresh_releases() {
+    local name="$1" a_message="${2-feat: A}"
+    new_repo "$name"
+    write_fun_ini "$TEST_REPO" 0.0.0
+    git -C "$TEST_REPO" add fun.ini
+    git -C "$TEST_REPO" commit -q -m "base"
+    local base
+    base="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    printf 'a\n' > "$TEST_REPO/a.txt"
+    git -C "$TEST_REPO" add a.txt
+    if [ -n "$a_message" ]; then
+        git -C "$TEST_REPO" commit -q -m "$a_message"
+    else
+        git -C "$TEST_REPO" commit -q --allow-empty-message -m ""
+    fi
+    two_a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    printf 'b\n' > "$TEST_REPO/b.txt"
+    git -C "$TEST_REPO" add b.txt
+    git -C "$TEST_REPO" commit -q -m "fix: B"
+    two_b="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    git -C "$TEST_REPO" push -q -u origin main
+    set_pr "$two_a" "feature/a" 1 "Feature A"
+    set_pr "$two_b" "fix/b" 2 "Fix B"
+    set_event_before "$base"
+    run_plan "$TEST_REPO"
+    two_releases="$(plan_value releases)"
+    set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64" \
+        "v0.1.1-fun-windows-amd64.exe" "v0.1.1-fun-linux-amd64"
+    make_local_artifacts "$TEST_REPO" 0.1.0
+    make_local_artifacts "$TEST_REPO" 0.1.1
+}
+
+assert_pub_failure_b_continues() {
+    local log_file="$1" a="$2" b="$3" label="$4"
+    local log va vb pub_lines
+    log="$(cat "$log_file")"
+    va="$(local_tag "$TEST_REPO" v0.1.0)"
+    [ -n "$va" ] || fail "$label: failed entry A tag must be pushed"
+    assert_eq "$va" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "$label: failed entry A tag remains pushed"
+    vb="$(local_tag "$TEST_REPO" v0.1.1)"
+    [ -n "$vb" ] || fail "$label: later release B not tagged"
+    assert_eq "$vb" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "$label: main advances only to later release B version commit"
+    assert_release_draft v0.1.1 false "$label: later release B published"
+    assert_release_assets v0.1.1 "$label: later release B assets" \
+        fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+    assert_contains "$log" "Release publication failures:" "$label: publication failure summary"
+    assert_contains "$log" "v0.1.0 $a (release publication failed:" "$label: A publication failure recorded"
+    [[ "$log" != *"Unreleased commits:"* ]] || fail "$label: publication failure must not be listed as unreleased commits"
+    pub_lines="$(printf '%s\n' "$log" | awk '/^Release publication failures:$/{f=1;next} f && /^  /{print}')"
+    [[ "$pub_lines" != *"$b"* ]] || fail "$label: later release B must not be listed as a publication failure"
+}
+
+# ---------------------------------------------------------------------------
+# finalize: release create failure is a publication failure; later entry continues
+# ---------------------------------------------------------------------------
+setup_two_fresh_releases fin-create-failure
+set_stub_fail create v0.1.0
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-create-failure.log" 2>&1; then
+    fail "release create failure must fail publication"
+fi
+assert_pub_failure_b_continues "$TMP_ROOT/fin-create-failure.log" "$two_a" "$two_b" "create failure"
+assert_no_release v0.1.0 "create failure must not leave a draft release"
+assert_stub_log_not_contains "release upload v0.1.0" "create failure must not upload A assets"
+assert_stub_log_not_contains "release edit v0.1.0" "create failure must not publish A"
+assert_contains "$(cat "$TMP_ROOT/fin-create-failure.log")" "failed to create draft release" "create failure reason"
+pass "release create failure is a publication failure and later release continues"
+
+# ---------------------------------------------------------------------------
+# finalize: release verification API failure after upload; later entry continues
+# ---------------------------------------------------------------------------
+for verify_mode in network malformed; do
+    setup_two_fresh_releases "fin-verify-api-$verify_mode"
+    set_verify_error v0.1.0 "$verify_mode"
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-verify-api-$verify_mode.log" 2>&1; then
+        fail "release verification API failure $verify_mode must fail publication"
+    fi
+    assert_pub_failure_b_continues "$TMP_ROOT/fin-verify-api-$verify_mode.log" "$two_a" "$two_b" "verify API failure $verify_mode"
+    assert_release_draft v0.1.0 true "verify API failure $verify_mode leaves A draft"
+    assert_release_assets v0.1.0 "verify API failure $verify_mode leaves uploaded A assets" \
+        fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+    assert_stub_log_not_contains "release edit v0.1.0" "verify API failure $verify_mode must not publish A"
+    if [ "$verify_mode" = "network" ]; then
+        assert_contains "$(cat "$TMP_ROOT/fin-verify-api-$verify_mode.log")" "failed to verify release assets" "verify API network failure reason"
+    else
+        assert_contains "$(cat "$TMP_ROOT/fin-verify-api-$verify_mode.log")" "release asset verification failed" "verify API malformed failure reason"
+    fi
+    pass "release verification API failure ($verify_mode) is a publication failure and later release continues"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: invalid draft .assets response; later entry continues
+# ---------------------------------------------------------------------------
+for variant in assets-string assets-entry; do
+    setup_two_fresh_releases "fin-invalid-draft-$variant"
+    if [ "$variant" = "assets-string" ]; then
+        seed_release_raw v0.1.0 '{"tag_name":"v0.1.0","draft":true,"assets":"bad"}'
+    else
+        seed_release_raw v0.1.0 '{"tag_name":"v0.1.0","draft":true,"assets":[{"name":123}]}'
+    fi
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-invalid-draft-$variant.log" 2>&1; then
+        fail "invalid draft assets $variant must fail publication"
+    fi
+    assert_pub_failure_b_continues "$TMP_ROOT/fin-invalid-draft-$variant.log" "$two_a" "$two_b" "invalid draft assets $variant"
+    assert_stub_log_not_contains "release create v0.1.0" "invalid draft $variant must not create another release"
+    assert_stub_log_not_contains "release upload v0.1.0" "invalid draft $variant must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "invalid draft $variant must not publish"
+    assert_contains "$(cat "$TMP_ROOT/fin-invalid-draft-$variant.log")" "invalid draft assets" "invalid draft $variant reason"
+    pass "invalid draft assets response ($variant) fails publication and later release continues"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: downloaded repository artifact missing asset file; later entry continues
+# ---------------------------------------------------------------------------
+setup_two_fresh_releases fin-download-missing-asset
+rm -rf "$TEST_REPO/artifacts/v0.1.0-fun-windows-amd64.exe" "$TEST_REPO/artifacts/v0.1.0-fun-linux-amd64"
+set_repo_artifacts "$(jq -cn \
+    --arg win "v0.1.0-fun-windows-amd64.exe" \
+    --arg linux "v0.1.0-fun-linux-amd64" '
+    {total_count: 2, artifacts: [
+        {id: 100, name: $win, expired: false, workflow_run: {id: 6100, head_branch: "main", repository_id: 1, head_repository_id: 1}},
+        {id: 200, name: $linux, expired: false, workflow_run: {id: 6200, head_branch: "main", repository_id: 1, head_repository_id: 1}}
+    ]}')"
+set_download_artifact 6100 fun-windows-amd64.exe "should-not-stage-windows"
+set_drop_download "v0.1.0-fun-windows-amd64.exe" yes
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-download-missing-asset.log" 2>&1; then
+    fail "downloaded artifact missing asset must fail publication"
+fi
+assert_pub_failure_b_continues "$TMP_ROOT/fin-download-missing-asset.log" "$two_a" "$two_b" "downloaded artifact missing asset"
+assert_no_release v0.1.0 "downloaded artifact missing asset must not create A release"
+assert_stub_log_contains "api repos/octo/repo/actions/runs/6100" "downloaded artifact missing asset verifies run 6100"
+assert_stub_log_contains "run download 6100 --repo octo/repo --name v0.1.0-fun-windows-amd64.exe --dir " "downloaded artifact missing asset attempts download"
+assert_stub_log_not_contains "release create v0.1.0" "downloaded artifact missing asset must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "downloaded artifact missing asset must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "downloaded artifact missing asset must not publish"
+assert_contains "$(cat "$TMP_ROOT/fin-download-missing-asset.log")" "is missing fun-windows-amd64.exe" "downloaded artifact missing asset reason"
+pass "downloaded repository artifact missing asset fails publication and later release continues"
+
+# ---------------------------------------------------------------------------
+# finalize: incomplete PR metadata fails publication; later entry continues
+# ---------------------------------------------------------------------------
+for variant in title-null url-empty; do
+    setup_two_fresh_releases "fin-incomplete-pr-$variant"
+    if [ "$variant" = "title-null" ]; then
+        two_releases="$(printf '%s' "$two_releases" | jq -c '.[0].pr_title = null')"
+    else
+        two_releases="$(printf '%s' "$two_releases" | jq -c '.[0].pr_url = ""')"
+    fi
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-incomplete-pr-$variant.log" 2>&1; then
+        fail "incomplete PR metadata $variant must fail publication"
+    fi
+    assert_pub_failure_b_continues "$TMP_ROOT/fin-incomplete-pr-$variant.log" "$two_a" "$two_b" "incomplete PR metadata $variant"
+    assert_no_release v0.1.0 "incomplete PR metadata $variant must not create A release"
+    assert_stub_log_not_contains "release create v0.1.0" "incomplete PR metadata $variant must not create a release"
+    assert_stub_log_not_contains "release upload v0.1.0" "incomplete PR metadata $variant must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "incomplete PR metadata $variant must not publish"
+    assert_contains "$(cat "$TMP_ROOT/fin-incomplete-pr-$variant.log")" "incomplete pull request metadata" "incomplete PR metadata $variant reason"
+    pass "incomplete PR metadata ($variant) fails publication and later release continues"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: empty commit subject notes failure; later entry continues
+# ---------------------------------------------------------------------------
+setup_two_fresh_releases fin-notes-subject-failure ""
+two_releases="$(printf '%s' "$two_releases" | jq -c '.[0] += {branch: "", pr_number: null, pr_title: null, pr_url: null}')"
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-notes-subject-failure.log" 2>&1; then
+    fail "empty commit subject notes failure must fail publication"
+fi
+assert_pub_failure_b_continues "$TMP_ROOT/fin-notes-subject-failure.log" "$two_a" "$two_b" "empty commit subject notes failure"
+assert_no_release v0.1.0 "empty commit subject notes failure must not create A release"
+assert_stub_log_not_contains "release create v0.1.0" "empty commit subject notes failure must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "empty commit subject notes failure must not upload assets"
+assert_stub_log_not_contains "release edit v0.1.0" "empty commit subject notes failure must not publish"
+assert_contains "$(cat "$TMP_ROOT/fin-notes-subject-failure.log")" "empty released commit subject" "empty commit subject notes failure reason"
+pass "empty released commit subject notes failure is a publication failure and later release continues"
+
+# ---------------------------------------------------------------------------
+# check-release-workflow.sh: YAML mapping bypasses (whitespace, explicit keys,
+# anchors/tags, multi-word keys, lone-CR line smuggling) cannot bypass assertions
+# ---------------------------------------------------------------------------
+WORKFLOW_FILE="$(cd "$SCRIPTS_DIR/../.." && pwd)/.github/workflows/release.yml"
+[ -f "$WORKFLOW_FILE" ] || fail "validator test fixture workflow missing: $WORKFLOW_FILE"
+tr -d '\r' < "$WORKFLOW_FILE" > "$TMP_ROOT/wf-baseline.yml"
+awk 'BEGIN { crlf = sprintf("%c%c", 13, 10) } { printf "%s%s", $0, crlf }' \
+    "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-baseline-crlf.yml"
+for baseline in "$WORKFLOW_FILE" "$TMP_ROOT/wf-baseline.yml" "$TMP_ROOT/wf-baseline-crlf.yml"; do
+    if ! bash "$SCRIPTS_DIR/check-release-workflow.sh" "$baseline" >/dev/null 2>&1; then
+        fail "validator baseline workflow must pass: $baseline"
+    fi
+done
+make_workflow_mutant() {
+    local out="$1" marker="$2" insert="$3"
+    printf '%b\n' "$insert" > "$TMP_ROOT/wf-insert.txt"
+    awk -v marker="$marker" -v insert_file="$TMP_ROOT/wf-insert.txt" '
+        { print }
+        $0 == marker {
+            while ((getline line < insert_file) > 0) print line
+            close(insert_file)
+        }
+    ' "$TMP_ROOT/wf-baseline.yml" > "$out"
+}
+with_path_marker="          path: artifacts"
+plan_test_marker="        run: bash .github/scripts/test-release-scripts.sh"
+make_workflow_mutant "$TMP_ROOT/wf-whitespace-with.yml" "$with_path_marker" '          merge-multiple : false'
+make_workflow_mutant "$TMP_ROOT/wf-whitespace-env.yml" "$with_path_marker" '        env : {EVIL: "1"}'
+awk 'BEGIN { done = 0 } { if (!done && $0 == "    runs-on: ubuntu-latest") { print "    runs-on : ubuntu-latest"; done = 1 } else { print } }' \
+    "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-whitespace-runs-on.yml"
+make_workflow_mutant "$TMP_ROOT/wf-explicit-env.yml" "$with_path_marker" '        ? env\n        : {EVIL: "1"}'
+make_workflow_mutant "$TMP_ROOT/wf-anchor-env.yml" "$with_path_marker" '        &a env : {EVIL: "1"}'
+make_workflow_mutant "$TMP_ROOT/wf-tag-env.yml" "$with_path_marker" '        !!str "env" : {EVIL: "1"}'
+make_workflow_mutant "$TMP_ROOT/wf-anchor-with-key.yml" "$with_path_marker" '          &a merge-multiple : false'
+make_workflow_mutant "$TMP_ROOT/wf-explicit-with-key.yml" "$with_path_marker" '          ? merge-multiple\n          : false'
+make_workflow_mutant "$TMP_ROOT/wf-multiword-key.yml" "$with_path_marker" '          extra key : value'
+make_workflow_mutant "$TMP_ROOT/wf-cr-with-key.yml" "$with_path_marker" '        #x\r          merge-multiple: false'
+make_workflow_mutant "$TMP_ROOT/wf-cr-continue-on-error.yml" "$plan_test_marker" '        #c\r        continue-on-error: true'
+make_workflow_mutant "$TMP_ROOT/wf-explicit-continue-on-error.yml" "$plan_test_marker" '        ? continue-on-error\n        : true'
+mutants=(
+    wf-whitespace-with.yml
+    wf-whitespace-env.yml
+    wf-whitespace-runs-on.yml
+    wf-explicit-env.yml
+    wf-anchor-env.yml
+    wf-tag-env.yml
+    wf-anchor-with-key.yml
+    wf-explicit-with-key.yml
+    wf-multiword-key.yml
+    wf-cr-with-key.yml
+    wf-cr-continue-on-error.yml
+    wf-explicit-continue-on-error.yml
+)
+for mutant in "${mutants[@]}"; do
+    if bash "$SCRIPTS_DIR/check-release-workflow.sh" "$TMP_ROOT/$mutant" >/dev/null 2>&1; then
+        fail "validator must reject YAML bypass mutant $mutant"
+    fi
+done
+pass "validator rejects YAML mapping bypasses (whitespace, explicit keys, anchors/tags, multi-word keys, lone-CR smuggling)"
 
 echo "========================================"
 echo "Release script tests passed: $PASS_COUNT"

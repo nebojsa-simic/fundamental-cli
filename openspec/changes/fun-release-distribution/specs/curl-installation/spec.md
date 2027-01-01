@@ -16,6 +16,8 @@ The README SHALL provide copyable one-line commands that download the latest rel
 - **THEN** the README shows the tagged URL form (`releases/download/vX.Y.Z/<asset>`) for the same commands
 
 ### Requirement: Checksum verification is documented
+The README SHALL show how to compare the downloaded file's SHA-256 digest with the released `.sha256` file on Windows (`Get-FileHash`) and Linux (`sha256sum`).
+
 #### Scenario: Optional verification
 - **WHEN** the user wants to verify a download
 - **THEN** the README shows how to compare the file's SHA-256 digest with the released `.sha256` file on Windows (`Get-FileHash`) and Linux (`sha256sum`)

@@ -9,7 +9,7 @@ On every push to `main` the workflow SHALL plan, build and finalize releases for
 
 #### Scenario: Push to main
 - **WHEN** a commit is pushed to `main`
-- **THEN** the workflow plans releases for unreleased commits, builds each release on Windows and Linux, and finalizes its version commit and tag
+- **THEN** the workflow plans releases for unreleased commits, builds each release on Windows and Linux, and finalizes its version commit, tag and GitHub Release
 
 #### Scenario: Pull request run
 - **WHEN** the workflow runs for a pull request targeting `main`
@@ -136,11 +136,15 @@ The workflow SHALL upload pull request build artifacts under the unchanged asset
 - **THEN** each release's Windows and Linux artifacts are uploaded under names keyed by that release's version
 
 ### Requirement: main is updated fast-forward-only
-The workflow SHALL push a release's version commit to `main` only when the released commit is the current remote `main` tip, using a fast-forward push. A rejected or skipped push SHALL NOT fail the run, and the workflow SHALL never force-push or rebase.
+The workflow SHALL publish a release's GitHub Release before pushing its version commit to `main`. It SHALL push the version commit to `main` only when the released commit is the current remote `main` tip, using a fast-forward push. A push skipped because `main` moved or rejected by a non-fast-forward race SHALL NOT fail the run; a publication failure SHALL skip that entry's `main` push and fail the run non-zero. The workflow SHALL never force-push or rebase.
 
 #### Scenario: Released commit is the tip
-- **WHEN** release `vX.Y.Z` for the current tip commit of `main` has been tagged
+- **WHEN** release `vX.Y.Z` for the current tip commit of `main` has been tagged and its GitHub Release published
 - **THEN** `main` advances by one commit (`Release vX.Y.Z [skip release]`) whose only change is the `fun.ini` version
+
+#### Scenario: Publication precedes main update
+- **WHEN** GitHub Release publication has not succeeded for a release whose released commit is the remote `main` tip
+- **THEN** its version commit is not pushed to `main`, the tag remains pushed, and the run reports a publication failure with non-zero exit
 
 #### Scenario: Multiple releases in one run
 - **WHEN** commits A, B and C are released in one run while the remote `main` tip is C
@@ -186,15 +190,15 @@ A commit whose build or smoke test fails on either platform SHALL NOT be tagged 
 - **THEN** the commit is attempted again with the same planned version
 
 ### Requirement: Failed runs can be re-run safely
-Release finalization SHALL be idempotent across re-runs of the same workflow run: an existing `vX.Y.Z` tag and version commit SHALL be reused without creating another version, and a dangling tag whose version commit is not on `main` SHALL retry the fast-forward `main` update when its parent is the current remote `main` tip. Workflow artifacts are run-scoped, persist across attempts of that run, and artifacts from a different run are never visible.
+Release finalization SHALL be idempotent across re-runs: an existing `vX.Y.Z` tag and version commit SHALL be reused without creating another version, GitHub Release publication SHALL complete or no-op before `main` is updated, and a dangling tag SHALL retry publication and then the fast-forward `main` update when its parent is the current remote `main` tip. Workflow artifacts are run-scoped and artifacts from a different run are never used for fresh-entry build checks.
 
 #### Scenario: Re-run after main update did not happen
 - **WHEN** the workflow is re-run (including re-running finalization alone) after a tag was created but its version commit was not pushed to `main`
-- **THEN** the existing tag and version commit are reused without checking build artifacts, no duplicate version is created, and the fast-forward `main` update is retried when its parent is the current remote `main` tip
+- **THEN** the existing tag and version commit are reused without checking workflow-run build artifacts, no duplicate version is created, publication completes or no-ops (published no-op, complete draft without artifacts, or repository artifact fallback), and the fast-forward `main` update is retried after publication succeeds when its parent is the current remote `main` tip
 
 #### Scenario: Dangling tag after main moved
 - **WHEN** a tag exists whose version commit is not on `main` and its parent is no longer the remote `main` tip when the plan runs
-- **THEN** the plan emits no retry entry for it, no build or retry push is attempted, and the existing tag and version commit are preserved
+- **THEN** the plan emits no retry entry for it, no build or retry push is attempted, and the existing tag and version commit are preserved; if that tag has no published GitHub Release it stays unpublished until published manually (known cross-run limitation; plan changes are out of scope)
 
 #### Scenario: Re-run all jobs after pre-tag failure
 - **WHEN** the workflow failed before any version commit or tag was created and is re-run with all jobs
@@ -205,8 +209,8 @@ Release finalization SHALL be idempotent across re-runs of the same workflow run
 - **THEN** the successful platform's artifact from the earlier attempt remains visible because artifacts are run-scoped, the re-run leg uploads its artifact, and finalization completes the release once both artifacts of the workflow run exist
 
 #### Scenario: Artifacts from another workflow run
-- **WHEN** finalization checks artifacts for its own workflow run
-- **THEN** only artifacts belonging to its workflow run (`GITHUB_RUN_ID`) are visible and artifacts from a different run are ignored
+- **WHEN** finalization checks build artifacts for a fresh planned entry
+- **THEN** only artifacts belonging to its workflow run (`GITHUB_RUN_ID`) are used and artifacts from a different run are ignored, except that the publication fallback for a missing release or a draft missing expected assets with no unexpected/extra assets may use the non-expired repository-level artifact with the version-qualified artifact name and highest numeric artifact `id` produced by a trusted release-workflow `push` run on `main` in this repository (verified via the runs API)
 
 #### Scenario: Missing run artifacts
 - **WHEN** finalization runs and the required artifacts for a fresh planned commit are absent from the workflow run
@@ -225,7 +229,7 @@ The workflow SHALL reuse an existing `vX.Y.Z` tag only when it points at a versi
 
 #### Scenario: Matching existing tag bypasses artifact check
 - **WHEN** finalization processes a fresh plan entry whose matching `vX.Y.Z` tag already points at the expected version commit and the workflow run's artifacts are absent
-- **THEN** the tag and version commit are reused without artifact verification and the fast-forward `main` update is retried
+- **THEN** the tag and version commit are reused without workflow-run build-artifact verification, publication completes or no-ops (published no-op, complete draft without artifacts, or repository artifact fallback), and the fast-forward `main` update is retried only after publication succeeds
 
 ### Requirement: Stale plan entries are skipped when a later release covers the commit
 The workflow SHALL skip any fresh plan entry whose released commit is already covered by an existing higher SemVer `vX.Y.Z` release (a higher version tag exists or the released commit is an ancestor of a higher tag's version commit), creating no late tag, version bump or version commit for it; covered entries SHALL NOT be counted in the unreleased list or reported as build failures.
@@ -239,15 +243,31 @@ The workflow SHALL skip any fresh plan entry whose released commit is already co
 - **THEN** the plan re-runs from the highest SemVer tag (C's version commit) and plans no candidate for B, so B is never attempted or tagged
 
 ### Requirement: Retry-only plans finalize without builds
-When a release plan contains only dangling-tag retry entries (`count > 0`, `build_count == 0`), the workflow SHALL skip the build matrix and still run finalization to retry the fast-forward-only `main` update, without requiring or checking build artifacts.
+When a plan has only dangling-tag retry entries (`count > 0`, `build_count == 0`), the workflow SHALL skip the build matrix and still finalize: publication no-ops for a published release or publishes a complete draft without artifacts, falls back to repository-level artifacts for a missing release or draft missing expected assets with no extras, and pushes the existing version commit fast-forward-only to `main` only after publication succeeds when its parent is the current remote `main` tip.
 
-#### Scenario: Retry-only plan with main still at the tag parent
-- **WHEN** the plan emits only retry entries (`count > 0`, `build_count == 0`) and the tag's version commit parent is the current remote `main` tip
-- **THEN** no build matrix entries run, finalization runs on push, and the existing version commit is pushed fast-forward-only to `main` without checking build artifacts
+#### Scenario: Retry-only plan with published release
+- **WHEN** the plan emits only retry entries (`count > 0`, `build_count == 0`), the tag's GitHub Release is already published, and the tag's version commit parent is the current remote `main` tip
+- **THEN** no build matrix entries run, finalization runs on push, publication is a no-op without requiring artifacts, and the existing version commit is pushed fast-forward-only to `main`
+
+#### Scenario: Retry-only plan with complete draft
+- **WHEN** the plan emits only retry entries and the tag's GitHub Release is a draft with exactly the four expected assets attached while local build artifacts are absent
+- **THEN** no build matrix entries run, finalization publishes the draft without re-uploading assets, and then pushes the existing version commit fast-forward-only to `main` when its parent is the tip
+
+#### Scenario: Retry-only plan with missing release or draft missing expected assets
+- **WHEN** the plan emits only retry entries and the tag's GitHub Release is missing or a draft whose asset names are a strict subset of the expected four (one or more expected assets missing, no unexpected/extra assets) while local build artifacts are absent
+- **THEN** finalization fetches both binaries via repository-level artifact lookup and `gh run download`, publishes the release, and pushes the existing version commit fast-forward-only to `main`; if lookup, download or publication fails, `main` is not pushed, the tag remains dangling, and the run fails non-zero reporting a publication failure
+
+#### Scenario: Retry-only plan with draft containing an unexpected extra asset
+- **WHEN** the plan emits only retry entries and the tag's GitHub Release is a draft containing any unexpected or extra asset not among the four expected names while local build artifacts are absent
+- **THEN** exact-four-asset verification fails, nothing is published, the extra asset is not removed, `main` is not pushed, the tag remains dangling, a publication failure is recorded, and the run exits non-zero
 
 #### Scenario: Retry-only plan main moves before finalize
 - **WHEN** the plan emits retry entries while the tag's version commit parent equals the remote `main` tip, and remote `main` moves before finalization retries
-- **THEN** no build matrix entries run, the retry is skipped, and the existing tag and version commit are preserved
+- **THEN** no build matrix entries run, finalization rechecks the remote `main` tip before publication and skips the retry without creating or publishing a release, the retry's `main` push is skipped, the existing tag and version commit are preserved, and finalization exits 0
+
+#### Scenario: Retry-only plan main moves during publication
+- **WHEN** the retry's version commit parent is still the remote `main` tip when finalization starts publication, and remote `main` moves before the fast-forward `main` push
+- **THEN** the release for the tag may already be published, only the `main` push is skipped, the existing tag and version commit are preserved, and the run does not fail
 
 ### Requirement: Workflow permissions are least privilege
 The workflow SHALL declare top-level `contents: read`; `plan` SHALL grant only `contents: read` and `pull-requests: read`; `build` SHALL inherit read-only permissions with no write scope; `finalize` SHALL grant `contents: write` and `actions: read`, and no other job SHALL grant write access.
