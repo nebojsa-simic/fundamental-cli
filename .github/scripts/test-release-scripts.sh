@@ -20,14 +20,18 @@ state_dir="${STUB_GH_STATE_DIR:-}"
 release_state_path() { printf '%s/release-%s.json' "$state_dir" "$1"; }
 release_assets_dir() { printf '%s/release-assets-%s' "$state_dir" "$1"; }
 
-emit_release_api() {
-    local status_line="$1" body="$2" exit_code="$3" include_flag="$4"
-    if [ "$include_flag" -eq 1 ]; then
-        printf 'HTTP/2.0 %s\nContent-Type: application/json\n\n%s\n' "$status_line" "$body"
-    else
-        printf '%s\n' "$body"
-    fi
-    exit "$exit_code"
+emit_listing_error_mode() {
+    local mode="$1"
+    case "$mode" in
+        network) echo "stub gh: simulated network error" >&2; exit 1 ;;
+        401) echo "stub gh: simulated release listing error (401)" >&2; exit 1 ;;
+        403) echo "stub gh: simulated release listing error (403)" >&2; exit 1 ;;
+        429) echo "stub gh: simulated release listing error (429)" >&2; exit 1 ;;
+        500) echo "stub gh: simulated release listing error (500)" >&2; exit 1 ;;
+        malformed) printf '{not valid json\n'; exit 0 ;;
+        zero-byte) exit 0 ;;
+        *) echo "stub gh: unknown release listing error mode $mode" >&2; exit 1 ;;
+    esac
 }
 
 if [ "${1:-}" = "api" ]; then
@@ -35,12 +39,16 @@ if [ "${1:-}" = "api" ]; then
     jq_expr=""
     include=0
     paginate=0
+    slurp=0
     endpoint=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --paginate) paginate=1; shift ;;
             --paginate=true) paginate=1; shift ;;
             --paginate=false) paginate=0; shift ;;
+            --slurp) slurp=1; shift ;;
+            --slurp=true) slurp=1; shift ;;
+            --slurp=false) slurp=0; shift ;;
             --include) include=1; shift ;;
             --include=true) include=1; shift ;;
             --include=false) include=0; shift ;;
@@ -143,53 +151,85 @@ if [ "${1:-}" = "api" ]; then
         exit 0
     fi
 
+    if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/releases\?per_page=100$ ]]; then
+        call_file="$state_dir/releases-list-call-count"
+        call_n=0
+        if [ -n "$state_dir" ] && [ -f "$call_file" ]; then
+            call_n="$(cat "$call_file")"
+        fi
+        call_n=$((call_n + 1))
+        if [ -n "$state_dir" ]; then
+            printf '%s' "$call_n" > "$call_file"
+            if [ -f "$state_dir/releases-list-error-call-$call_n" ]; then
+                emit_listing_error_mode "$(cat "$state_dir/releases-list-error-call-$call_n")"
+            fi
+            if [ -f "$state_dir/releases-list-error" ]; then
+                emit_listing_error_mode "$(cat "$state_dir/releases-list-error")"
+            fi
+            if [ -f "$state_dir/releases-list-raw-call-$call_n" ]; then
+                cat "$state_dir/releases-list-raw-call-$call_n"
+                exit 0
+            fi
+            for marker in "$state_dir"/uploaded-*; do
+                [ -f "$marker" ] || continue
+                up_tag="${marker##*/uploaded-}"
+                if [ -f "$state_dir/releases-list-verify-error-$up_tag" ]; then
+                    mode="$(cat "$state_dir/releases-list-verify-error-$up_tag")"
+                    rm -f "$marker" "$state_dir/releases-list-verify-error-$up_tag"
+                    emit_listing_error_mode "$mode"
+                fi
+            done
+            if [ -f "$state_dir/releases-list-raw" ]; then
+                cat "$state_dir/releases-list-raw"
+                exit 0
+            fi
+        fi
+        if [ -n "$state_dir" ] && [ -f "$state_dir/releases-list-pages" ]; then
+            pages="$(cat "$state_dir/releases-list-pages")"
+        else
+            files=()
+            if [ -n "$state_dir" ]; then
+                for f in "$state_dir"/release-*.json; do
+                    [ -f "$f" ] || continue
+                    files+=("$f")
+                done
+            fi
+            if [ "${#files[@]}" -eq 0 ]; then
+                pages='[[]]'
+            else
+                pages="$(jq -cs '.' "${files[@]}" | jq -c '[.]')"
+            fi
+        fi
+        if [ "$slurp" -eq 1 ]; then
+            printf '%s\n' "$pages"
+        else
+            printf '%s\n' "$pages" | jq -c '[.[][]]'
+        fi
+        exit 0
+    fi
+
+    # Real GitHub returns HTTP 404 for the release-by-tag endpoint when the
+    # release is a draft or does not exist; published releases return 200.
     if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/releases/tags/([^/]+)$ ]]; then
         tag="${BASH_REMATCH[1]}"
-        error_file="$state_dir/release-lookup-error-$tag"
-        if [ -n "$state_dir" ] && [ -f "$error_file" ]; then
-            mode="$(cat "$error_file")"
-            case "$mode" in
-                network) echo "stub gh: simulated network error" >&2; exit 1 ;;
-                401) emit_release_api "401 Unauthorized" '{"message":"Bad credentials"}' 1 "$include" ;;
-                403) emit_release_api "403 Forbidden" '{"message":"Resource not accessible by integration"}' 1 "$include" ;;
-                500) emit_release_api "500 Internal Server Error" '{"message":"Server Error"}' 1 "$include" ;;
-                malformed) emit_release_api "200 OK" '{not valid json' 0 "$include" ;;
-                unexpected) emit_release_api "200 OK" '{"foo":"bar"}' 0 "$include" ;;
-                404-unexpected) emit_release_api "404 Not Found" '{"message":"Something else"}' 1 "$include" ;;
-                404-malformed) emit_release_api "404 Not Found" 'not json' 1 "$include" ;;
-                *) echo "stub gh: unknown lookup error mode $mode" >&2; exit 1 ;;
-            esac
-        fi
-        verify_error_file="$state_dir/release-verify-error-$tag"
-        if [ "$include" -eq 0 ] && [ -n "$state_dir" ] && [ -f "$verify_error_file" ]; then
-            mode="$(cat "$verify_error_file")"
-            case "$mode" in
-                network|401|403|500)
-                    echo "stub gh: simulated release verification error ($mode)" >&2
-                    exit 1
-                    ;;
-                malformed) printf '{not valid json\n'; exit 0 ;;
-                unexpected) printf '{"foo":"bar"}\n'; exit 0 ;;
-                *) echo "stub gh: unknown verify error mode $mode" >&2; exit 1 ;;
-            esac
-        fi
         if [ -n "$state_dir" ] && [ -f "$(release_state_path "$tag")" ]; then
-            body="$(cat "$(release_state_path "$tag")")"
-            if [ "$include" -eq 1 ]; then
-                emit_release_api "200 OK" "$body" 0 1
+            draft_flag="$(jq -r 'if type == "object" and (.draft | type) == "boolean" then .draft else true end' "$(release_state_path "$tag")" 2>/dev/null || echo true)"
+            if [ "$draft_flag" = "false" ]; then
+                body="$(cat "$(release_state_path "$tag")")"
+                if [ -n "$jq_expr" ]; then
+                    printf '%s' "$body" | jq -r "$jq_expr"
+                else
+                    printf '%s\n' "$body"
+                fi
+                exit 0
             fi
-            if [ -n "$jq_expr" ]; then
-                printf '%s' "$body" | jq -r "$jq_expr"
-            else
-                printf '%s' "$body"
-            fi
-            exit 0
         fi
         missing_body='{"message":"Not Found","documentation_url":"https://docs.github.com/rest/releases/releases#get-a-release-by-tag-name"}'
-        if [ "$include" -eq 1 ]; then
-            emit_release_api "404 Not Found" "$missing_body" 1 1
+        if [ -n "$jq_expr" ]; then
+            printf '%s' "$missing_body" | jq -r "$jq_expr"
+        else
+            printf '%s\n' "$missing_body"
         fi
-        printf '%s\n' "$missing_body"
         exit 1
     fi
 
@@ -305,6 +345,7 @@ if [ "${1:-}" = "release" ]; then
                 jq --arg n "$base" '.assets = ([.assets[] | select(.name != $n)] + [{name: $n}])' "$state" > "$state.tmp"
                 mv "$state.tmp" "$state"
             done
+            touch "$state_dir/uploaded-$tag"
             exit 0
             ;;
         edit)
@@ -540,7 +581,84 @@ seed_release_raw() {
 }
 
 set_lookup_error() {
-    printf '%s' "$2" > "$GH_STATE_DIR/release-lookup-error-$1"
+    local tag="$1" mode="$2"
+    rm -f "$GH_STATE_DIR/releases-list-error" "$GH_STATE_DIR/releases-list-raw"
+    case "$mode" in
+        network|401|403|429|500)
+            printf '%s' "$mode" > "$GH_STATE_DIR/releases-list-error"
+            ;;
+        malformed)
+            printf '%s' '{not valid json' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        zero-byte)
+            : > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        non-array|unexpected)
+            printf '%s' '{"message":"not an array"}' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        page-non-array)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":true,"assets":[]}],"bad-page"]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        entry-non-object)
+            printf '%s' '[[1]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-tag)
+            printf '%s' '[[{"tag_name":"","draft":true,"assets":[]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-tag-type)
+            printf '%s' '[[{"tag_name":123,"draft":true,"assets":[]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-tag-missing)
+            printf '%s' '[[{"draft":true,"assets":[]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-draft)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":"true","assets":[]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-draft-missing)
+            printf '%s' '[[{"tag_name":"v0.1.0","assets":[]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-assets)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":true,"assets":"bad"}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-assets-missing)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":true}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-asset-entry)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":true,"assets":[{"name":123}]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-asset-name-missing)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":true,"assets":[{}]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-asset-non-object)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":true,"assets":["x"]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        invalid-other-entry)
+            printf '%s' '[[{"tag_name":"v9.9.9","draft":true,"assets":[{"name":123}]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        duplicate)
+            printf '%s' '[[{"tag_name":"v0.1.0","draft":true,"assets":[]},{"tag_name":"v0.1.0","draft":false,"assets":[]}]]' > "$GH_STATE_DIR/releases-list-raw"
+            ;;
+        *)
+            echo "test: unknown lookup error mode $mode" >&2
+            exit 1
+            ;;
+    esac
+}
+
+set_lookup_error_call() {
+    printf '%s' "$2" > "$GH_STATE_DIR/releases-list-error-call-$1"
+}
+
+set_lookup_raw_call() {
+    printf '%s' "$2" > "$GH_STATE_DIR/releases-list-raw-call-$1"
+}
+
+set_listing_pages() {
+    printf '%s' "$1" > "$GH_STATE_DIR/releases-list-pages"
+}
+
+listing_call_count() {
+    grep -Fxc 'api --paginate --slurp repos/octo/repo/releases?per_page=100' "$GH_LOG" || true
 }
 
 set_stub_fail() {
@@ -578,7 +696,7 @@ set_run_error() {
 }
 
 set_verify_error() {
-    printf '%s' "$2" > "$GH_STATE_DIR/release-verify-error-$1"
+    printf '%s' "$2" > "$GH_STATE_DIR/releases-list-verify-error-$1"
 }
 
 set_drop_download() {
@@ -655,6 +773,7 @@ plan_value() {
 
 run_finalize() {
     local repo="$1" releases="$2" run_id="${3:-555}" artifacts_dir="${4:-$1/artifacts}"
+    local rc=0
     (
         cd "$repo"
         RELEASES="$releases" \
@@ -663,7 +782,11 @@ run_finalize() {
         ARTIFACTS_DIR="$artifacts_dir" \
         PATH="$BIN_DIR:$PATH" \
         bash "$SCRIPTS_DIR/release-finalize.sh"
-    )
+    ) || rc=$?
+    if [ -n "${GH_LOG:-}" ] && [ -f "$GH_LOG" ] && grep -q 'releases/tags' "$GH_LOG"; then
+        fail "finalize must not call the release-by-tag endpoint"
+    fi
+    return "$rc"
 }
 
 remote_ref() {
@@ -993,6 +1116,8 @@ assert_stub_log_contains "release create v0.1.0 --repo octo/repo --draft --verif
 assert_stub_log_contains "release upload v0.1.0 " "fresh release upload command"
 assert_stub_log_contains "--repo octo/repo --clobber" "fresh release upload repo and clobber flags"
 assert_stub_log_contains "release edit v0.1.0 --repo octo/repo --draft=false" "fresh release publish edit flags"
+assert_stub_log_not_contains "releases/tags" "fresh release must not call release-by-tag endpoint"
+assert_eq "2" "$(listing_call_count)" "fresh release performs initial and fresh post-upload listing lookups"
 # Matching existing tag reuse with artifacts absent retries main; published release no-ops.
 clear_local_artifacts "$TEST_REPO"
 git --git-dir "$TEST_REMOTE" update-ref refs/heads/main "$a"
@@ -1008,8 +1133,9 @@ assert_eq "$notes" "$(jq -r '.notes' "$(release_state_file v0.1.0)")" "existing 
 assert_stub_log_not_contains "release create v0.1.0" "published no-op must not create a release"
 assert_stub_log_not_contains "release upload v0.1.0" "published no-op must not upload assets"
 assert_stub_log_not_contains "release edit v0.1.0" "published no-op must not edit the release"
-assert_stub_log_contains "api --include repos/octo/repo/releases/tags/v0.1.0" "published no-op uses include release lookup"
-assert_stub_log_not_contains "api repos/octo/repo/releases/tags/v0.1.0" "published no-op must not perform asset re-verification GET"
+assert_stub_log_contains "api --paginate --slurp repos/octo/repo/releases?per_page=100" "published no-op uses paginated releases listing lookup"
+assert_stub_log_not_contains "releases/tags" "published no-op must not call release-by-tag endpoint"
+assert_eq "1" "$(listing_call_count)" "published no-op performs exactly one listing lookup"
 pass "finalize publishes fresh release with checksums/notes, updates main and reuses matching/published release without artifacts"
 
 # ---------------------------------------------------------------------------
@@ -1637,9 +1763,13 @@ assert_release_assets v0.1.0 "reused draft has exact four assets" \
     fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
 assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "draft reuse advances main after publish"
 assert_stub_log_not_contains "release create v0.1.0" "draft reuse must not create another release"
+assert_stub_log_not_contains "releases/tags" "draft lookup must not call release-by-tag endpoint"
 assert_stub_log_contains "release upload v0.1.0" "draft reuse must upload missing assets"
 assert_stub_log_contains "--clobber" "draft reuse must upload with --clobber"
 assert_stub_log_contains "release edit v0.1.0" "draft reuse must publish the same draft"
+# Pre-upload listing object has one asset; verification must come from the
+# fresh post-upload listing lookup (two lookup calls, pre-upload object stale).
+assert_eq "2" "$(listing_call_count)" "incomplete draft performs initial and fresh post-upload listing lookups"
 pass "existing draft missing expected assets is reused with staged assets and published"
 
 # ---------------------------------------------------------------------------
@@ -1672,6 +1802,8 @@ assert_stub_log_not_contains "release create v0.1.0" "complete draft publish mus
 assert_stub_log_not_contains "release upload v0.1.0" "complete draft publish must not upload assets"
 assert_stub_log_contains "release edit v0.1.0" "complete draft publish edits the draft"
 assert_stub_log_not_contains "run download" "complete draft publish must not download artifacts"
+assert_stub_log_not_contains "releases/tags" "complete draft lookup must not call release-by-tag endpoint"
+assert_eq "1" "$(listing_call_count)" "complete draft publishes without a fresh post-upload lookup"
 pass "existing complete draft is published without artifacts and retries main update"
 
 # ---------------------------------------------------------------------------
@@ -1703,6 +1835,8 @@ assert_release_assets v0.1.0 "draft extra asset is not removed" fun-windows-amd6
 assert_stub_log_not_contains "release create v0.1.0" "draft extra failure must not create a release"
 assert_stub_log_not_contains "release upload v0.1.0" "draft extra failure must not upload assets"
 assert_stub_log_not_contains "release edit v0.1.0" "draft extra failure must not publish the draft"
+assert_stub_log_not_contains "releases/tags" "draft extra lookup must not call release-by-tag endpoint"
+assert_eq "1" "$(listing_call_count)" "draft extra failure performs exactly one listing lookup"
 log="$(cat "$TMP_ROOT/fin-draft-extra.log")"
 assert_contains "$log" "Release publication failures:" "draft extra failure summary header"
 assert_contains "$log" "v0.1.0 $a (release publication failed:" "draft extra publication failure line"
@@ -1731,8 +1865,9 @@ run_finalize "$TEST_REPO" "$releases" > "$TMP_ROOT/fin-published-noop-no-verify.
 assert_release_draft v0.1.0 false "published release with unexpected assets stays published"
 assert_release_assets v0.1.0 "published release assets untouched" legacy-extra.bin
 assert_eq "legacy notes" "$(jq -r '.notes' "$(release_state_file v0.1.0)")" "published release notes untouched"
-assert_stub_log_contains "api --include repos/octo/repo/releases/tags/v0.1.0" "published no-op performs include release lookup"
-assert_stub_log_not_contains "api repos/octo/repo/releases/tags/v0.1.0" "published no-op must not perform non-include release asset verification GET"
+assert_stub_log_contains "api --paginate --slurp repos/octo/repo/releases?per_page=100" "published no-op performs paginated releases listing lookup"
+assert_stub_log_not_contains "releases/tags" "published no-op must not call release-by-tag endpoint"
+assert_eq "1" "$(listing_call_count)" "published no-op performs exactly one listing lookup"
 assert_stub_log_not_contains "release create v0.1.0" "published no-op must not create a release"
 assert_stub_log_not_contains "release upload v0.1.0" "published no-op must not upload assets"
 assert_stub_log_not_contains "release edit v0.1.0" "published no-op must not edit the release"
@@ -1958,9 +2093,10 @@ assert_stub_log_not_contains "release edit v0.1.0" "retry upload failure must no
 pass "retry-only publication upload failure reports publication failure and leaves main/tag unchanged"
 
 # ---------------------------------------------------------------------------
-# finalize: non-404 and malformed release lookup failures are publication failures
+# finalize: listing command, malformed, shape, invalid-entry and duplicate
+# release lookup failures are publication failures
 # ---------------------------------------------------------------------------
-lookup_modes=(401 403 500 malformed unexpected 404-unexpected 404-malformed network)
+lookup_modes=(401 403 429 500 malformed zero-byte non-array unexpected page-non-array entry-non-object invalid-tag invalid-tag-type invalid-tag-missing invalid-draft invalid-draft-missing invalid-assets invalid-assets-missing invalid-asset-entry invalid-asset-name-missing invalid-asset-non-object invalid-other-entry duplicate network)
 for mode in "${lookup_modes[@]}"; do
     new_repo "fin-lookup-$mode"
     write_fun_ini "$TEST_REPO" 0.0.0
@@ -1987,8 +2123,11 @@ for mode in "${lookup_modes[@]}"; do
     assert_stub_log_not_contains "release create v0.1.0" "lookup failure mode $mode must not create draft"
     assert_stub_log_not_contains "release upload v0.1.0" "lookup failure mode $mode must not upload assets"
     assert_stub_log_not_contains "release edit v0.1.0" "lookup failure mode $mode must not publish"
+    assert_stub_log_not_contains "releases/tags" "lookup failure mode $mode must not call release-by-tag endpoint"
+    assert_eq "1" "$(listing_call_count)" "lookup failure mode $mode performs exactly one listing lookup"
     log="$(cat "$TMP_ROOT/fin-lookup-$mode.log")"
     assert_contains "$log" "v0.1.0 $a (release publication failed:" "lookup failure mode $mode publication failure summary"
+    assert_contains "$log" "release lookup failed" "lookup failure mode $mode failure reason"
     [[ "$log" != *"Unreleased commits:"* ]] || fail "lookup failure mode $mode must not be listed as unreleased commits"
     pass "release lookup failure mode $mode is a publication failure without create/upload/publish"
 done
@@ -2474,7 +2613,8 @@ assert_no_release v0.1.0 "stale retry must not create or publish a release"
 assert_eq "$m" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "stale retry leaves moved main unchanged"
 assert_eq "$vc" "$(local_tag "$TEST_REPO" v0.1.0)" "stale retry preserves local tag"
 assert_eq "$vc" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "stale retry preserves remote tag"
-assert_stub_log_not_contains "releases/tags" "stale retry must not query release API"
+assert_stub_log_not_contains "releases/tags" "stale retry must not query release-by-tag API"
+assert_stub_log_not_contains "releases?per_page=100" "stale retry must not query releases listing either"
 assert_stub_log_not_contains "release create" "stale retry must not create a release"
 assert_stub_log_not_contains "release upload" "stale retry must not upload assets"
 assert_stub_log_not_contains "release edit" "stale retry must not publish a release"
@@ -2625,29 +2765,234 @@ for verify_mode in network malformed; do
     else
         assert_contains "$(cat "$TMP_ROOT/fin-verify-api-$verify_mode.log")" "release asset verification failed" "verify API malformed failure reason"
     fi
+    assert_stub_log_not_contains "releases/tags" "verify API failure $verify_mode must not call release-by-tag endpoint"
+    assert_eq "4" "$(listing_call_count)" "verify API failure $verify_mode: A initial/fresh plus B initial/fresh listing lookups"
     pass "release verification API failure ($verify_mode) is a publication failure and later release continues"
 done
 
 # ---------------------------------------------------------------------------
-# finalize: invalid draft .assets response; later entry continues
+# finalize: invalid listing entry for target tag; later entry continues
 # ---------------------------------------------------------------------------
 for variant in assets-string assets-entry; do
     setup_two_fresh_releases "fin-invalid-draft-$variant"
     if [ "$variant" = "assets-string" ]; then
-        seed_release_raw v0.1.0 '{"tag_name":"v0.1.0","draft":true,"assets":"bad"}'
+        set_lookup_raw_call 1 '[[{"tag_name":"v0.1.0","draft":true,"assets":"bad"}]]'
     else
-        seed_release_raw v0.1.0 '{"tag_name":"v0.1.0","draft":true,"assets":[{"name":123}]}'
+        set_lookup_raw_call 1 '[[{"tag_name":"v0.1.0","draft":true,"assets":[{"name":123}]}]]'
     fi
     : > "$GH_LOG"
     if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-invalid-draft-$variant.log" 2>&1; then
-        fail "invalid draft assets $variant must fail publication"
+        fail "invalid listing entry $variant must fail publication"
     fi
-    assert_pub_failure_b_continues "$TMP_ROOT/fin-invalid-draft-$variant.log" "$two_a" "$two_b" "invalid draft assets $variant"
-    assert_stub_log_not_contains "release create v0.1.0" "invalid draft $variant must not create another release"
-    assert_stub_log_not_contains "release upload v0.1.0" "invalid draft $variant must not upload assets"
-    assert_stub_log_not_contains "release edit v0.1.0" "invalid draft $variant must not publish"
-    assert_contains "$(cat "$TMP_ROOT/fin-invalid-draft-$variant.log")" "invalid draft assets" "invalid draft $variant reason"
-    pass "invalid draft assets response ($variant) fails publication and later release continues"
+    assert_pub_failure_b_continues "$TMP_ROOT/fin-invalid-draft-$variant.log" "$two_a" "$two_b" "invalid listing entry $variant"
+    assert_stub_log_not_contains "release create v0.1.0" "invalid listing entry $variant must not create another release"
+    assert_stub_log_not_contains "release upload v0.1.0" "invalid listing entry $variant must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "invalid listing entry $variant must not publish"
+    assert_stub_log_not_contains "releases/tags" "invalid listing entry $variant must not call release-by-tag endpoint"
+    assert_eq "3" "$(listing_call_count)" "invalid listing entry $variant: failed lookup plus later entry initial and fresh lookup"
+    assert_contains "$(cat "$TMP_ROOT/fin-invalid-draft-$variant.log")" "release lookup failed" "invalid listing entry $variant reason"
+    pass "invalid listing entry ($variant) fails publication and later release continues"
+done
+
+setup_single_fresh_release() {
+    local name="$1"
+    new_repo "$name"
+    write_fun_ini "$TEST_REPO" 0.0.0
+    git -C "$TEST_REPO" add fun.ini
+    git -C "$TEST_REPO" commit -q -m "feat: A"
+    single_a="$(git -C "$TEST_REPO" rev-parse HEAD)"
+    git -C "$TEST_REPO" push -q -u origin main
+    set_pr "$single_a" "feature/a" 1 "Feature A"
+    set_event_before "0000000000000000000000000000000000000000"
+    run_plan "$TEST_REPO"
+    single_releases="$(plan_value releases)"
+    set_artifacts "v0.1.0-fun-windows-amd64.exe" "v0.1.0-fun-linux-amd64"
+    make_local_artifacts "$TEST_REPO" 0.1.0
+}
+
+# ---------------------------------------------------------------------------
+# stub gh: real GitHub release-by-tag endpoint returns 404 for drafts
+# ---------------------------------------------------------------------------
+new_repo fin-stub-tags-404
+seed_release v0.1.0 true fun-windows-amd64.exe
+if gh api repos/octo/repo/releases/tags/v0.1.0 > "$TMP_ROOT/stub-tags-draft.out" 2> "$TMP_ROOT/stub-tags-draft.err"; then
+    fail "stub release-by-tag endpoint must return 404 for drafts"
+fi
+assert_contains "$(cat "$TMP_ROOT/stub-tags-draft.out")" "Not Found" "stub release-by-tag 404 body for drafts"
+seed_release v0.2.0 false fun-windows-amd64.exe
+gh api repos/octo/repo/releases/tags/v0.2.0 >/dev/null || fail "stub release-by-tag endpoint must return published releases"
+pass "stub release-by-tag endpoint returns 404 for drafts and 200 for published releases"
+
+# ---------------------------------------------------------------------------
+# finalize: well-formed empty listing ([] and [[]]) means missing -> create draft
+# ---------------------------------------------------------------------------
+empty_index=0
+for empty_fixture in '[]' '[[]]'; do
+    empty_index=$((empty_index + 1))
+    setup_single_fresh_release "fin-empty-listing-$empty_index"
+    set_lookup_raw_call 1 "$empty_fixture"
+    : > "$GH_LOG"
+    run_finalize "$TEST_REPO" "$single_releases" > "$TMP_ROOT/fin-empty-listing-$empty_index.log" 2>&1
+    assert_release_draft v0.1.0 false "empty listing $empty_fixture creates and publishes draft"
+    assert_release_assets v0.1.0 "empty listing $empty_fixture release assets" \
+        fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+    assert_stub_log_contains "release create v0.1.0" "empty listing $empty_fixture creates draft"
+    assert_stub_log_contains "release upload v0.1.0" "empty listing $empty_fixture uploads assets"
+    assert_stub_log_contains "release edit v0.1.0" "empty listing $empty_fixture publishes draft"
+    assert_stub_log_not_contains "releases/tags" "empty listing $empty_fixture must not call release-by-tag endpoint"
+    assert_eq "2" "$(listing_call_count)" "empty listing $empty_fixture performs initial and fresh post-upload lookups"
+    pass "well-formed empty listing ($empty_fixture) means missing and creates a draft"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: listing matched by exact tag with other-tag entries ignored
+# ---------------------------------------------------------------------------
+setup_single_fresh_release fin-listing-other-tag
+seed_release v9.9.9 false extra.bin
+seed_release v9.9.8 true other.txt extra2.txt
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$single_releases" > "$TMP_ROOT/fin-listing-other-tag.log" 2>&1
+assert_release_draft v0.1.0 false "other-tag listing entries ignored, target draft published"
+assert_release_assets v0.1.0 "target release has exact four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_stub_log_contains "release create v0.1.0" "missing target creates draft despite other releases"
+assert_stub_log_contains "release upload v0.1.0" "missing target uploads assets"
+assert_stub_log_not_contains "releases/tags" "listing lookup must not call release-by-tag endpoint"
+assert_eq "2" "$(listing_call_count)" "missing target with other releases performs initial and fresh lookups"
+pass "other-tag listing entries are shape-checked only and missing target creates a draft"
+
+# ---------------------------------------------------------------------------
+# finalize: near-match tags are not treated as the target tag (exact equality)
+# ---------------------------------------------------------------------------
+setup_single_fresh_release fin-listing-near-match
+seed_release v0.1 false near-prefix.bin
+seed_release v0.1.0-extra true near-suffix.bin
+seed_release v0.1.00 false near-zero.bin
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$single_releases" > "$TMP_ROOT/fin-listing-near-match.log" 2>&1
+assert_release_draft v0.1.0 false "near-match tags do not match target, draft published"
+assert_release_assets v0.1.0 "near-match target release has exact four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_stub_log_contains "release create v0.1.0" "near-match tags treated as missing create draft"
+assert_stub_log_contains "release upload v0.1.0" "near-match tags treated as missing upload assets"
+assert_stub_log_contains "release edit v0.1.0" "near-match tags treated as missing publish draft"
+assert_stub_log_not_contains "releases/tags" "near-match listing lookup must not call release-by-tag endpoint"
+assert_eq "2" "$(listing_call_count)" "near-match target performs initial and fresh lookups"
+pass "near-match tags (v0.1, v0.1.0-extra, v0.1.00) do not match exact target v0.1.0"
+
+# ---------------------------------------------------------------------------
+# finalize: multi-page listing finds draft on a later page
+# ---------------------------------------------------------------------------
+setup_single_fresh_release fin-listing-multipage-found
+seed_release v0.1.0 true \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+set_listing_pages '[[{"tag_name":"v9.9.9","draft":false,"assets":[{"name":"other.bin"}]}],[{"tag_name":"v0.1.0","draft":true,"assets":[{"name":"fun-windows-amd64.exe"},{"name":"fun-windows-amd64.exe.sha256"},{"name":"fun-linux-amd64"},{"name":"fun-linux-amd64.sha256"}]}]]'
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$single_releases" > "$TMP_ROOT/fin-listing-multipage-found.log" 2>&1
+assert_release_draft v0.1.0 false "multi-page later-page draft published"
+assert_stub_log_not_contains "release create v0.1.0" "multi-page found draft must not create a release"
+assert_stub_log_not_contains "release upload v0.1.0" "multi-page complete draft must not upload assets"
+assert_stub_log_contains "release edit v0.1.0" "multi-page later-page draft published via edit"
+assert_stub_log_not_contains "releases/tags" "multi-page lookup must not call release-by-tag endpoint"
+assert_eq "1" "$(listing_call_count)" "multi-page complete draft uses one listing lookup"
+pass "multi-page releases listing finds draft on later page and publishes complete draft"
+
+# ---------------------------------------------------------------------------
+# finalize: multi-page listing with no matching tag creates draft
+# ---------------------------------------------------------------------------
+setup_single_fresh_release fin-listing-multipage-missing
+set_lookup_raw_call 1 '[[{"tag_name":"v9.9.9","draft":false,"assets":[{"name":"other.bin"}]}],[{"tag_name":"v9.9.8","draft":true,"assets":[]}]]'
+: > "$GH_LOG"
+run_finalize "$TEST_REPO" "$single_releases" > "$TMP_ROOT/fin-listing-multipage-missing.log" 2>&1
+assert_release_draft v0.1.0 false "multi-page missing target creates and publishes draft"
+assert_release_assets v0.1.0 "multi-page missing target release assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_stub_log_contains "release create v0.1.0" "multi-page missing target creates draft"
+assert_stub_log_contains "release upload v0.1.0" "multi-page missing target uploads assets"
+assert_stub_log_not_contains "releases/tags" "multi-page missing lookup must not call release-by-tag endpoint"
+assert_eq "2" "$(listing_call_count)" "multi-page missing target performs initial and fresh post-upload lookups"
+pass "multi-page releases listing with no matching tag creates and publishes a draft"
+
+# ---------------------------------------------------------------------------
+# finalize: fresh post-upload listing lookup failure fails publication
+# ---------------------------------------------------------------------------
+for verify_mode in network malformed zero-byte; do
+    setup_single_fresh_release "fin-fresh-lookup-fail-$verify_mode"
+    set_verify_error v0.1.0 "$verify_mode"
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$single_releases" > "$TMP_ROOT/fin-fresh-lookup-fail-$verify_mode.log" 2>&1; then
+        fail "fresh post-upload lookup failure $verify_mode must fail publication"
+    fi
+    v="$(local_tag "$TEST_REPO" v0.1.0)"
+    [ -n "$v" ] || fail "fresh lookup failure $verify_mode should keep the pushed tag"
+    assert_eq "$v" "$(remote_ref "$TEST_REMOTE" refs/tags/v0.1.0)" "fresh lookup failure $verify_mode keeps pushed tag"
+    assert_eq "$single_a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "fresh lookup failure $verify_mode leaves main unchanged"
+    assert_release_draft v0.1.0 true "fresh lookup failure $verify_mode leaves draft unpublished"
+    assert_release_assets v0.1.0 "fresh lookup failure $verify_mode leaves uploaded assets" \
+        fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+    assert_stub_log_contains "release upload v0.1.0" "fresh lookup failure $verify_mode uploads before verification"
+    assert_stub_log_not_contains "release edit v0.1.0" "fresh lookup failure $verify_mode must not publish"
+    assert_stub_log_not_contains "releases/tags" "fresh lookup failure $verify_mode must not call release-by-tag endpoint"
+    assert_eq "2" "$(listing_call_count)" "fresh lookup failure $verify_mode performs initial and fresh lookup"
+    log="$(cat "$TMP_ROOT/fin-fresh-lookup-fail-$verify_mode.log")"
+    assert_contains "$log" "v0.1.0 $single_a (release publication failed:" "fresh lookup failure $verify_mode publication summary"
+    if [ "$verify_mode" = "network" ]; then
+        assert_contains "$log" "failed to verify release assets" "fresh lookup failure $verify_mode reason"
+    else
+        assert_contains "$log" "release asset verification failed" "fresh lookup failure $verify_mode reason"
+    fi
+    [[ "$log" != *"Unreleased commits:"* ]] || fail "fresh lookup failure $verify_mode must not be listed as unreleased commits"
+    pass "fresh post-upload listing lookup failure ($verify_mode) fails publication and leaves draft"
+done
+
+# ---------------------------------------------------------------------------
+# finalize: incomplete draft fresh post-upload lookup failure fails publication
+# ---------------------------------------------------------------------------
+setup_single_fresh_release fin-fresh-lookup-fail-incomplete
+seed_release v0.1.0 true fun-windows-amd64.exe
+set_verify_error v0.1.0 network
+: > "$GH_LOG"
+if run_finalize "$TEST_REPO" "$single_releases" > "$TMP_ROOT/fin-fresh-lookup-fail-incomplete.log" 2>&1; then
+    fail "incomplete draft fresh post-upload lookup failure must fail publication"
+fi
+assert_eq "$single_a" "$(remote_ref "$TEST_REMOTE" refs/heads/main)" "incomplete fresh lookup failure leaves main unchanged"
+assert_release_draft v0.1.0 true "incomplete fresh lookup failure leaves draft unpublished"
+assert_release_assets v0.1.0 "incomplete fresh lookup failure leaves uploaded four assets" \
+    fun-windows-amd64.exe fun-windows-amd64.exe.sha256 fun-linux-amd64 fun-linux-amd64.sha256
+assert_stub_log_contains "release upload v0.1.0" "incomplete fresh lookup failure uploads assets"
+assert_stub_log_not_contains "release edit v0.1.0" "incomplete fresh lookup failure must not publish"
+assert_stub_log_not_contains "releases/tags" "incomplete fresh lookup failure must not call release-by-tag endpoint"
+assert_eq "2" "$(listing_call_count)" "incomplete fresh lookup failure performs initial and fresh lookup"
+assert_contains "$(cat "$TMP_ROOT/fin-fresh-lookup-fail-incomplete.log")" "failed to verify release assets" \
+    "incomplete fresh lookup failure reason"
+pass "incomplete draft fresh post-upload lookup failure fails publication and leaves draft"
+
+# ---------------------------------------------------------------------------
+# finalize: fail-closed lookup errors are publication failures; later entries continue
+# ---------------------------------------------------------------------------
+for scenario in network malformed zero-byte non-array invalid-entry duplicate; do
+    setup_two_fresh_releases "fin-lookup-continue-$scenario"
+    case "$scenario" in
+        network) set_lookup_error_call 1 network ;;
+        malformed) set_lookup_raw_call 1 '{not valid json' ;;
+        zero-byte) set_lookup_raw_call 1 '' ;;
+        non-array) set_lookup_raw_call 1 '{"message":"not an array"}' ;;
+        invalid-entry) set_lookup_raw_call 1 '[[{"tag_name":"v0.1.0","draft":true,"assets":[{"name":123}]}]]' ;;
+        duplicate) set_lookup_raw_call 1 '[[{"tag_name":"v0.1.0","draft":true,"assets":[]},{"tag_name":"v0.1.0","draft":false,"assets":[]}]]' ;;
+    esac
+    : > "$GH_LOG"
+    if run_finalize "$TEST_REPO" "$two_releases" > "$TMP_ROOT/fin-lookup-continue-$scenario.log" 2>&1; then
+        fail "fail-closed lookup $scenario must fail finalize"
+    fi
+    assert_pub_failure_b_continues "$TMP_ROOT/fin-lookup-continue-$scenario.log" "$two_a" "$two_b" "fail-closed lookup $scenario"
+    assert_no_release v0.1.0 "fail-closed lookup $scenario must not create A release"
+    assert_stub_log_not_contains "release create v0.1.0" "fail-closed lookup $scenario must not create a release"
+    assert_stub_log_not_contains "release upload v0.1.0" "fail-closed lookup $scenario must not upload assets"
+    assert_stub_log_not_contains "release edit v0.1.0" "fail-closed lookup $scenario must not publish"
+    assert_stub_log_not_contains "releases/tags" "fail-closed lookup $scenario must not call release-by-tag endpoint"
+    assert_eq "3" "$(listing_call_count)" "fail-closed lookup $scenario: failed A lookup plus B initial and fresh lookups"
+    assert_contains "$(cat "$TMP_ROOT/fin-lookup-continue-$scenario.log")" "release lookup failed" "fail-closed lookup $scenario reason"
+    pass "fail-closed release lookup ($scenario) fails publication and later entries continue"
 done
 
 # ---------------------------------------------------------------------------

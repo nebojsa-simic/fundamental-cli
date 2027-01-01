@@ -184,26 +184,73 @@ pub_fail() {
     return 1
 }
 
-# Query the release by tag. Only an HTTP 404 with JSON message "Not Found" is a
-# missing release; every other outcome is treated as a publication failure.
-release_lookup_status=""
-release_lookup_body=""
+# Look up the target release in the authenticated paginated releases listing.
+# Drafts are invisible to the release-by-tag endpoint, so only the listing is
+# used: `gh api --paginate --slurp` yields an outer array of page arrays. The
+# raw output must be non-empty valid JSON, the outer value and every page must
+# be arrays, and every entry on every page must be an object with a non-empty
+# string tag_name, boolean draft and an assets array of objects with string
+# name. Duplicate entries for the target tag fail closed. A well-formed listing
+# with no matching tag_name (including [] and [[]]) is a missing release.
+# Returns 0 on success (setting release_lookup_state to found/missing and
+# release_lookup_json to the matched release object), 1 on listing command
+# failure, and 2 on empty/malformed/invalid listing output.
+release_lookup_state=""
+release_lookup_json=""
 release_lookup() {
-    local tag="$1" raw=""
-    # A non-zero gh exit status is expected for HTTP errors (404, 401, 5xx) while
-    # --include still prints the status line and JSON body; classification below
-    # relies on those instead of the exit status.
-    raw="$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null)" || true
+    local tag="$1" raw result state
+    release_lookup_state=""
+    release_lookup_json=""
+    if ! raw="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null)"; then
+        return 1
+    fi
     raw="$(printf '%s' "$raw" | tr -d '\r')"
-    release_lookup_status="$(printf '%s\n' "$raw" | sed -n '1s/^HTTP\/[^ ]* \([0-9][0-9][0-9]\).*/\1/p')"
-    release_lookup_body="$(printf '%s\n' "$raw" | awk 'found { print } !found && $0 == "" { found = 1 }')"
+    if [ -z "$raw" ]; then
+        return 2
+    fi
+    if ! result="$(printf '%s' "$raw" | jq -e -s --arg tag "$tag" '
+        if length != 1 then error("expected one JSON value") else .[0] end
+        | if type != "array" then error("release listing is not an array") else . end
+        | if (all(.[]; type == "array") | not) then error("release listing page is not an array") else . end
+        | [ .[] | .[] ]
+        | map(
+            if type != "object"
+               or (.tag_name | type) != "string" or (.tag_name | length) == 0
+               or (.draft | type) != "boolean"
+               or (.assets | type) != "array"
+               or (all(.assets[]; type == "object" and (.name | type) == "string") | not)
+            then error("invalid release listing entry")
+            else . end)
+        | map(select(.tag_name == $tag))
+        | if length == 0 then {state: "missing"}
+          elif length > 1 then error("duplicate release entries for tag")
+          else {state: "found", release: .[0]} end
+    ' 2>/dev/null)"; then
+        return 2
+    fi
+    if ! state="$(printf '%s' "$result" | jq -r '.state' 2>/dev/null)"; then
+        return 2
+    fi
+    case "$state" in
+        missing)
+            release_lookup_state="missing"
+            ;;
+        found)
+            release_lookup_state="found"
+            if ! release_lookup_json="$(printf '%s' "$result" | jq -c '.release' 2>/dev/null)"; then
+                release_lookup_state=""
+                return 2
+            fi
+            if [ -z "$release_lookup_json" ]; then
+                release_lookup_state=""
+                return 2
+            fi
+            ;;
+        *)
+            return 2
+            ;;
+    esac
     return 0
-}
-
-release_api_get() {
-    local tag="$1" raw
-    raw="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null)" || return 1
-    printf '%s' "$raw"
 }
 
 stage_asset() {
@@ -422,82 +469,69 @@ publish_release() {
     local tag="$1" commit="$2" version="$3" branch="$4" pr_number="$5" pr_title="$6" pr_url="$7"
     local staging_dir="$workdir/publish-$tag"
     local notes_file="$workdir/notes-$tag.md"
-    local release_json release_body classification asset
+    local release_json classification asset lookup_rc
     local -a upload_files=()
 
-    release_lookup "$tag"
-    if [ -z "$release_lookup_status" ]; then
+    lookup_rc=0
+    release_lookup "$tag" || lookup_rc=$?
+    if [ "$lookup_rc" -eq 1 ]; then
         pub_fail "release lookup failed for $tag"
+        return 1
+    elif [ "$lookup_rc" -ne 0 ]; then
+        pub_fail "release lookup failed for $tag (invalid releases listing)"
         return 1
     fi
 
-    case "$release_lookup_status" in
-        200)
-            release_json="$release_lookup_body"
-            if ! printf '%s' "$release_json" | jq -e 'type == "object" and (.draft | type == "boolean")' >/dev/null 2>&1; then
-                pub_fail "release lookup returned unexpected JSON for $tag"
-                return 1
-            fi
-            if printf '%s' "$release_json" | jq -e '.draft == false' >/dev/null 2>&1; then
-                # Existing published release: no-op without artifacts or asset verification.
-                return 0
-            fi
-            if ! printf '%s' "$release_json" | jq -e '(.assets | type == "array") and all(.assets[]; type == "object" and (.name | type == "string"))' >/dev/null 2>&1; then
-                pub_fail "release lookup returned invalid draft assets for $tag"
-                return 1
-            fi
-            if ! classification="$(printf '%s' "$release_json" | jq -r --argjson expected "$EXPECTED_ASSETS_JSON" '
-                [ .assets[].name ] as $names
-                | ($names | length) as $len
-                | ($names | unique | length) as $uniq
-                | ($names - $expected) as $unexpected
-                | ($expected - $names) as $missing
-                | if ($unexpected | length) > 0 or $uniq != $len then
-                    "unexpected:" + (($unexpected + [if $uniq != $len then "duplicate-asset" else empty end]) | join(","))
-                  elif ($missing | length) == 0 then "exact"
-                  else "incomplete" end
-            ' 2>/dev/null)"; then
-                pub_fail "failed to inspect draft assets for $tag"
-                return 1
-            fi
-            case "$classification" in
-                exact)
-                    if ! gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false >/dev/null 2>&1; then
-                        pub_fail "failed to publish draft release for $tag"
-                        return 1
-                    fi
-                    return 0
-                    ;;
-                incomplete)
-                    ;;
-                unexpected:*)
-                    pub_fail "draft release for $tag has unexpected assets: ${classification#unexpected:}"
-                    return 1
-                    ;;
-                *)
-                    pub_fail "failed to classify draft assets for $tag"
-                    return 1
-                    ;;
-            esac
-            ;;
-        404)
-            release_body="$release_lookup_body"
-            if ! printf '%s' "$release_body" | jq -e 'type == "object" and (.message // null) == "Not Found"' >/dev/null 2>&1; then
-                pub_fail "release lookup returned unexpected 404 response for $tag"
-                return 1
-            fi
-            ;;
-        *)
-            pub_fail "release lookup failed for $tag (HTTP $release_lookup_status)"
+    if [ "$release_lookup_state" = "found" ]; then
+        release_json="$release_lookup_json"
+        if printf '%s' "$release_json" | jq -e '.draft == false' >/dev/null 2>&1; then
+            # Existing published release: no-op without artifacts or asset verification.
+            return 0
+        fi
+        if ! printf '%s' "$release_json" | jq -e '(.assets | type == "array") and all(.assets[]; type == "object" and (.name | type) == "string")' >/dev/null 2>&1; then
+            pub_fail "release lookup returned invalid draft assets for $tag"
             return 1
-            ;;
-    esac
+        fi
+        if ! classification="$(printf '%s' "$release_json" | jq -r --argjson expected "$EXPECTED_ASSETS_JSON" '
+            [ .assets[].name ] as $names
+            | ($names | length) as $len
+            | ($names | unique | length) as $uniq
+            | ($names - $expected) as $unexpected
+            | ($expected - $names) as $missing
+            | if ($unexpected | length) > 0 or $uniq != $len then
+                "unexpected:" + (($unexpected + [if $uniq != $len then "duplicate-asset" else empty end]) | join(","))
+              elif ($missing | length) == 0 then "exact"
+              else "incomplete" end
+        ' 2>/dev/null)"; then
+            pub_fail "failed to inspect draft assets for $tag"
+            return 1
+        fi
+        case "$classification" in
+            exact)
+                if ! gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false >/dev/null 2>&1; then
+                    pub_fail "failed to publish draft release for $tag"
+                    return 1
+                fi
+                return 0
+                ;;
+            incomplete)
+                ;;
+            unexpected:*)
+                pub_fail "draft release for $tag has unexpected assets: ${classification#unexpected:}"
+                return 1
+                ;;
+            *)
+                pub_fail "failed to classify draft assets for $tag"
+                return 1
+                ;;
+        esac
+    fi
 
     if ! prepare_release_assets "$tag" "$version" "$staging_dir"; then
         return 1
     fi
 
-    if [ "$release_lookup_status" = "404" ]; then
+    if [ "$release_lookup_state" = "missing" ]; then
         if ! write_release_notes "$commit" "$version" "$branch" "$pr_number" "$pr_title" "$pr_url" "$notes_file"; then
             return 1
         fi
@@ -517,14 +551,26 @@ publish_release() {
         return 1
     fi
 
-    if ! release_json="$(release_api_get "$tag")"; then
+    # Fresh paginated releases listing lookup after upload: never reuse the
+    # stale pre-upload object for exact asset verification.
+    lookup_rc=0
+    release_lookup "$tag" || lookup_rc=$?
+    if [ "$lookup_rc" -eq 1 ]; then
         pub_fail "failed to verify release assets for $tag"
         return 1
+    elif [ "$lookup_rc" -ne 0 ]; then
+        pub_fail "release asset verification failed for $tag (invalid releases listing)"
+        return 1
     fi
+    if [ "$release_lookup_state" != "found" ]; then
+        pub_fail "release asset verification failed for $tag (release missing from listing)"
+        return 1
+    fi
+    release_json="$release_lookup_json"
     if ! printf '%s' "$release_json" | jq -e --argjson expected "$EXPECTED_ASSETS_JSON" '
         type == "object" and
         (.assets | type == "array") and
-        all(.assets[]; type == "object" and (.name | type == "string")) and
+        all(.assets[]; type == "object" and (.name | type) == "string") and
         ([.assets[].name] | sort) == ($expected | sort)
     ' >/dev/null 2>&1; then
         pub_fail "release asset verification failed for $tag (expected exactly the four release assets)"
