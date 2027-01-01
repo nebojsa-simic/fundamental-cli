@@ -37,10 +37,10 @@ Tracked in GitHub epic #17 (https://github.com/nebojsa-simic/fundamental-cli/iss
 
 ## 5. Repository settings and policy (`automatic-release`)
 
-- [ ] 5.1 Disable merge commits and rebase merges (squash only) so one PR equals one commit
-- [ ] 5.2 Protect `main`: require a PR and require the build + smoke-test check to pass
-- [ ] 5.3 Add a ruleset bypass for `github-actions[bot]` (release bot's `fun.ini` bump commit only)
-- [ ] 5.4 Document branch naming (`major/`, `feature/`, everything else) in the runbook and a PR template
+- [x] 5.1 Disable merge commits and rebase merges in repository settings (squash only: `allow_squash_merge=true`, `allow_merge_commit=false`, `allow_rebase_merge=false`) so one PR equals one commit; verify via `gh api repos/nebojsa-simic/fundamental-cli` that the three merge-method flags match
+- [x] 5.2 Apply an active repository ruleset on `refs/heads/main` requiring a pull request (`pull_request` rule with `allowed_merge_methods: ["squash"]`, `required_approving_review_count: 0`) with required status checks `plan`, `Build (windows-latest)` and `Build (ubuntu-latest)` from the GitHub Actions integration (`integration_id` 15368), and blocking deletion (`deletion`) and non-fast-forward updates (`non_fast_forward`); fetch the full ruleset with `gh api repos/nebojsa-simic/fundamental-cli/rulesets/<ruleset_id>` and verify it is active on `refs/heads/main` with exactly those rules (including the squash-only merge method and 0 required approvals), check contexts and `integration_id: 15368` and the deletion/non-fast-forward rules, and verify with a direct non-force push probe to `main` from a scratch clone (including a repository admin/maintainer direct push) that the push is rejected and `main` is unchanged
+- [x] 5.3 Set the ruleset `bypass_actors` to only the DeployKey payload `{"actor_id": null, "actor_type": "DeployKey", "bypass_mode": "always"}` (no admin, team, user or Integration bypass; Integration 15368 is rejected as a bypass actor on personal-account repositories, while check `integration_id: 15368` stays valid); generate a repository-scoped ed25519 write deploy key, add the public key as deploy key `release-finalize` (`repos/nebojsa-simic/fundamental-cli/keys`), store the private key as repository secret `RELEASE_DEPLOY_KEY`, and add `with: ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}` to the finalize job's `actions/checkout@v4` so its `git ls-remote`/`git push` (tags and fast-forward `main`) authenticate over SSH as the deploy key; extend `.github/scripts/check-release-workflow.sh` to assert the finalize checkout has exactly that `ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}` input (and no other checkout sets `ssh-key`) and extend `.github/scripts/test-release-scripts.sh` with validator mutations omitting, changing or misplacing the `ssh-key` input that must each fail; verify via `gh api repos/nebojsa-simic/fundamental-cli/rulesets/<ruleset_id>` that `bypass_actors` contains only `DeployKey`/`always`, verify via `gh api repos/nebojsa-simic/fundamental-cli/keys` that the keys list contains only the single write deploy key `release-finalize` (any other deploy key would also bypass the ruleset), verify SSH `git ls-remote` authentication with the deploy key, and record the policy in `design.md` (Decision 12) and the `automatic-release` spec requirements
+- [x] 5.4 Document branch naming (`major/*` major, `feature/*` minor, anything else patch) in `.github/pull_request_template.md` (branch-naming / release-impact rule) and in a branch-naming section at the start of `docs/release.md` (the rest of the runbook stays task group 7)
 
 ## 6. README (`curl-installation`)
 
@@ -52,7 +52,7 @@ Tracked in GitHub epic #17 (https://github.com/nebojsa-simic/fundamental-cli/iss
 
 ## 7. Release runbook
 
-- [ ] 7.1 `docs/release.md`: how a release is triggered, branch naming, what the bot commits
+- [ ] 7.1 Extend the existing `docs/release.md` (branch-naming section already created by task 5.4) with how a release is triggered and what the bot commits; do not duplicate the branch-naming section
 - [ ] 7.2 Verification checklist after a release (assets, checksums, `fun version`, smoke on a clean machine)
 - [ ] 7.3 Rollback: delete / yank the release and tag; numbering of the next release
 - [ ] 7.4 How to skip a release (`[skip release]`) and how to recover a failed run

@@ -2779,6 +2779,60 @@ for mutant in "${mutants[@]}"; do
 done
 pass "validator rejects YAML mapping bypasses (whitespace, explicit keys, anchors/tags, multi-word keys, lone-CR smuggling)"
 
+# ---------------------------------------------------------------------------
+# check-release-workflow.sh: deploy-key ssh-key input must be exactly the
+# RELEASE_DEPLOY_KEY on the finalize checkout and nowhere else
+# ---------------------------------------------------------------------------
+awk '$0 != "          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}" { print }' \
+    "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-missing-ssh-key.yml"
+awk '
+    {
+        line = $0
+        if (line == "          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}") {
+            line = "          ssh-key: ${{ secrets.OTHER_DEPLOY_KEY }}"
+        }
+        print line
+    }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-wrong-ssh-key.yml"
+awk '
+    { print }
+    $0 == "          fetch-tags: true" && ++seen == 1 {
+        print "          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}"
+    }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-plan-ssh-key.yml"
+awk '
+    { print }
+    $0 == "          ref: ${{ matrix.commit }}" {
+        print "          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}"
+    }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-build-ssh-key.yml"
+awk '
+    { print }
+    $0 == "          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}" {
+        print "          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}"
+    }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-duplicate-ssh-key.yml"
+awk '
+    { print }
+    $0 == "          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}" {
+        print "          token: ${{ secrets.GITHUB_TOKEN }}"
+    }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-extra-finalize-with.yml"
+ssh_key_mutants=(
+    wf-missing-ssh-key.yml
+    wf-wrong-ssh-key.yml
+    wf-plan-ssh-key.yml
+    wf-build-ssh-key.yml
+    wf-duplicate-ssh-key.yml
+    wf-extra-finalize-with.yml
+)
+for mutant in "${ssh_key_mutants[@]}"; do
+    if bash "$SCRIPTS_DIR/check-release-workflow.sh" "$TMP_ROOT/$mutant" >/dev/null 2>&1; then
+        fail "validator must reject ssh-key mutant $mutant"
+    fi
+done
+pass "validator rejects missing, wrong, misplaced, duplicate and extra deploy-key ssh-key inputs"
+
 echo "========================================"
 echo "Release script tests passed: $PASS_COUNT"
 echo "========================================"
