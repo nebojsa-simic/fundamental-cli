@@ -9,22 +9,55 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      build_count: ${{ steps.plan.outputs.build_count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      releases: ${{ steps.plan.outputs.releases }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate release workflow
+        run: bash .github/scripts/check-release-workflow.sh
+
+      - name: Test release scripts
+        run: bash .github/scripts/test-release-scripts.sh
+
+      - name: Plan release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-plan.sh
+
   build:
-    name: Build (${{ matrix.os }})
+    name: ${{ matrix.release && format('Build v{0} ({1})', matrix.version, matrix.os) || format('Build ({0})', matrix.os) }}
+    needs: plan
+    if: needs.plan.outputs.build_count != '0'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            artifact: fun-windows-amd64.exe
-          - os: ubuntu-latest
-            artifact: fun-linux-amd64
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.commit }}
 
       - name: Validate release workflow
         if: runner.os == 'Linux'
@@ -35,6 +68,11 @@ jobs:
 
       - name: Verify strip
         run: strip --version
+
+      - name: Set fun.ini version
+        if: matrix.release
+        shell: bash
+        run: bash .github/scripts/set-fun-ini-version.sh fun.ini "${{ matrix.version }}"
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
@@ -80,5 +118,27 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: build/${{ matrix.artifact }}
+          path: build/${{ matrix.asset }}
+          overwrite: true
           if-no-files-found: error
+
+  finalize:
+    needs: [plan, build]
+    if: always() && github.event_name == 'push' && needs.plan.result == 'success' && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Finalize releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASES: ${{ needs.plan.outputs.releases }}
+        run: bash .github/scripts/release-finalize.sh

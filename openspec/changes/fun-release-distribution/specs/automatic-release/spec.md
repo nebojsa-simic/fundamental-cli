@@ -1,22 +1,71 @@
+## Purpose
+
+Turn every push to `main` into one versioned release tag per unreleased mainline commit, deriving SemVer bumps from merged pull request branch names and keeping `main`'s `fun.ini` version fast-forwarded to the highest SemVer `vX.Y.Z` tag.
+
 ## ADDED Requirements
 
-### Requirement: Every merged commit is released automatically
-The release workflow SHALL build, test and publish a GitHub Release for each commit that arrives on `main` through a pull request, one release per commit, in commit order.
+### Requirement: Push to main orchestrates releases
+On every push to `main` the workflow SHALL plan, build and finalize releases for unreleased commits. Pull request runs SHALL build only the pull request merge commit (`github.sha`, the `refs/pull/N/merge` event commit) and SHALL NOT create tags, version commits or push to `main`.
 
-#### Scenario: Single PR merged
-- **WHEN** a pull request is squash-merged into `main`
-- **THEN** the workflow run triggered by that push creates exactly one release for that commit
+#### Scenario: Push to main
+- **WHEN** a commit is pushed to `main`
+- **THEN** the workflow plans releases for unreleased commits, builds each release on Windows and Linux, and finalizes its version commit and tag
+
+#### Scenario: Pull request run
+- **WHEN** the workflow runs for a pull request targeting `main`
+- **THEN** it builds only `github.sha` (the pull request merge commit) and creates no tag, version commit or push to `main`
+
+#### Scenario: Pull request plan
+- **WHEN** the plan runs for a `pull_request` event
+- **THEN** it emits two platform build entries for `github.sha` with release disabled and unchanged artifact names, and emits no release entries (release count 0)
+
+### Requirement: Unreleased commits are planned in commit order
+On push to `main`, the workflow SHALL plan every releasable mainline commit (first-parent history) since the highest SemVer `vX.Y.Z` tag (including dangling tags; malformed `v*` tags ignored), oldest to newest, as one release each. Merged PR branch commits that are not first-parent commits SHALL NOT be released individually. If no `vX.Y.Z` tag exists, candidates SHALL be limited to mainline commits introduced by the triggering push.
 
 #### Scenario: Several unreleased commits
-- **WHEN** a run starts and more than one releasable commit exists since the last tag (for example after several merges close together, or after a canceled run)
-- **THEN** the workflow creates one release per commit, processed oldest to newest, each with its own version and notes
+- **WHEN** a run starts and more than one releasable mainline commit exists since the highest SemVer `vX.Y.Z` tag (for example after several merges close together, or after a superseded pending run)
+- **THEN** one release is planned per mainline commit, processed oldest to newest, each with its own version and tag
 
-#### Scenario: Commit with skip marker
-- **WHEN** a commit whose message contains `[skip release]` lands on `main`
-- **THEN** no release is created for that commit and it does not affect the version of later releases
+#### Scenario: Merged PR branch with several commits
+- **WHEN** a pull request branch with multiple commits is merged into `main`
+- **THEN** only the mainline merge or squash commit (first-parent history) is planned as one release and the branch commits are not released individually
+
+#### Scenario: First release without a tag
+- **WHEN** no `vX.Y.Z` tag exists and a push introduces commits to `main`
+- **THEN** only mainline (first-parent) commits introduced by that push are planned and existing repository history is not released
+
+#### Scenario: Tag selection
+- **WHEN** multiple `v*` tags exist, including a dangling tag and a malformed version tag
+- **THEN** both the candidate boundary and the version base use the highest SemVer `vX.Y.Z` tag (dangling included, malformed ignored)
+
+### Requirement: Release plan fails closed above the matrix job limit
+The workflow SHALL fail the plan closed (non-zero, emitting no plan outputs) when planned fresh releases multiplied by the two platform build legs would exceed GitHub Actions' 256-job matrix limit. Covered, skipped and retry-only entries SHALL NOT count toward the matrix cap.
+
+#### Scenario: Plan exceeds the matrix limit
+- **WHEN** the plan would create more than 256 build matrix jobs (for example 129 fresh releases, 258 jobs)
+- **THEN** the plan fails with a matrix-limit error and emits no outputs, so no build or finalize job runs
+
+#### Scenario: Plan at the matrix limit
+- **WHEN** the plan would create exactly 256 build matrix jobs (128 fresh releases on two platforms)
+- **THEN** the plan succeeds and emits the matrix and release outputs
+
+#### Scenario: Retry entries do not count toward the cap
+- **WHEN** the plan includes dangling-tag retry entries alongside fresh releases
+- **THEN** only fresh releases contribute build matrix jobs to the 256-job cap and retry entries emit no matrix entries
+
+### Requirement: Workflow runs are serialized
+The workflow SHALL serialize runs in a concurrency group keyed to the triggering ref with cancellation of in-progress runs disabled, so a running release is never canceled mid-way and a pending run may be superseded safely.
+
+#### Scenario: New push while a release is running
+- **WHEN** a push to `main` arrives while a release run is in progress
+- **THEN** the in-progress run continues to completion and the newer run waits for it
+
+#### Scenario: Pending run superseded
+- **WHEN** a pending run is superseded by a newer push before it starts and a highest SemVer `vX.Y.Z` tag exists
+- **THEN** the next run plans all commits since that tag so no unreleased commit is lost
 
 ### Requirement: Version bump follows the PR branch name
-The workflow SHALL determine the bump level of a commit from the head branch name of the pull request that produced it.
+The workflow SHALL determine each commit's bump level from the head branch of the merged pull request that produced it: `major/*` bumps major, `feature/*` bumps minor, and any other branch or no associated pull request bumps patch.
 
 #### Scenario: Feature branch
 - **WHEN** the pull request head branch starts with `feature/`
@@ -26,39 +75,88 @@ The workflow SHALL determine the bump level of a commit from the head branch nam
 - **WHEN** the pull request head branch starts with `major/`
 - **THEN** the major version is bumped
 
-#### Scenario: Any other branch
+#### Scenario: Any other branch or no pull request
 - **WHEN** the pull request head branch has any other prefix (`fix/`, `chore/`, `doc/`, or an unrecognized name) or the commit has no associated pull request
 - **THEN** the patch version is bumped
 
-#### Scenario: First release
+#### Scenario: First release base version
 - **WHEN** no release tag exists yet
 - **THEN** the base version is `0.0.0` and the bump rule is applied (a `feature/*` PR yields `v0.1.0`)
 
+### Requirement: Version numbers are assigned sequentially
+Version numbers SHALL be assigned in one sequence across all planned commits oldest to newest, including commits whose build later fails, so later versions stay monotonic and a re-run computes the same plan.
+
+#### Scenario: Mixed bumps in one run
+- **WHEN** commits from a `feature/*` branch, a `fix/*` branch and a `major/*` branch are planned from `0.0.0`
+- **THEN** they receive `v0.1.0`, `v0.1.1` and `v1.0.0` in commit order
+
+#### Scenario: Failed commit keeps its place in the sequence
+- **WHEN** commits A, B and C are planned and B fails its build while C succeeds
+- **THEN** C keeps the version planned after B's increment rather than reusing B's version
+
+#### Scenario: Re-run yields the same plan
+- **WHEN** the workflow is re-run after a failure before any later release has been tagged
+- **THEN** the remaining commits are planned with the same versions as before
+
+### Requirement: Commits with skip marker or existing tag are skipped
+The workflow SHALL skip commits whose message contains `[skip release]` and commits already covered by an existing `vX.Y.Z` tag, releasing neither and not advancing the version sequence for them.
+
+#### Scenario: Commit with skip marker
+- **WHEN** a commit whose message contains `[skip release]` lands on `main`
+- **THEN** no release or tag is created for it and later releases are not affected by it
+
+#### Scenario: Already-tagged commit
+- **WHEN** a commit is the target of an existing `vX.Y.Z` tag or the parent of a version commit targeted by one
+- **THEN** it is not planned again and no duplicate version commit or tag is created
+
+#### Scenario: Version commit is not released
+- **WHEN** a later run lists commits since the highest SemVer `vX.Y.Z` tag
+- **THEN** version commits (`Release vX.Y.Z [skip release]`) are never released themselves
+
 ### Requirement: Each release is a version commit
-For every released commit the workflow SHALL create a commit on top of it that sets the new version in `fun.ini`, with a message that starts with `Release vX.Y.Z` and contains `[skip release]`. The tag `vX.Y.Z` SHALL point at that version commit and the released binaries SHALL be built from its tree.
+The workflow SHALL create for each release a version commit on top of the released commit that changes only `fun.ini` to `version = X.Y.Z`, with message `Release vX.Y.Z [skip release]`. The tag `vX.Y.Z` SHALL point at that commit and the released binaries SHALL be built from its tree.
 
 #### Scenario: Tagged tree carries the version
 - **WHEN** release `vX.Y.Z` has been created
-- **THEN** the commit tagged `vX.Y.Z` contains `version = X.Y.Z` in `fun.ini` and its parent is the merged commit the release belongs to
+- **THEN** the commit tagged `vX.Y.Z` has the released commit as its parent, changes only `fun.ini` to `version = X.Y.Z`, and carries the message `Release vX.Y.Z [skip release]`
 
-#### Scenario: Version commit is not released
-- **WHEN** a later run lists commits since the last tag
-- **THEN** version commits are never released themselves
+#### Scenario: Binaries are built from the tagged tree
+- **WHEN** the Windows and Linux binaries for release `vX.Y.Z` are built
+- **THEN** each is built from the same tree as the tagged version commit and reports version `vX.Y.Z`
+
+### Requirement: Release artifacts are keyed by release version
+The workflow SHALL upload pull request build artifacts under the unchanged asset names and release build artifacts under names containing the release version (`vX.Y.Z-fun-windows-amd64.exe` and `vX.Y.Z-fun-linux-amd64`), so releases built in one run do not collide.
+
+#### Scenario: Pull request artifact names
+- **WHEN** a pull request run uploads a built binary
+- **THEN** the artifact name is `fun-windows-amd64.exe` on Windows or `fun-linux-amd64` on Linux
+
+#### Scenario: Several releases in one run
+- **WHEN** one run builds releases `v0.1.0` and `v0.2.0`
+- **THEN** each release's Windows and Linux artifacts are uploaded under names keyed by that release's version
 
 ### Requirement: main is updated fast-forward-only
-After a release is published, the workflow SHALL push the version commit to `main` only when the released commit is the current tip of `main`, and only as a fast-forward push. A rejected push SHALL be skipped without failing the run.
+The workflow SHALL push a release's version commit to `main` only when the released commit is the current remote `main` tip, using a fast-forward push. A rejected or skipped push SHALL NOT fail the run, and the workflow SHALL never force-push or rebase.
 
 #### Scenario: Released commit is the tip
-- **WHEN** release `vX.Y.Z` for the tip commit of `main` has been published
+- **WHEN** release `vX.Y.Z` for the current tip commit of `main` has been tagged
 - **THEN** `main` advances by one commit (`Release vX.Y.Z [skip release]`) whose only change is the `fun.ini` version
+
+#### Scenario: Multiple releases in one run
+- **WHEN** commits A, B and C are released in one run while the remote `main` tip is C
+- **THEN** only C's version commit is pushed to `main`, and A's and B's version commits remain reachable through their tags
 
 #### Scenario: main moved during the build
 - **WHEN** another commit was merged to `main` while a release was being built
 - **THEN** no push to `main` happens for that release, the run continues, and the version commit remains reachable through its tag
 
+#### Scenario: Rejected push
+- **WHEN** the fast-forward push of the version commit is rejected
+- **THEN** the push is skipped, the run continues, and the next run retries for the newest release
+
 #### Scenario: Next run catches up
 - **WHEN** a later run releases the newest commit on `main`
-- **THEN** `main` is advanced to that release's version commit and `fun.ini` on `main` equals the latest tag
+- **THEN** `main` is advanced to that release's version commit and `fun.ini` on `main` equals the highest SemVer tag
 
 #### Scenario: Failed release leaves main untouched
 - **WHEN** a commit's build or smoke test fails
@@ -68,35 +166,100 @@ After a release is published, the workflow SHALL push the version commit to `mai
 - **WHEN** the workflow updates `main` or pushes tags
 - **THEN** it never force-pushes or rebases
 
-### Requirement: Failed runs can be re-run safely
-The release step SHALL be idempotent so that a re-run completes an interrupted release instead of creating another version.
-
-#### Scenario: Re-run after partial failure
-- **WHEN** the workflow is re-run after it failed after the tag was created but before the release was published
-- **THEN** the release for the existing tag is published and no additional version is created
-
-### Requirement: A commit that cannot be built is skipped
-A commit whose build or smoke test fails SHALL NOT be tagged or released. The run SHALL continue with the following commits and finish as failed, listing the commits that were not released.
+### Requirement: Failed commits are not tagged
+A commit whose build or smoke test fails on either platform SHALL NOT be tagged or have a version commit pushed to `main`. The run SHALL continue with later planned commits and finish failed if any commit whose fresh entry was not skipped as covered by a later release remains unreleased, listing those commits.
 
 #### Scenario: Broken commit in the middle
-- **WHEN** commits A, B and C are unreleased and B fails its smoke test
-- **THEN** A and C are released, B is not, and the run is reported as failed naming B
+- **WHEN** commits A, B and C are planned and B fails its smoke test
+- **THEN** A and C are tagged and released, B is not, and the run is reported as failed naming B
+
+#### Scenario: Missing platform artifact
+- **WHEN** either platform artifact is missing for a planned fresh release
+- **THEN** no version commit or tag is created or moved for that commit, existing tags are left untouched, and later planned releases continue
 
 #### Scenario: Skipped commit is never released late
-- **WHEN** a later commit has already been released
-- **THEN** an earlier skipped commit is not released on its own, so release versions stay in commit order and `latest` points at the newest commit
+- **WHEN** a later commit has already been tagged
+- **THEN** an earlier skipped commit is not released on its own, so release versions stay in commit order and the newest tag covers the newest commit
 
 #### Scenario: Retry before anything newer is released
-- **WHEN** the workflow is re-run after a failure caused by the build environment and no later commit has been released
-- **THEN** the commit is attempted again
+- **WHEN** the workflow is re-run after a failure caused by the build environment and no later commit has been tagged
+- **THEN** the commit is attempted again with the same planned version
 
-### Requirement: main accepts changes only through pull requests
-The `main` branch SHALL be configured to accept changes only via squash-merged pull requests, with the release bot as the only identity allowed to push directly.
+### Requirement: Failed runs can be re-run safely
+Release finalization SHALL be idempotent across re-runs of the same workflow run: an existing `vX.Y.Z` tag and version commit SHALL be reused without creating another version, and a dangling tag whose version commit is not on `main` SHALL retry the fast-forward `main` update when its parent is the current remote `main` tip. Workflow artifacts are run-scoped, persist across attempts of that run, and artifacts from a different run are never visible.
 
-#### Scenario: Direct push rejected
-- **WHEN** a maintainer pushes to `main` directly
-- **THEN** the push is rejected by branch protection
+#### Scenario: Re-run after main update did not happen
+- **WHEN** the workflow is re-run (including re-running finalization alone) after a tag was created but its version commit was not pushed to `main`
+- **THEN** the existing tag and version commit are reused without checking build artifacts, no duplicate version is created, and the fast-forward `main` update is retried when its parent is the current remote `main` tip
 
-#### Scenario: Squash only
-- **WHEN** a pull request is merged
-- **THEN** exactly one commit is added to `main`
+#### Scenario: Dangling tag after main moved
+- **WHEN** a tag exists whose version commit is not on `main` and its parent is no longer the remote `main` tip when the plan runs
+- **THEN** the plan emits no retry entry for it, no build or retry push is attempted, and the existing tag and version commit are preserved
+
+#### Scenario: Re-run all jobs after pre-tag failure
+- **WHEN** the workflow failed before any version commit or tag was created and is re-run with all jobs
+- **THEN** build entries re-upload the same artifact names using `overwrite: true` and finalization reads artifacts of the same workflow run (across attempts) to create the version commit and tag
+
+#### Scenario: Re-run failed jobs after a build-leg failure
+- **WHEN** one platform build leg failed for a commit that has not been superseded by a later tagged release and only failed jobs are re-run after the failure is resolved
+- **THEN** the successful platform's artifact from the earlier attempt remains visible because artifacts are run-scoped, the re-run leg uploads its artifact, and finalization completes the release once both artifacts of the workflow run exist
+
+#### Scenario: Artifacts from another workflow run
+- **WHEN** finalization checks artifacts for its own workflow run
+- **THEN** only artifacts belonging to its workflow run (`GITHUB_RUN_ID`) are visible and artifacts from a different run are ignored
+
+#### Scenario: Missing run artifacts
+- **WHEN** finalization runs and the required artifacts for a fresh planned commit are absent from the workflow run
+- **THEN** existing tags are left untouched, no version commit or tag is created or moved for the affected commit, and the run exits non-zero listing the unreleased commits
+
+#### Scenario: Re-run after completion
+- **WHEN** the workflow is re-run after a release was tagged and `main` was updated
+- **THEN** no new version commit or tag is created and the plan contains no releases for it
+
+### Requirement: Existing release tags are never overwritten
+The workflow SHALL reuse an existing `vX.Y.Z` tag only when it points at a version commit whose parent is the released commit; a mismatched existing tag SHALL NOT be moved, deleted or replaced, and finalization SHALL fail without creating a duplicate version. Existing-tag reuse SHALL be checked before artifact verification, so a matching existing tag is reused without requiring workflow artifacts.
+
+#### Scenario: Mismatched existing tag
+- **WHEN** an existing tag `vX.Y.Z` points at a commit that is not the expected version commit on the released commit
+- **THEN** the tag is not moved, deleted or replaced, no duplicate version commit or tag is created, and finalization fails naming the affected commit
+
+#### Scenario: Matching existing tag bypasses artifact check
+- **WHEN** finalization processes a fresh plan entry whose matching `vX.Y.Z` tag already points at the expected version commit and the workflow run's artifacts are absent
+- **THEN** the tag and version commit are reused without artifact verification and the fast-forward `main` update is retried
+
+### Requirement: Stale plan entries are skipped when a later release covers the commit
+The workflow SHALL skip any fresh plan entry whose released commit is already covered by an existing higher SemVer `vX.Y.Z` release (a higher version tag exists or the released commit is an ancestor of a higher tag's version commit), creating no late tag, version bump or version commit for it; covered entries SHALL NOT be counted in the unreleased list or reported as build failures.
+
+#### Scenario: Failed-jobs re-run keeps a failed earlier commit unreleased
+- **WHEN** commits A, B and C were planned, B failed its build, A and C were tagged, and failed jobs are re-run with the original plan output
+- **THEN** B's fresh entry is skipped as already covered by C's higher release tag, B stays untagged with no late version bump or tag, no late release is created, and B is not counted in the unreleased list or reported as a failure
+
+#### Scenario: All-jobs re-run plans from the newest tag
+- **WHEN** commits A, B and C were planned, B failed, A and C were tagged, and the workflow is re-run with all jobs
+- **THEN** the plan re-runs from the highest SemVer tag (C's version commit) and plans no candidate for B, so B is never attempted or tagged
+
+### Requirement: Retry-only plans finalize without builds
+When a release plan contains only dangling-tag retry entries (`count > 0`, `build_count == 0`), the workflow SHALL skip the build matrix and still run finalization to retry the fast-forward-only `main` update, without requiring or checking build artifacts.
+
+#### Scenario: Retry-only plan with main still at the tag parent
+- **WHEN** the plan emits only retry entries (`count > 0`, `build_count == 0`) and the tag's version commit parent is the current remote `main` tip
+- **THEN** no build matrix entries run, finalization runs on push, and the existing version commit is pushed fast-forward-only to `main` without checking build artifacts
+
+#### Scenario: Retry-only plan main moves before finalize
+- **WHEN** the plan emits retry entries while the tag's version commit parent equals the remote `main` tip, and remote `main` moves before finalization retries
+- **THEN** no build matrix entries run, the retry is skipped, and the existing tag and version commit are preserved
+
+### Requirement: Workflow permissions are least privilege
+The workflow SHALL declare top-level `contents: read`; `plan` SHALL grant only `contents: read` and `pull-requests: read`; `build` SHALL inherit read-only permissions with no write scope; `finalize` SHALL grant `contents: write` and `actions: read`, and no other job SHALL grant write access.
+
+#### Scenario: Plan permissions
+- **WHEN** the planning job runs
+- **THEN** its token has `contents: read` and `pull-requests: read` and no write scope
+
+#### Scenario: Build permissions
+- **WHEN** the build job runs
+- **THEN** it inherits top-level read-only permissions and grants no write scope
+
+#### Scenario: Finalize permissions
+- **WHEN** the finalizing job creates tags or updates `main`
+- **THEN** its token has `contents: write` and `actions: read`, and it is the only job with `contents: write`
