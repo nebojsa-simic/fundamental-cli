@@ -45,11 +45,11 @@ Tracked in GitHub epic #17 (https://github.com/nebojsa-simic/fundamental-cli/iss
 
 ## 6. README (`curl-installation`)
 
-- [ ] 6.1 Installation section with copyable one-liners that save the binary as `fun.exe` / `fun` in the current directory (`curl.exe` on Windows)
-- [ ] 6.2 Optional checksum verification step (`Get-FileHash` / `sha256sum`) and the pinned-version URL form
-- [ ] 6.3 Quick Start: `.\fun.exe init`, `fun build`, `fun test` from the current directory
-- [ ] 6.4 Copyable "For coding agents" block: install, verify, scaffold, build, test
-- [ ] 6.5 Remove stale references (`./cli`, "Building" as the only way to get `fun`)
+- [x] 6.1 Installation section with copyable one-liners that save the binary as `fun.exe` / `fun` in the current directory (`curl.exe` on Windows)
+- [x] 6.2 Optional checksum verification step (`Get-FileHash` / `sha256sum`) and the pinned-version URL form
+- [x] 6.3 Quick Start: `.\fun.exe init`, `fun build`, `fun test` from the current directory
+- [x] 6.4 Copyable "For coding agents" block: install, verify, scaffold, build, test
+- [x] 6.5 Remove stale references (`./cli`, "Building" as the only way to get `fun`)
 
 ## 7. Release runbook
 
