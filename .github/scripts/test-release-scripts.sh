@@ -904,6 +904,96 @@ assert_eq "0" "$(plan_value count)" "skip-only count"
 pass "skip-only push emits valid empty matrix"
 
 # ---------------------------------------------------------------------------
+# plan: refined skip-marker matching (issue #25, task 2.10)
+# ---------------------------------------------------------------------------
+new_repo plan-skip-marker-prose
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+base="$(git -C "$TEST_REPO" rev-parse HEAD)"
+p1="$(commit_on_main "$(printf 'Document the skip marker\n\nDescribe skipping with `[skip release]` and recovery.')" p1.txt)"
+p2="$(commit_on_main "$(printf 'Mention the marker inline\n\nThis body line mentions [skip release] together with other prose text.')" p2.txt)"
+p3="$(commit_on_main "Normal follow-up" p3.txt)"
+set_pr "$p1" "doc/skip-documentation" 38 "Document how to skip a release"
+set_pr "$p2" "doc/inline-mention" 39 "Mention skip marker inline"
+set_pr "$p3" "fix/after-docs" 40 "Fix after docs"
+set_event_before "$base"
+run_plan "$TEST_REPO"
+assert_eq "3" "$(plan_value count)" "prose/backtick body mention must not skip"
+assert_eq "6" "$(plan_value build_count)" "prose plan build_count"
+assert_jq "$(plan_value releases)" "prose body mention planned with next versions" \
+    --arg p1 "$p1" --arg p2 "$p2" --arg p3 "$p3" '
+    length == 3 and
+    .[0].commit == $p1 and .[0].version == "0.0.1" and
+    .[1].commit == $p2 and .[1].version == "0.0.2" and
+    .[2].commit == $p3 and .[2].version == "0.0.3"
+'
+pass "body prose/backtick/inline [skip release] mentions do not skip"
+
+new_repo plan-skip-marker-subject
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+base="$(git -C "$TEST_REPO" rev-parse HEAD)"
+s1="$(commit_on_main "Feature [skip release] title" s1.txt)"
+s2="$(commit_on_main "After skipped subject" s2.txt)"
+set_pr "$s1" "feature/marker" 41 "Feature [skip release] title"
+set_pr "$s2" "feature/after" 42 "After skipped subject"
+set_event_before "$base"
+run_plan "$TEST_REPO"
+assert_eq "1" "$(plan_value count)" "subject marker skips"
+assert_jq "$(plan_value releases)" "subject marker does not consume a version" \
+    --arg s2 "$s2" '
+    length == 1 and .[0].commit == $s2 and .[0].version == "0.1.0"
+'
+pass "subject-line marker (PR title) skips without consuming a version"
+
+new_repo plan-skip-marker-standalone
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+base="$(git -C "$TEST_REPO" rev-parse HEAD)"
+st1="$(commit_on_main "$(printf 'Chore cleanup\n\nSome context line.\n   \t[skip release]  \nAnother body line.')" st1.txt)"
+printf 'Chore no trailing newline\n\n\t [skip release]  ' > "$TMP_ROOT/plan-skip-marker-standalone-msg"
+printf 'st2\n' > "$TEST_REPO/st2.txt"
+git -C "$TEST_REPO" add st2.txt
+git -C "$TEST_REPO" commit -q --cleanup=verbatim -F "$TMP_ROOT/plan-skip-marker-standalone-msg"
+st2="$(git -C "$TEST_REPO" rev-parse HEAD)"
+st3="$(commit_on_main "After standalone markers" st3.txt)"
+set_pr "$st3" "fix/after-standalone" 43 "After standalone markers"
+set_event_before "$base"
+run_plan "$TEST_REPO"
+assert_eq "1" "$(plan_value count)" "standalone marker lines skip"
+assert_jq "$(plan_value releases)" "standalone markers do not consume versions" \
+    --arg st3 "$st3" --arg st1 "$st1" --arg st2 "$st2" '
+    length == 1 and .[0].commit == $st3 and .[0].version == "0.0.1" and
+    (map(.commit) | index($st1)) == null and (map(.commit) | index($st2)) == null
+'
+pass "standalone [skip release] line with surrounding whitespace skips (trailing newline or not)"
+
+new_repo plan-skip-marker-version-and-empty
+write_fun_ini "$TEST_REPO" 0.0.0
+git -C "$TEST_REPO" add fun.ini
+git -C "$TEST_REPO" commit -q -m "base"
+base="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" commit -q --allow-empty --allow-empty-message -m ""
+empty_msg="$(git -C "$TEST_REPO" rev-parse HEAD)"
+git -C "$TEST_REPO" commit -q --allow-empty -m "Release v0.1.0 [skip release]"
+after="$(commit_on_main "After version commit" after.txt)"
+set_pr "$empty_msg" "fix/empty-message" 44 "Fix with empty message"
+set_pr "$after" "fix/after-version" 45 "After version commit"
+set_event_before "$base"
+run_plan "$TEST_REPO"
+assert_eq "2" "$(plan_value count)" "version commit skipped while empty message planned"
+assert_jq "$(plan_value releases)" "version commit skipped and empty message planned" \
+    --arg empty "$empty_msg" --arg after "$after" '
+    length == 2 and
+    .[0].commit == $empty and .[0].version == "0.0.1" and
+    .[1].commit == $after and .[1].version == "0.0.2"
+'
+pass "Release vX.Y.Z [skip release] version commit skips and empty messages are handled"
+
+# ---------------------------------------------------------------------------
 # plan: out-of-range tag components ignored (QA-R1-02)
 # ---------------------------------------------------------------------------
 new_repo plan-overflow-tag

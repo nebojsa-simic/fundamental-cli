@@ -99,11 +99,19 @@ Version numbers SHALL be assigned in one sequence across all planned commits old
 - **THEN** the remaining commits are planned with the same versions as before
 
 ### Requirement: Commits with skip marker or existing tag are skipped
-The workflow SHALL skip commits whose message contains `[skip release]` and commits already covered by an existing `vX.Y.Z` tag, releasing neither and not advancing the version sequence for them.
+The workflow SHALL skip commits whose subject line (first line, which for a squash merge is the PR title) contains the literal substring `[skip release]`, commits with any commit-message line whose whitespace-trimmed content equals `[skip release]` exactly, and commits covered by an existing `vX.Y.Z` tag, releasing none of them and not advancing the version sequence. A body-only prose mention (for example in backticks when documenting how to skip) SHALL NOT skip a commit.
 
-#### Scenario: Commit with skip marker
-- **WHEN** a commit whose message contains `[skip release]` lands on `main`
+#### Scenario: Commit with skip marker in subject
+- **WHEN** a commit whose subject line contains the literal substring `[skip release]` lands on `main`
 - **THEN** no release or tag is created for it and later releases are not affected by it
+
+#### Scenario: Commit with standalone skip marker line
+- **WHEN** a commit has a commit-message line whose content trimmed of leading and trailing whitespace equals `[skip release]` exactly and a subject line that does not contain the marker
+- **THEN** no release or tag is created for it, it consumes no version, and later releases are not affected by it
+
+#### Scenario: Marker mentioned in commit body prose
+- **WHEN** a commit body mentions `[skip release]` in prose (for example enclosed in backticks while documenting how to skip a release) but its subject line does not contain `[skip release]` and no line's trimmed content equals `[skip release]` exactly
+- **THEN** the commit is not skipped and a release is planned for it with the next version in sequence
 
 #### Scenario: Already-tagged commit
 - **WHEN** a commit is the target of an existing `vX.Y.Z` tag or the parent of a version commit targeted by one
@@ -111,7 +119,7 @@ The workflow SHALL skip commits whose message contains `[skip release]` and comm
 
 #### Scenario: Version commit is not released
 - **WHEN** a later run lists commits since the highest SemVer `vX.Y.Z` tag
-- **THEN** version commits (`Release vX.Y.Z [skip release]`) are never released themselves
+- **THEN** version commits (`Release vX.Y.Z [skip release]`, whose subject line contains the marker) are never released themselves
 
 ### Requirement: Each release is a version commit
 The workflow SHALL create for each release a version commit on top of the released commit that changes only `fun.ini` to `version = X.Y.Z`, with message `Release vX.Y.Z [skip release]`. The tag `vX.Y.Z` SHALL point at that commit and the released binaries SHALL be built from its tree.

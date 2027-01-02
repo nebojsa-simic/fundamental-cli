@@ -44,6 +44,28 @@ is_genuine_version_commit() {
     bash "$version_commit_script" "$released" "$version" "$tag_commit" >/dev/null 2>&1
 }
 
+# A commit is skipped when its subject line (first line, which for a squash
+# merge is the PR title) contains the literal substring "[skip release]", or
+# when any commit-message line equals "[skip release]" after trimming leading
+# and trailing whitespace. A prose/backtick mention in the body does not skip.
+has_skip_marker() {
+    local sha="$1"
+    local message subject line trimmed
+    message="$(git log -1 --format=%B "$sha")"
+    subject="${message%%$'\n'*}"
+    if [[ "$subject" == *"[skip release]"* ]]; then
+        return 0
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        if [ "$trimmed" = "[skip release]" ]; then
+            return 0
+        fi
+    done <<< "$message"
+    return 1
+}
+
 # Resolve and normalize the merged PR metadata for a commit. Fails the plan on a
 # gh/API error instead of guessing a bump. PR text is kept as JSON data only.
 lookup_pr() {
@@ -245,8 +267,7 @@ for sha in "${candidates[@]}"; do
     if [ -n "${covered[$sha]+x}" ]; then
         continue
     fi
-    full_message="$(git log -1 --format=%B "$sha")"
-    if [[ "$full_message" == *"[skip release]"* ]]; then
+    if has_skip_marker "$sha"; then
         continue
     fi
 
