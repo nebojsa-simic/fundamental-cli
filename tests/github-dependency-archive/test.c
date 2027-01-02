@@ -2094,9 +2094,10 @@ static void test_generator_multi_vendor(void)
 				test_contains(script, "set /p \"FUN_FUNDAMENTAL_VERSION=\" < "
 									  "\"vendor\\fundamental\\VERSION\"") &&
 				!test_contains(script, "for /f \"tokens=1\" %%V") &&
-				test_contains(script, "call :sanitize_version FUN_VERSION") &&
+				test_contains(script, "call :sanitize_version FUN_VERSION 1") &&
 				test_contains(script, "call :sanitize_version "
-									  "FUN_FUNDAMENTAL_VERSION") &&
+									  "FUN_FUNDAMENTAL_VERSION 0") &&
+				test_contains(script, "if \"%~2\"==\"1\"") &&
 				test_contains(script, ":sanitize_version") &&
 				test_contains(script, ":sv_trim_leading") &&
 				test_contains(script,

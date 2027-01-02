@@ -30,8 +30,8 @@ if exist "vendor\fundamental\VERSION" (
 )
 
 REM Sanitize version values to allowlist [A-Za-z0-9._+/-] (default: unknown)
-call :sanitize_version FUN_VERSION
-call :sanitize_version FUN_FUNDAMENTAL_VERSION
+call :sanitize_version FUN_VERSION 1
+call :sanitize_version FUN_FUNDAMENTAL_VERSION 0
 
 REM Compile with GCC
 gcc -c --std=c17 -Os -fno-math-errno -I . -I include -I src -I vendor/fundamental/include -mavx2 -mfma vendor\fundamental\arch\math\avx2\vector.c -o build/math_avx2_vector.o
@@ -69,9 +69,11 @@ if "!SV_LAST!"=="	" (
     set "%1=!%1:~0,-1!"
     goto :sv_trim_trailing
 )
-if "!%1:~0,1!"=="!SV_QUOTE!" (
-    if not "!%1!"=="!SV_QUOTE!" (
-        if "!%1:~-1!"=="!SV_QUOTE!" set "%1=!%1:~1,-1!"
+if "%~2"=="1" (
+    if "!%1:~0,1!"=="!SV_QUOTE!" (
+        if not "!%1!"=="!SV_QUOTE!" (
+            if "!%1:~-1!"=="!SV_QUOTE!" set "%1=!%1:~1,-1!"
+        )
     )
 )
 set "FUN_VERSION_ALLOWED=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+/-"
