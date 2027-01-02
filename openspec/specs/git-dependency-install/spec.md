@@ -234,7 +234,7 @@ The exported tar SHALL be read in-process without top-level folder stripping and
 
 #### Scenario: Only selected directories extracted
 - **WHEN** the exported archive contains `arch/`, `include/`, `src/`, `docs/`, and `README.md`
-- **THEN** `vendor/<name>` contains only `arch/`, `include/`, and `src/` with their repository-relative paths and the other entries ignored
+- **THEN** `vendor/<name>` contains the extracted `arch/`, `include/`, and `src/` entries with their repository-relative paths, the installer-written `VERSION` file, and the other entries ignored
 
 #### Scenario: Symlinks and special entries skipped
 - **WHEN** the exported archive contains a symlink or other non-regular, non-directory entry under a selected prefix
@@ -265,7 +265,7 @@ Installation SHALL create its temporary git repository and exported tar only ins
 
 #### Scenario: Installed directory has no git metadata
 - **WHEN** any tag, branch, commit-pin, or absent-reference dependency installs successfully
-- **THEN** the `vendor/<name>` tree contains only extracted `arch/`, `include/`, and `src/` entries and no `.git` directory, git file, staging artifact, or exported tar
+- **THEN** the `vendor/<name>` tree contains the extracted `arch/`, `include/`, and `src/` entries, the installer-written `VERSION` file, and no `.git` directory, git file, staging artifact, or exported tar
 
 #### Scenario: Temporary files removed before swap
 - **WHEN** extraction succeeds and staging is swapped into `vendor/<name>`

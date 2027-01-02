@@ -153,6 +153,18 @@ FunPackageCopyError fun_package_compose_child(char *out, size_t *out_length,
 void fun_package_name_hash_hex(const char *name, size_t name_length,
 							   char out[16]);
 
+/*
+ * Write `<directory>/VERSION` containing `version` bytes followed by one LF.
+ * Version bytes must be 1..255 bytes excluding NUL, CR, and LF; all other
+ * bytes (including UTF-8 and reserved reference characters) are written
+ * verbatim without encoding or truncation.
+ */
+FunPackageCopyError fun_package_write_version_file(const FunPackageOps *ops,
+												   const char *directory,
+												   size_t directory_length,
+												   const char *version,
+												   size_t version_length);
+
 /* Compose `<vendor>/<prefix><hash_hex>-<index>` into `out`. */
 FunPackageCopyError
 fun_package_compose_candidate(char *out, size_t *out_length, const char *vendor,

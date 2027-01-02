@@ -34,7 +34,8 @@ Windows (PowerShell):
 ```powershell
 curl.exe -L https://github.com/nebojsa-simic/fundamental-cli/releases/latest/download/fun-windows-amd64.exe.sha256 -o fun-windows-amd64.exe.sha256
 $expected = (Get-Content .\fun-windows-amd64.exe.sha256 -Raw).Trim().Split()[0].ToLower()
-$actual = (Get-FileHash .\fun.exe -Algorithm SHA256).Hash.ToLower()
+$stream = [System.IO.File]::OpenRead((Resolve-Path .\fun.exe))
+try { $actual = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-', '').ToLower() } finally { $stream.Dispose() }
 if ($actual -eq $expected) { "SHA-256 OK" } else { throw "SHA-256 mismatch for fun.exe" }
 ```
 
@@ -85,7 +86,7 @@ Linux:
 ./fun test
 ```
 
-`fun init` scaffolds a project in the current directory and vendors the fundamental library. `fun build` builds the project for the current platform. `fun test` discovers and runs tests under `tests/`.
+`fun init` scaffolds a project in the current directory and installs the pinned fundamental dependency into `vendor/fundamental/`. `fun build` builds the project for the current platform. `fun test` discovers and runs tests under `tests/`.
 
 ## For coding agents
 
@@ -97,7 +98,8 @@ Linux:
 curl.exe -L https://github.com/nebojsa-simic/fundamental-cli/releases/latest/download/fun-windows-amd64.exe -o fun.exe
 curl.exe -L https://github.com/nebojsa-simic/fundamental-cli/releases/latest/download/fun-windows-amd64.exe.sha256 -o fun-windows-amd64.exe.sha256
 $expected = (Get-Content .\fun-windows-amd64.exe.sha256 -Raw).Trim().Split()[0].ToLower()
-$actual = (Get-FileHash .\fun.exe -Algorithm SHA256).Hash.ToLower()
+$stream = [System.IO.File]::OpenRead((Resolve-Path .\fun.exe))
+try { $actual = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-', '').ToLower() } finally { $stream.Dispose() }
 if ($actual -ne $expected) { throw "SHA-256 mismatch for fun.exe" }
 Remove-Item .\fun-windows-amd64.exe.sha256
 .\fun.exe init
@@ -140,6 +142,8 @@ Linux:
 
 Most users should use the Installation section above. Build from source only if you want to build `fun` yourself.
 
+The repository does not track `vendor/`; root `fun.ini` pins the fundamental dependency. When `vendor/fundamental` is missing, the build scripts download the released `fun` binary matching the `version` in root `fun.ini` from the `nebojsa-simic/fundamental-cli` releases, verify its SHA-256 checksum (`curl`/`sha256sum` on Linux, PowerShell/.NET SHA-256 on Windows), save it as repo-root `fun`/`fun.exe`, and run `fun install` from the repository root before compiling. Network access is required for a fresh checkout.
+
 ### Windows
 
 ```batch
@@ -153,6 +157,16 @@ Most users should use the Installation section above. Build from source only if 
 ```
 
 The build scripts produce `build/fun-windows-amd64.exe` on Windows and `build/fun-linux-amd64` on Linux.
+
+### Local fundamental development
+
+For local fundamental changes, point the dependency at a sibling checkout in a project's `fun.ini` and run `fun install`:
+
+```ini
+fundamental = git+file://../fundamental@<ref>
+```
+
+`vendor/fundamental/VERSION` records the resolved lowercase commit. The chosen `<ref>` must resolve in the sibling `../fundamental` repository and be compatible with the CLI sources. The smoke tests support the same flow with `FUN_SMOKE_LOCAL_FUNDAMENTAL=<ref>` using a sibling `../fundamental` checkout. Wiring a job in the fundamental repository's workflow to invoke this local smoke mode is a documented follow-up outside this repository.
 
 ## Adding Commands
 
@@ -188,17 +202,17 @@ fundamental-cli/
 │   ├── cli/            # CLI runtime
 │   ├── commands/       # Command implementations (cmd_<name>.c/.h)
 │   ├── build/          # Build subsystem
-│   ├── fun/            # CLI-local helpers and vendoring
 │   ├── package/        # fun.ini manifest and dependency management
 │   ├── test/           # Test discovery and runner
 │   └── tokenizer/      # C source tokenizer
 ├── arch/               # Platform-specific implementations
 ├── include/            # Public headers
 ├── vendor/
-│   └── fundamental/    # Vendored fundamental library
+│   └── fundamental/    # Installed dependency (gitignored; populated by fun install)
 ├── docs/
 │   └── release.md      # Release runbook
-├── fun.ini             # Package manifest and version source
+├── fun.ini             # Flat manifest, version source, pinned dependencies
+├── bootstrap-fun.sh/.ps1 # Bootstrap released fun and install dependencies
 ├── build-windows-amd64.bat
 ├── build-linux-amd64.sh
 ├── smoke-test-*.bat/sh # End-to-end smoke tests

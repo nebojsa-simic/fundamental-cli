@@ -11,7 +11,7 @@ The repository SHALL define `*.sh text eol=lf` in a root `.gitattributes` so tra
 
 #### Scenario: Fresh Windows clone checks out shell scripts with LF
 - **WHEN** the repository is freshly cloned on Windows with `core.autocrlf=true`
-- **THEN** `vendor-fundamental.sh` and every other tracked `.sh` file in the worktree contain LF-only line endings
+- **THEN** `bootstrap-fun.sh` and every other tracked `.sh` file in the worktree contain LF-only line endings
 
 #### Scenario: Renormalization records the policy in the index
 - **WHEN** tracked files are renormalized after adding `.gitattributes` and the change is committed

@@ -2,6 +2,7 @@
 #include "platform.h"
 
 #include "build/generator.h"
+#include "commands/cmd_build.h"
 #include "commands/cmd_init.h"
 #include "config/cliParser.h"
 #include "config/configInternal.h"
@@ -22,6 +23,13 @@ static int g_group_failures = 0;
 static char g_base_cwd[2048];
 static char g_join_tmp[32768];
 static char g_manifest_buffer[32768];
+static char g_script_read_buffer[32768];
+static int g_init_chmod_failure_mode = 0;
+static int g_init_chmod_cleanup_calls = 0;
+static int g_init_chmod_cleanup_mode = -1;
+static int g_build_override = 0;
+static int g_build_capture_enabled = 0;
+static BuildExecutionResult g_build_override_value;
 
 void fun_manifest_test_between_passes(void)
 {
@@ -213,6 +221,26 @@ static void test_read_text(const char *path, char *out, size_t cap,
 		out[*out_size] = '\0';
 }
 
+static void test_expect_file_contains(const char *path, const char *needle,
+									  const char *label)
+{
+	size_t size = 0;
+	test_read_text(path, g_script_read_buffer, sizeof(g_script_read_buffer),
+				   &size);
+	test_check(size > 0 && test_contains(g_script_read_buffer, needle), label,
+			   needle);
+}
+
+static void test_expect_file_not_contains(const char *path, const char *needle,
+										  const char *label)
+{
+	size_t size = 0;
+	test_read_text(path, g_script_read_buffer, sizeof(g_script_read_buffer),
+				   &size);
+	test_check(size > 0 && !test_contains(g_script_read_buffer, needle), label,
+			   needle);
+}
+
 /* ---------------------------------------------------------------------
  * Capture sink and fake installer
  * --------------------------------------------------------------------- */
@@ -282,6 +310,34 @@ static void test_capture_err(const char *line, void *context)
 	if (env->err.count < MAX_CAPTURE_LINES)
 		test_copy_text(env->err.lines[env->err.count], MAX_CAPTURE_LINE, line);
 	env->err.count++;
+}
+
+int fun_init_test_chmod_failure_mode(void)
+{
+	return g_init_chmod_failure_mode;
+}
+
+void fun_init_test_chmod_cleaned(int mode)
+{
+	g_init_chmod_cleanup_calls++;
+	g_init_chmod_cleanup_mode = mode;
+}
+
+int fun_build_test_execution_result(BuildExecutionResult *out)
+{
+	if (!g_build_override)
+		return 0;
+	*out = g_build_override_value;
+	out->error_message = (String) "";
+	return 1;
+}
+
+int fun_build_test_capture_failure_line(const char *line)
+{
+	if (!g_build_capture_enabled)
+		return 0;
+	test_capture_out(line, &g);
+	return 1;
 }
 
 static void env_reset_fake(void)
@@ -393,6 +449,21 @@ test_fake_install(const FunDepSpec *spec, const char *name, const char *vendor,
 			test_join_path(path, sizeof(path), directory, "payload.txt");
 			test_write_text(path, rule->payload);
 		}
+		if (spec->transport == FUN_DEP_SPEC_TRANSPORT_GITHUB_RELEASE &&
+			rule->tag[0] != '\0') {
+			test_join_path(path, sizeof(path), directory, "VERSION");
+			char version_text[300];
+			test_copy_text(version_text, sizeof(version_text), rule->tag);
+			test_append_text(version_text, sizeof(version_text), "\n");
+			test_write_text(path, version_text);
+		} else if (spec->transport == FUN_DEP_SPEC_TRANSPORT_GIT &&
+				   rule->commit[0] != '\0') {
+			test_join_path(path, sizeof(path), directory, "VERSION");
+			char version_text[300];
+			test_copy_text(version_text, sizeof(version_text), rule->commit);
+			test_append_text(version_text, sizeof(version_text), "\n");
+			test_write_text(path, version_text);
+		}
 	}
 	test_copy_text(outcome.pin.resolved_tag, sizeof(outcome.pin.resolved_tag),
 				   rule->tag);
@@ -431,6 +502,11 @@ static void env_begin(void)
 	env_end();
 	g.out.count = 0;
 	g.err.count = 0;
+	g_init_chmod_failure_mode = 0;
+	g_init_chmod_cleanup_calls = 0;
+	g_init_chmod_cleanup_mode = -1;
+	g_build_override = 0;
+	g_build_capture_enabled = 0;
 	env_reset_fake();
 	test_check(test_platform_prepare_work() == TEST_STATUS_OK,
 			   "prepare scratch work dir", "prepare_work failed");
@@ -1708,6 +1784,11 @@ static void test_install_multi_and_identity(void)
 						  "install gl marker canonical");
 	test_expect_file_text("work/vendor/fl/.fun-installed", "file://work/flsrc",
 						  "install fl marker canonical");
+	test_expect_file_text("work/vendor/gh/VERSION", "v1.0.0\n",
+						  "install github VERSION");
+	test_expect_file_text("work/vendor/gl/VERSION", COMMIT_NEW "\n",
+						  "install git VERSION");
+	test_expect_absent("work/vendor/fl/VERSION", "install file omits VERSION");
 	test_check(g.call_count == 3 && test_streq(g.call_names[0], "gh") &&
 				   test_streq(g.call_names[1], "gl") &&
 				   test_streq(g.call_names[2], "fl"),
@@ -2458,6 +2539,8 @@ static void test_update_no_args(void)
 						  "update advancement marker");
 	test_expect_file_text("work/vendor/gh/payload.txt", "new",
 						  "update advancement installed new tree");
+	test_expect_file_text("work/vendor/gh/VERSION", "v0.4.0\n",
+						  "update advancement writes VERSION");
 	test_check(g.call_count == 1 &&
 				   test_streq(g.call_specs[0], "github://owner/repo"),
 			   "update installs newest release without old ref/digest", "");
@@ -2505,6 +2588,10 @@ static void test_update_no_args(void)
 								 "update skips git");
 	test_expect_capture_contains(&g.out, "Skipped fl (file)",
 								 "update skips file");
+	test_expect_file_text("work/vendor/first/VERSION", "v2\n",
+						  "update mixed first VERSION");
+	test_expect_file_text("work/vendor/second/VERSION", "v2\n",
+						  "update mixed second VERSION");
 	test_check(g.call_count == 2, "update calls only GitHub deps", "");
 	env_end();
 
@@ -3152,6 +3239,8 @@ static void test_init_project_helper(void)
 						  "init_project installs src tree");
 	test_expect_file_text("vendor/fundamental/.fun-installed", INIT_PINNED,
 						  "init_project marker matches pinned fundamental");
+	test_expect_file_text("vendor/fundamental/VERSION", "v0.3.1\n",
+						  "init_project writes fundamental VERSION");
 	test_init_helper_end();
 
 	/* Existing legacy manifest replaced only on success. */
@@ -3328,6 +3417,8 @@ static void test_init_project_helper(void)
 						  "init then update manifest advanced");
 	test_expect_file_text("vendor/fundamental/.fun-installed", new_pinned,
 						  "init then update marker advanced");
+	test_expect_file_text("vendor/fundamental/VERSION", "v0.4.0\n",
+						  "init then update VERSION advanced");
 	test_init_helper_end();
 }
 
@@ -3377,6 +3468,9 @@ static void test_cmd_init_direct(void)
 	g.def.fundamental_tree = 1;
 	int result = cmd_init_execute_with_config(&g.config, g.ops);
 	test_check(result == 0, "cmd_init direct success exit 0", "");
+	test_check(g_init_chmod_cleanup_calls == 1 &&
+				   g_init_chmod_cleanup_mode == 0,
+			   "cmd_init chmod success cleans process state", "");
 	test_restore_base_cwd();
 	test_expect_capture_contains(&g.out, "Installed fundamental v0.3.1",
 								 "cmd_init stdout installed line");
@@ -3406,9 +3500,161 @@ static void test_cmd_init_direct(void)
 					   "cmd_init scaffolds README in cwd");
 	test_expect_exists("work/cwd/.opencode/skills/fundamental-expert/SKILL.md",
 					   "cmd_init scaffolds skill in cwd");
+	test_expect_capture_contains(&g.out,
+								 ".\\build\\my-project-windows-amd64.exe",
+								 "cmd_init next steps windows path");
+	test_expect_capture_contains(&g.out, "./build/my-project-linux-amd64",
+								 "cmd_init next steps linux path");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "setlocal DisableDelayedExpansion",
+							  "scaffold windows disables delayed expansion");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "set \"FUN_VERSION=%%B\"",
+							  "scaffold windows captures raw version value");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		"set /p \"FUN_FUNDAMENTAL_VERSION=\" < "
+		"\"vendor\\fundamental\\VERSION\"",
+		"scaffold windows captures raw fundamental version line");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "call :sanitize_version FUN_VERSION",
+							  "scaffold windows sanitizes fun version");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "call :sanitize_version FUN_FUNDAMENTAL_VERSION",
+							  "scaffold windows sanitizes fundamental version");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		":sanitize_version\r\nsetlocal EnableDelayedExpansion",
+		"scaffold windows sanitizer localizes delayed expansion");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		"set \"FUN_VERSION_ALLOWED=ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		"abcdefghijklmnopqrstuvwxyz0123456789._+/-\"",
+		"scaffold windows version allowlist");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  ":sanitize_version",
+							  "scaffold windows sanitizer subroutine");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  ":sv_trim_leading",
+							  "scaffold windows trims surrounding whitespace");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat", ":sv_invalid",
+							  "scaffold windows invalid version fallback");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		"gcc --std=c17 -Os -nostdlib -fno-builtin -fno-exceptions "
+		"-fno-unwind-tables -e mainCRTStartup -mconsole",
+		"scaffold windows link flags");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "-DFUN_VERSION_STRING=\\\"%FUN_VERSION%\\\"",
+							  "scaffold windows version define");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		"-DFUN_FUNDAMENTAL_VERSION_STRING=\\\"%FUN_FUNDAMENTAL_VERSION%\\\"",
+		"scaffold windows fundamental version define");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "src/commands/cmd_version.c",
+							  "scaffold windows compiles cmd_version");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "src/commands/cmd_help.c",
+							  "scaffold windows compiles cmd_help");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "vendor/fundamental/src/console/console.c",
+							  "scaffold windows fundamental console source");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		"vendor/fundamental/arch/startup/windows-amd64/windows.c",
+		"scaffold windows startup source");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "vendor/fundamental/arch/math/avx2/vector.c",
+							  "scaffold windows avx2 source");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "vendor/fundamental/arch/math/avx512/vector.c",
+							  "scaffold windows avx512 source");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "build/math_vendor_fundamental_avx2_vector.o",
+							  "scaffold windows avx2 object");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "build/math_vendor_fundamental_avx512_vector.o",
+							  "scaffold windows avx512 object");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "-lkernel32 -lws2_32 -ladvapi32 -lgcc -o "
+							  "build/my-project-windows-amd64.exe",
+							  "scaffold windows link libs and output");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "if errorlevel 1 exit /b 1",
+							  "scaffold windows fail-fast checks");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		"ECHO Build complete: build/my-project-windows-amd64.exe",
+		"scaffold windows completion line");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh", "#!/bin/bash",
+							  "scaffold linux shebang");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh", "set -e",
+							  "scaffold linux set -e");
+	test_expect_file_contains(
+		"work/cwd/build-linux-amd64.sh",
+		"case \"$FUN_VERSION\" in ''|*[!A-Za-z0-9._+/-]*) "
+		"FUN_VERSION=\"unknown\" ;; esac",
+		"scaffold linux sanitizes fun version");
+	test_expect_file_contains(
+		"work/cwd/build-linux-amd64.sh",
+		"case \"$FUN_FUNDAMENTAL_VERSION\" in ''|*[!A-Za-z0-9._+/-]*) "
+		"FUN_FUNDAMENTAL_VERSION=\"unknown\" ;; esac",
+		"scaffold linux sanitizes fundamental version");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh",
+							  "if [ \"${#FUN_VERSION}\" -gt 255 ]; then",
+							  "scaffold linux fun version length bound");
+	test_expect_file_contains(
+		"work/cwd/build-linux-amd64.sh",
+		"if [ \"${#FUN_FUNDAMENTAL_VERSION}\" -gt 255 ]; then",
+		"scaffold linux fundamental version length bound");
+	test_expect_file_contains(
+		"work/cwd/build-linux-amd64.sh",
+		"gcc --std=c17 -Os -nostdlib -ffreestanding -fno-builtin "
+		"-fno-exceptions -fno-unwind-tables",
+		"scaffold linux freestanding flags");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh",
+							  "-DFUN_VERSION_STRING=\\\"$FUN_VERSION\\\"",
+							  "scaffold linux version define");
+	test_expect_file_contains(
+		"work/cwd/build-linux-amd64.sh",
+		"-DFUN_FUNDAMENTAL_VERSION_STRING=\\\"$FUN_FUNDAMENTAL_VERSION\\\"",
+		"scaffold linux fundamental version define");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh",
+							  "src/commands/cmd_version.c",
+							  "scaffold linux compiles cmd_version");
+	test_expect_file_contains(
+		"work/cwd/build-linux-amd64.sh",
+		"vendor/fundamental/arch/startup/linux-amd64/linux.c",
+		"scaffold linux startup source");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh",
+							  "vendor/fundamental/src/console/console.c",
+							  "scaffold linux fundamental console source");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh",
+							  "vendor/fundamental/arch/math/avx512/vector.c",
+							  "scaffold linux avx512 source");
+	test_expect_file_contains("work/cwd/build-linux-amd64.sh",
+							  "-o build/my-project-linux-amd64",
+							  "scaffold linux output path");
+	test_expect_file_contains(
+		"work/cwd/build-linux-amd64.sh",
+		"echo Build complete: build/my-project-linux-amd64",
+		"scaffold linux completion line");
+	test_expect_file_not_contains("work/cwd/build-windows-amd64.bat",
+								  "build/app-",
+								  "scaffold windows no stale app name");
+	test_expect_file_not_contains("work/cwd/build-linux-amd64.sh", "build/app-",
+								  "scaffold linux no stale app name");
+	int linux_executable = 0;
+	TestStatus exec_status = test_platform_is_executable(
+		"work/cwd/build-linux-amd64.sh", &linux_executable);
+	test_check(exec_status == TEST_STATUS_OK && linux_executable,
+			   "cmd_init linux scaffold script executable", "");
 	test_expect_file_text("work/cwd/vendor/fundamental/.fun-installed",
 						  INIT_PINNED,
 						  "cmd_init marker matches pinned fundamental");
+	test_expect_file_text("work/cwd/vendor/fundamental/VERSION", "v0.3.1\n",
+						  "cmd_init writes fundamental VERSION");
 	test_expect_file_text("work/cwd/vendor/fundamental/src/s.c", "src\n",
 						  "cmd_init installs filtered fundamental tree");
 	env_end();
@@ -3520,6 +3766,121 @@ static void test_cmd_init_failures(void)
 			env_end();
 		}
 	}
+}
+
+static void test_cmd_init_chmod_failures(void)
+{
+	for (int mode = 1; mode <= 2; mode++) {
+		for (int with_sentinel = 0; with_sentinel < 2; with_sentinel++) {
+			test_restore_base_cwd();
+			env_begin();
+			test_check(test_platform_make_dirs("work/exe") == TEST_STATUS_OK,
+					   "create chmod failure exe dir", "");
+			test_check(test_platform_make_dirs("work/cwd") == TEST_STATUS_OK,
+					   "create chmod failure cwd dir", "");
+			if (with_sentinel)
+				test_write_text("work/exe/fun.ini", "SENTINEL\n");
+			env_init_config("work/exe", 0, NULL);
+			test_check(test_platform_set_cwd("work/cwd") == TEST_STATUS_OK,
+					   "enter chmod failure cwd", "");
+			env_set_vendor("vendor");
+			g_init_chmod_failure_mode = mode;
+			g_init_chmod_cleanup_calls = 0;
+			g_init_chmod_cleanup_mode = -1;
+			int result = cmd_init_execute_with_config(&g.config, g.ops);
+			test_restore_base_cwd();
+			test_check(result == 1, "cmd_init chmod failure exit 1", "");
+			test_check(g_init_chmod_cleanup_calls == 1 &&
+						   g_init_chmod_cleanup_mode == mode,
+					   mode == 1 ?
+						   "cmd_init chmod spawn failure cleans process state" :
+						   "cmd_init chmod non-zero exit cleans process state",
+					   "process cleanup seam not called with injected mode");
+			test_expect_capture(
+				&g.err, 0,
+				"Error: failed to make build-linux-amd64.sh executable",
+				"cmd_init chmod failure stderr");
+			test_expect_capture_absent(&g.out, "Installed fundamental",
+									   "cmd_init chmod failure no installed");
+			test_expect_capture_absent(&g.out,
+									   "Project initialized successfully",
+									   "cmd_init chmod failure no banner");
+			test_expect_capture_absent(
+				&g.out, "Next steps:", "cmd_init chmod failure no next steps");
+			test_check(g.call_count == 0, "cmd_init chmod failure no installer",
+					   "");
+			test_expect_absent("work/cwd/vendor",
+							   "cmd_init chmod failure creates no vendor");
+			if (with_sentinel)
+				test_expect_file_text(
+					"work/exe/fun.ini", "SENTINEL\n",
+					"cmd_init chmod failure sentinel identical");
+			else
+				test_expect_absent(
+					"work/exe/fun.ini",
+					"cmd_init chmod failure creates no manifest");
+			env_end();
+		}
+	}
+}
+
+static void test_cmd_build_failure_reporting(void)
+{
+	test_restore_base_cwd();
+	env_begin();
+	test_check(test_platform_make_dirs("work/cwd/src") == TEST_STATUS_OK,
+			   "create build failure project dir", "");
+	test_write_text("work/cwd/src/main.c",
+					"int mainCRTStartup(void){return 0;}\n"
+					"void _start(void){}\n");
+	test_write_text("work/cwd/fun.ini", "name = my-project\n"
+										"version = 0.1.0\n"
+										"description = My fundamental CLI app\n"
+										"entry = src/main.c\n"
+										"output = app.exe\n"
+										"standard = -nostdlib\n"
+										"flags = -fno-builtin -fno-exceptions\n"
+										"cpu = avx512\n\n"
+										"; dependencies\n");
+	test_check(test_platform_set_cwd("work/cwd") == TEST_STATUS_OK,
+			   "enter build failure project", "");
+	g_build_capture_enabled = 1;
+	const int expected_codes[2] = { 7, 42 };
+	for (int i = 0; i < 2; i++) {
+		int code = expected_codes[i];
+		g.out.count = 0;
+		g_build_override = 1;
+		g_build_override_value.status = BUILD_EXEC_FAILED;
+		g_build_override_value.exit_code = code;
+		g_build_override_value.error_message = (String) "";
+		int result = cmd_build_execute(0, NULL);
+		test_check(result == code, "cmd_build failure returns exact code", "");
+		char expected[64];
+		test_copy_text(expected, sizeof(expected),
+					   "Build failed with exit code: ");
+		char number[32];
+		test_uint_to_text((unsigned int)code, number);
+		test_append_text(expected, sizeof(expected), number);
+		test_expect_capture(&g.out, 0, expected,
+							"cmd_build failure exact message");
+		test_expect_capture_count(&g.out, 1,
+								  "cmd_build failure single message line");
+		test_expect_capture_absent(&g.out, "{code}",
+								   "cmd_build failure no literal placeholder");
+	}
+	g.out.count = 0;
+	g_build_override = 1;
+	g_build_override_value.status = BUILD_EXEC_SUCCESS;
+	g_build_override_value.exit_code = 0;
+	g_build_override_value.error_message = (String) "";
+	int success = cmd_build_execute(0, NULL);
+	test_check(success == 0, "cmd_build success returns 0", "");
+	test_expect_capture_count(&g.out, 0,
+							  "cmd_build success prints no failure message");
+	g_build_override = 0;
+	g_build_capture_enabled = 0;
+	test_restore_base_cwd();
+	env_end();
 }
 
 static void test_cmd_init_write_failures(void)
@@ -3635,7 +3996,9 @@ int test_main(void)
 	test_init_project_unresolved_config();
 	test_cmd_init_direct();
 	test_cmd_init_failures();
+	test_cmd_init_chmod_failures();
 	test_cmd_init_write_failures();
+	test_cmd_build_failure_reporting();
 	test_restore_base_cwd();
 	test_check(test_platform_cleanup_work() == TEST_STATUS_OK,
 			   "cleanup work dir", "cleanup failed");

@@ -2346,8 +2346,31 @@ static void test_installer_validation(void)
 	test_expect_kind("vendor", TEST_PATH_DIRECTORY, "installer creates vendor");
 	test_expect_file_text("vendor/dep-basic/a.txt", "shared",
 						  "installed file content");
+	test_expect_kind("vendor/dep-basic/VERSION", TEST_PATH_MISSING,
+					 "file install synthesizes no VERSION");
 	test_expect_no_fun_entries("vendor", "basic install no staging leftovers");
 	test_expect_manifest_unchanged("install success preserves manifest");
+
+	/* Source VERSION is copied, and whole-tree replacement removes stale
+	 * VERSION when the new source has none. */
+	test_check(test_platform_make_dirs("withver") == TEST_STATUS_OK,
+			   "withver source mkdir", "failed");
+	test_check(test_platform_write_file("withver/VERSION", "srcver\n", 7) ==
+				   TEST_STATUS_OK,
+			   "withver source VERSION write", "failed");
+	test_check(test_platform_write_file("withver/a.txt", "withver", 7) ==
+				   TEST_STATUS_OK,
+			   "withver source file write", "failed");
+	test_expect_install("file://withver", "dep-withver", FUN_PACKAGE_COPY_OK,
+						"source VERSION install");
+	test_expect_file_text("vendor/dep-withver/VERSION", "srcver\n",
+						  "source VERSION bytes copied");
+	test_expect_install("file://shared", "dep-withver", FUN_PACKAGE_COPY_OK,
+						"replace source-VERSION install");
+	test_expect_kind("vendor/dep-withver/VERSION", TEST_PATH_MISSING,
+					 "file replacement removes stale VERSION");
+	test_expect_file_text("vendor/dep-withver/a.txt", "shared",
+						  "file replacement copied new source");
 
 	/* Absolute file spec. */
 	char abs_shared[2048];

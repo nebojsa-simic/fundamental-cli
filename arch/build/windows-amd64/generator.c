@@ -60,8 +60,7 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 			!build_append(&ptr, scan_result.isa_sources[i].path, buf_end) ||
 			!build_append(&ptr, " -o ", buf_end) ||
 			!build_append(&ptr, scan_result.isa_sources[i].obj, buf_end) ||
-			!build_append(&ptr, "\r\nif errorlevel 1 exit /b 1\r\n",
-						  buf_end))
+			!build_append(&ptr, "\r\nif errorlevel 1 exit /b 1\r\n", buf_end))
 			return build_generation_error("Generated build script too large");
 	}
 
@@ -82,8 +81,7 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 			return build_generation_error("Generated build script too large");
 	}
 
-	if (!build_append(&ptr,
-					  "-lkernel32 -lws2_32 -ladvapi32 -lgcc -o build/",
+	if (!build_append(&ptr, "-lkernel32 -lws2_32 -ladvapi32 -lgcc -o build/",
 					  buf_end) ||
 		!build_append(&ptr, name, buf_end) ||
 		!build_append(&ptr,
@@ -96,7 +94,69 @@ BuildGenerationResult build_generate_for_platform(SourceScanResult scan_result)
 					  buf_end) ||
 		!build_append(&ptr, "ECHO Build complete: build/", buf_end) ||
 		!build_append(&ptr, name, buf_end) ||
-		!build_append(&ptr, "-windows-amd64.exe\r\n", buf_end))
+		!build_append(
+			&ptr,
+			"-windows-amd64.exe\r\n"
+			"exit /b 0\r\n"
+			"\r\n"
+			":sanitize_version\r\n"
+			"setlocal EnableDelayedExpansion\r\n"
+			"if not defined %1 goto :sv_invalid\r\n"
+			"set \"SV_QUOTE=\"\"\r\n"
+			":sv_trim_leading\r\n"
+			"if not defined %1 goto :sv_invalid\r\n"
+			"set \"SV_FIRST=!%1:~0,1!\"\r\n"
+			"if \"!SV_FIRST!\"==\" \" (\r\n"
+			"    set \"%1=!%1:~1!\"\r\n"
+			"    goto :sv_trim_leading\r\n"
+			")\r\n"
+			"if \"!SV_FIRST!\"==\"\t\" (\r\n"
+			"    set \"%1=!%1:~1!\"\r\n"
+			"    goto :sv_trim_leading\r\n"
+			")\r\n"
+			":sv_trim_trailing\r\n"
+			"if not defined %1 goto :sv_invalid\r\n"
+			"set \"SV_LAST=!%1:~-1!\"\r\n"
+			"if \"!SV_LAST!\"==\" \" (\r\n"
+			"    set \"%1=!%1:~0,-1!\"\r\n"
+			"    goto :sv_trim_trailing\r\n"
+			")\r\n"
+			"if \"!SV_LAST!\"==\"\t\" (\r\n"
+			"    set \"%1=!%1:~0,-1!\"\r\n"
+			"    goto :sv_trim_trailing\r\n"
+			")\r\n"
+			"if \"!%1:~0,1!\"==\"!SV_QUOTE!\" (\r\n"
+			"    if not \"!%1!\"==\"!SV_QUOTE!\" (\r\n"
+			"        if \"!%1:~-1!\"==\"!SV_QUOTE!\" set \"%1=!%1:~1,-1!\"\r\n"
+			"    )\r\n"
+			")\r\n"
+			"set \"FUN_VERSION_ALLOWED=ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+			"abcdefghijklmnopqrstuvwxyz0123456789._+/-\"\r\n"
+			"set \"SV_VALID=1\"\r\n"
+			"set \"SV_COUNT=0\"\r\n"
+			"set \"SV_CH=\"\r\n"
+			"for /l %%I in (0,1,255) do (\r\n"
+			"    set \"SV_CH=!%1:~%%I,1!\"\r\n"
+			"    if defined SV_CH (\r\n"
+			"        set /a SV_COUNT+=1\r\n"
+			"        set \"SV_CH_OK=0\"\r\n"
+			"        for /l %%J in (0,1,66) do (\r\n"
+			"            if \"!SV_CH!\"==\"!FUN_VERSION_ALLOWED:~%%J,1!\" "
+			"set \"SV_CH_OK=1\"\r\n"
+			"        )\r\n"
+			"        if \"!SV_CH_OK!\"==\"0\" set \"SV_VALID=0\"\r\n"
+			"    )\r\n"
+			")\r\n"
+			"if !SV_COUNT! LSS 1 set \"SV_VALID=0\"\r\n"
+			"if !SV_COUNT! GTR 255 set \"SV_VALID=0\"\r\n"
+			"if \"!SV_VALID!\"==\"0\" set \"%1=unknown\"\r\n"
+			"set \"SV_OUT=!%1!\"\r\n"
+			"endlocal & set \"%1=%SV_OUT%\"\r\n"
+			"exit /b 0\r\n"
+			":sv_invalid\r\n"
+			"endlocal & set \"%1=unknown\"\r\n"
+			"exit /b 0\r\n",
+			buf_end))
 		return build_generation_error("Generated build script too large");
 
 	if (ptr >= buf_end)

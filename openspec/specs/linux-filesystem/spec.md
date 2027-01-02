@@ -7,7 +7,7 @@ Provides the Linux x86_64 platform support for filesystem operations in this rep
 ## Requirements
 
 ### Requirement: Linux platform creates files via raw system calls
-The repository's vendored fundamental tree SHALL provide `fun_platform_file_create` for `linux-amd64` using raw kernel syscalls, creating a new file with requested mode `0644` (subject to the process umask) or truncating an existing file, and returning 0 on success or a negative value on failure (including a NULL path or a failed `close` syscall).
+The installed fundamental dependency's Linux x86_64 platform support SHALL provide `fun_platform_file_create` for `linux-amd64` using raw kernel syscalls, creating a new file with requested mode `0644` (subject to the process umask) or truncating an existing file, and returning 0 on success or a negative value on failure (including a NULL path or a failed `close` syscall).
 
 #### Scenario: Create a new file
 - **WHEN** `fun_filesystem_create_file` is called on Linux with a valid path whose parent directory exists and the file does not exist

@@ -5,6 +5,20 @@
 #include "fundamental/console/console.h"
 #include "fundamental/string/string.h"
 
+#ifdef FUN_INI_TEST_SEAMS
+int fun_build_test_execution_result(BuildExecutionResult *out);
+int fun_build_test_capture_failure_line(const char *line);
+#endif
+
+static void build_console_failure_line(const char *line)
+{
+#ifdef FUN_INI_TEST_SEAMS
+	if (fun_build_test_capture_failure_line(line))
+		return;
+#endif
+	fun_console_write_line(line);
+}
+
 /**
  * Check if a flag is present in arguments
  */
@@ -102,6 +116,13 @@ int cmd_build_execute(int argc, const char **argv)
 	}
 
 	exec_result = build_execute_current(verbose);
+#ifdef FUN_INI_TEST_SEAMS
+	{
+		BuildExecutionResult seam_result;
+		if (fun_build_test_execution_result(&seam_result))
+			exec_result = seam_result;
+	}
+#endif
 
 	if (exec_result.status == BUILD_EXEC_SUCCESS) {
 		if (verbose) {
@@ -114,9 +135,9 @@ int cmd_build_execute(int argc, const char **argv)
 			{ .key = (String) "code",
 			  .value = { .intValue = exec_result.exit_code } }
 		};
-		fun_string_template((String) "Build failed with exit code: {code}",
+		fun_string_template((String) "Build failed with exit code: #{code}",
 							params, 1, msg, sizeof(msg));
-		fun_console_write_line(msg);
+		build_console_failure_line(msg);
 		return exec_result.exit_code;
 	} else {
 		fun_console_write("Build error: ");

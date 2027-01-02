@@ -7,15 +7,15 @@ Defines the behavior of the repository's hand-maintained Linux bootstrap build s
 ## Requirements
 
 ### Requirement: Linux bootstrap build covers Windows bootstrap sources
-The root `build-linux-amd64.sh` SHALL compile the same project and vendored fundamental modules as `build-windows-amd64.bat`, substituting `linux-amd64` architecture units and the Linux startup unit for their Windows counterparts and omitting Windows-only flags and link libraries (`-e mainCRTStartup`, `-mconsole`, `-lkernel32`, `-lws2_32`, `-ladvapi32`).
+The root `build-linux-amd64.sh` SHALL compile the same project and installed fundamental modules as `build-windows-amd64.bat`, substituting `linux-amd64` architecture units and the Linux startup unit for their Windows counterparts and omitting Windows-only flags and link libraries (`-e mainCRTStartup`, `-mconsole`, `-lkernel32`, `-lws2_32`, `-ladvapi32`).
 
 #### Scenario: Project sources are built on Linux
 - **WHEN** `build-linux-amd64.sh` runs from the repository root
-- **THEN** it compiles every project source file included by `build-windows-amd64.bat`, including commands, vendor update support, and build subsystem units
+- **THEN** it compiles every project source file included by `build-windows-amd64.bat`, including commands, dependency/package management support, and build subsystem units
 
 #### Scenario: Vendored modules are built on Linux
 - **WHEN** `build-linux-amd64.sh` runs
-- **THEN** it compiles and links the full vendored fundamental module set used by the Windows bootstrap (including archive, compression, crypto, DNS, filesystem, HTTP, signals, stream, and TLS units) from `linux-amd64` architecture files
+- **THEN** it compiles and links the full fundamental module set installed under `vendor/fundamental` and used by the Windows bootstrap (including archive, compression, crypto, DNS, filesystem, HTTP, signals, stream, and TLS units) from `linux-amd64` architecture files
 
 #### Scenario: Linux startup is used
 - **WHEN** `build-linux-amd64.sh` builds the executable

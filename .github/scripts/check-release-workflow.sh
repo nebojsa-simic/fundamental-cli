@@ -496,11 +496,12 @@ expected_build_steps=(
     "Validate release workflow"
     "Verify gcc"
     "Verify strip"
+    "Bootstrap dependencies (Windows)"
+    "Bootstrap dependencies (Linux)"
     "Set fun.ini version"
     "Build (Windows)"
     "Build (Linux)"
     "Save Windows build output"
-    "Provision Windows smoke-test prerequisites"
     "Smoke test (Windows)"
     "Restore Windows build output"
     "Smoke test (Linux)"
@@ -560,6 +561,22 @@ fi
 [ "$checkout" -lt "$validate" ] || fail "checkout must run before workflow validation"
 [ "$validate" -lt "$gcc_step" ] && [ "$validate" -lt "$strip_step" ] || fail "workflow validation must run before toolchain checks"
 
+# Bootstrap dependencies: OS-guarded, after toolchain checks and before version rewrite.
+boot_win="$(must_find_step build 'Bootstrap dependencies (Windows)')"
+boot_linux="$(must_find_step build 'Bootstrap dependencies (Linux)')"
+[ "$(step_value_norm build "$boot_win" if)" = "runner.os == 'Windows'" ] || fail "Windows bootstrap must be guarded to Windows"
+[ "$(step_value_norm build "$boot_win" shell)" = "pwsh" ] || fail "Windows bootstrap must use pwsh"
+[ "$(step_value_norm build "$boot_win" run)" = "pwsh -NoProfile -File bootstrap-fun.ps1" ] || fail "Windows bootstrap must run pwsh -NoProfile -File bootstrap-fun.ps1"
+[ "$(step_value_norm build "$boot_linux" if)" = "runner.os == 'Linux'" ] || fail "Linux bootstrap must be guarded to Linux"
+[ "$(step_value_norm build "$boot_linux" run)" = "bash bootstrap-fun.sh" ] || fail "Linux bootstrap must run bash bootstrap-fun.sh"
+if step_has_key build "$boot_win" uses || step_has_key build "$boot_linux" uses; then
+    fail "bootstrap steps must not use an external action"
+fi
+for boot_idx in "$boot_win" "$boot_linux"; do
+    [ "$gcc_step" -lt "$boot_idx" ] && [ "$strip_step" -lt "$boot_idx" ] \
+        || fail "bootstrap steps must run after toolchain checks"
+done
+
 # Release-entry version rewrite runs before the unchanged build script on both platforms.
 rewrite="$(must_find_step build 'Set fun.ini version')"
 expected_rewrite_run='bash .github/scripts/set-fun-ini-version.sh fun.ini "${{ matrix.version }}"'
@@ -582,28 +599,37 @@ build_linux="$(must_find_step build 'Build (Linux)')"
     && [ "$strip_step" -lt "$build_win" ] && [ "$strip_step" -lt "$build_linux" ] \
     || fail "toolchain checks must run before both builds"
 [ "$validate" -lt "$rewrite" ] && [ "$gcc_step" -lt "$rewrite" ] && [ "$strip_step" -lt "$rewrite" ] \
+    && [ "$boot_win" -lt "$rewrite" ] && [ "$boot_linux" -lt "$rewrite" ] \
     && [ "$rewrite" -lt "$build_win" ] && [ "$rewrite" -lt "$build_linux" ] \
-    || fail "version rewrite must run after toolchain checks and before both builds"
+    || fail "version rewrite must run after toolchain checks and bootstrap and before both builds"
 
-# Windows smoke test: save -> provision -> smoke -> restore, all guarded to Windows.
+# Windows smoke test: save -> smoke -> restore, all guarded to Windows.
 save="$(must_find_step build 'Save Windows build output')"
-provision="$(must_find_step build 'Provision Windows smoke-test prerequisites')"
 smoke_win="$(must_find_step build 'Smoke test (Windows)')"
 restore="$(must_find_step build 'Restore Windows build output')"
 smoke_linux="$(must_find_step build 'Smoke test (Linux)')"
 
-for idx in "$save" "$provision" "$smoke_win" "$restore"; do
+if find_step build 'Provision Windows smoke-test prerequisites' >/dev/null 2>&1; then
+    fail "Windows smoke-test provisioning step must be removed"
+fi
+if grep -qF '../fundamental' "$wf"; then
+    fail "workflow must not provision a sibling ../fundamental directory"
+fi
+if grep -qF 'Copy-Item -Path vendor/fundamental' "$wf"; then
+    fail "workflow must not copy vendor/fundamental for Windows smoke prerequisites"
+fi
+
+for idx in "$save" "$smoke_win" "$restore"; do
     [ "$(step_value_norm build "$idx" if)" = "runner.os == 'Windows'" ] || fail "Windows smoke-test step $idx must be guarded to Windows"
 done
 [ "$(step_value_norm build "$save" shell)" = "pwsh" ] || fail "save step must use pwsh"
-[ "$(step_value_norm build "$save" run)" = 'Copy-Item -Path build/fun-windows-amd64.exe -Destination "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Force' ] || fail "save step must preserve the committed-script binary in RUNNER_TEMP"
-[ "$(step_value_norm build "$provision" shell)" = "pwsh" ] || fail "provision step must use pwsh"
-grep -qF 'Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination fun.exe -Force' "$(step_file build "$provision")" || fail "provision step must copy the saved binary to repo-root fun.exe"
-grep -qF 'Copy-Item -Path vendor/fundamental -Destination ../fundamental -Recurse' "$(step_file build "$provision")" || fail "provision step must copy vendor/fundamental to sibling ../fundamental"
+expected_save='Copy-Item -Path build/fun-windows-amd64.exe -Destination "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Force; Copy-Item -Path build-windows-amd64.bat -Destination "$env:RUNNER_TEMP/build-windows-amd64.bat" -Force'
+[ "$(step_value_norm build "$save" run)" = "$expected_save" ] || fail "save step must preserve the committed-script binary and tracked build script in RUNNER_TEMP"
 [ "$(step_value_norm build "$smoke_win" run)" = "cmd /c smoke-test-windows-amd64.bat" ] || fail "Windows smoke step must run the committed smoke test unchanged"
 [ "$(step_value_norm build "$restore" shell)" = "pwsh" ] || fail "restore step must use pwsh"
-[ "$(step_value_norm build "$restore" run)" = 'Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination build/fun-windows-amd64.exe -Force' ] || fail "restore step must restore the committed-script binary before upload"
-[ "$build_win" -lt "$save" ] && [ "$save" -lt "$provision" ] && [ "$provision" -lt "$smoke_win" ] && [ "$smoke_win" -lt "$restore" ] || fail "Windows steps must be ordered build -> save -> provision -> smoke -> restore"
+expected_restore='Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination build/fun-windows-amd64.exe -Force; Copy-Item -Path "$env:RUNNER_TEMP/build-windows-amd64.bat" -Destination build-windows-amd64.bat -Force'
+[ "$(step_value_norm build "$restore" run)" = "$expected_restore" ] || fail "restore step must restore the committed-script binary and tracked build script before upload"
+[ "$build_win" -lt "$save" ] && [ "$save" -lt "$smoke_win" ] && [ "$smoke_win" -lt "$restore" ] || fail "Windows steps must be ordered build -> save -> smoke -> restore"
 
 # Linux smoke test runs directly after the Linux build.
 [ "$(step_value_norm build "$smoke_linux" if)" = "runner.os == 'Linux'" ] || fail "Linux smoke step must be guarded to Linux"
@@ -649,13 +675,14 @@ validate_step_keys build 3 "name run"
 validate_step_keys build 4 "name run"
 validate_step_keys build 5 "name if shell run"
 validate_step_keys build 6 "name if run"
-validate_step_keys build 7 "name if run"
-validate_step_keys build 8 "name if shell run"
-validate_step_keys build 9 "name if shell run"
-validate_step_keys build 10 "name if run"
-validate_step_keys build 11 "name if shell run"
-validate_step_keys build 12 "name if run"
-validate_step_keys build 13 "name uses with"
+validate_step_keys build 7 "name if shell run"
+validate_step_keys build 8 "name if run"
+validate_step_keys build 9 "name if run"
+validate_step_keys build 10 "name if shell run"
+validate_step_keys build 11 "name if run"
+validate_step_keys build 12 "name if shell run"
+validate_step_keys build 13 "name if run"
+validate_step_keys build 14 "name uses with"
 
 # ---------------------------------------------------------------------------
 # finalize job

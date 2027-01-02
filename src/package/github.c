@@ -796,6 +796,26 @@ FunPackageGithubError fun_package_install_github_at(
 											 vendor_length, result_error);
 	}
 
+	char version_bytes[FUN_PACKAGE_GITHUB_TAG_MAX_BYTES + 1];
+	const char *version_source = resolved_tag;
+	size_t version_length = resolved_tag_length;
+	if (spec->has_ref != 0 &&
+		github_ref_is_commit(spec->ref, spec->ref_length)) {
+		for (size_t i = 0; i < spec->ref_length; i++)
+			version_bytes[i] = github_ascii_lower(spec->ref[i]);
+		version_bytes[spec->ref_length] = '\0';
+		version_source = version_bytes;
+		version_length = spec->ref_length;
+	}
+	copy_error = fun_package_write_version_file(fs_ops, staging, staging_length,
+												version_source, version_length);
+	if (copy_error != FUN_PACKAGE_COPY_OK) {
+		(void)fs_ops->remove_tree(staging, staging_length);
+		return github_cleanup_created_vendor(fs_ops, vendor_created, vendor,
+											 vendor_length,
+											 FUN_PACKAGE_GITHUB_ERR_IO);
+	}
+
 	FunPackageEntryKind revalidation = FUN_PACKAGE_ENTRY_MISSING;
 	copy_error = fun_package_entry_kind(fs_ops, destination, destination_length,
 										&revalidation);

@@ -1,6 +1,20 @@
 @echo off
 setlocal
 
+if not exist "%~dp0vendor\fundamental" goto :bootstrap
+if not exist "%~dp0fun.exe" goto :bootstrap
+goto :after_bootstrap
+
+:bootstrap
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bootstrap-fun.ps1"
+if errorlevel 1 exit /b 1
+
+:after_bootstrap
+
+echo Running bootstrap fixture tests...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0.github\scripts\test-bootstrap-fun.ps1"
+IF %ERRORLEVEL% NEQ 0 ( echo FAILED: bootstrap fixture tests & exit /b 1 )
+
 set TESTDIR=test-windows-amd64
 
 if exist %TESTDIR% rmdir /s /q %TESTDIR%

@@ -216,7 +216,7 @@ The installer SHALL extract only entries whose mapped path after stripping the s
 
 #### Scenario: Only dependency directories extracted
 - **WHEN** an archive with top-level folder `repo-1.0/` contains `arch/`, `include/`, `src/`, `docs/`, and `README.md`
-- **THEN** `vendor/<name>` contains only `arch/`, `include/`, and `src/` with the top-level folder stripped and the other entries ignored
+- **THEN** `vendor/<name>` contains only the extracted `arch/`, `include/`, and `src/` trees with the top-level folder stripped, the installer-written `VERSION` file, and no other archive entries
 
 #### Scenario: Symlinks and special entries skipped
 - **WHEN** the archive contains a symlink or other non-regular, non-directory entry under the selected directories

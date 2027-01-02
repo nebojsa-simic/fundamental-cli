@@ -25,7 +25,10 @@ gcc ^
     test.c ^
     platform-windows-amd64.c ^
     ..\..\src\build\config.c ^
+    ..\..\src\build\executor.c ^
     ..\..\src\build\generator.c ^
+    ..\..\src\commands\cmd_build.c ^
+    ..\..\src\commands\cmd_clean.c ^
     ..\..\src\commands\cmd_init.c ^
     ..\..\src\package\copy.c ^
     ..\..\src\package\dependency.c ^
@@ -35,6 +38,7 @@ gcc ^
     ..\..\src\package\marker.c ^
     ..\..\src\package\spec.c ^
     ..\..\arch\package\windows-amd64\copy.c ^
+    ..\..\arch\build\windows-amd64\executor.c ^
     ..\..\arch\build\windows-amd64\generator.c ^
     ..\..\arch\build\windows-amd64\platform.c ^
     ..\..\vendor\fundamental\src\archive\extract.c ^
