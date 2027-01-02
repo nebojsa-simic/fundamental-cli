@@ -831,6 +831,15 @@ FunPackageGitError fun_package_install_git_at(
 								  FUN_PACKAGE_GIT_ERR_IO);
 	}
 
+	copy_error = fun_package_write_version_file(
+		fs_ops, staging, staging_length, resolved_commit,
+		(size_t)FUN_PACKAGE_GIT_COMMIT_MAX_BYTES);
+	if (copy_error != FUN_PACKAGE_COPY_OK) {
+		return git_cleanup_staged(fs_ops, vendor_created, vendor, vendor_length,
+								  staging, staging_length,
+								  FUN_PACKAGE_GIT_ERR_IO);
+	}
+
 	FunPackageEntryKind revalidation = FUN_PACKAGE_ENTRY_MISSING;
 	copy_error = fun_package_entry_kind(fs_ops, destination, destination_length,
 										&revalidation);

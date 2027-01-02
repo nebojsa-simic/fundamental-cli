@@ -913,6 +913,8 @@ static void test_sanity_file_install(void)
 						  "sanity copied include file");
 	test_expect_file_text("vendor/shared/arch/a.c", "arch\n",
 						  "sanity copied arch file");
+	test_expect_absent("vendor/shared/VERSION",
+					   "sanity file install omits VERSION");
 	test_expect_marker("shared", "file://../sanity-source/shared",
 					   "sanity marker bytes");
 	test_expect_no_dot_fun_entries("vendor", "sanity no staging entries");
@@ -1055,6 +1057,28 @@ static void test_mixed_install_and_build(void)
 	test_write_text("work/shared source/shared/include/f.h", "head\n");
 	test_write_text("work/shared source/shared/src/f.c", "src\n");
 	test_git_fixture_create("work/repo with space");
+	char git_commit_out[128];
+	char git_commit_err[128];
+	const char *rev_parse_args[] = {
+		"git", "-C", "work/repo with space", "rev-parse", "v1-light^{commit}",
+		NULL
+	};
+	test_check(test_git_exec(rev_parse_args, git_commit_out,
+							 sizeof(git_commit_out), NULL, git_commit_err,
+							 sizeof(git_commit_err)),
+			   "resolve fixture git commit", git_commit_err);
+	char git_commit[64];
+	size_t git_commit_length = 0;
+	while (git_commit_out[git_commit_length] != '\0' &&
+		   git_commit_out[git_commit_length] != '\n' &&
+		   git_commit_length + 1 < sizeof(git_commit)) {
+		git_commit[git_commit_length] = git_commit_out[git_commit_length];
+		git_commit_length++;
+	}
+	git_commit[git_commit_length] = '\0';
+	char git_version[80];
+	test_copy_text(git_version, sizeof(git_version), git_commit);
+	test_append_text(git_version, sizeof(git_version), "\n");
 	char repo_abs[2048];
 	test_check(test_platform_get_absolute("work/repo with space", repo_abs,
 										  sizeof(repo_abs)) == TEST_STATUS_OK,
@@ -1071,6 +1095,7 @@ static void test_mixed_install_and_build(void)
 	test_copy_text(manifest, sizeof(manifest),
 				   "name = Demo\n"
 				   "ghlib = github://owner/ghlib@v1.0.0\n"
+				   "fundamental = github://owner/fundamental@v0.3.1\n"
 				   "gitlib = ");
 	test_append_text(manifest, sizeof(manifest), git_spec);
 	test_append_text(manifest, sizeof(manifest),
@@ -1091,11 +1116,13 @@ static void test_mixed_install_and_build(void)
 	test_check(rc == 0, "mixed install exits zero", "");
 	test_expect_capture(&g.out, 0, "Installed ghlib",
 						"mixed install ghlib stdout");
-	test_expect_capture(&g.out, 1, "Installed gitlib",
+	test_expect_capture(&g.out, 1, "Installed fundamental",
+						"mixed install fundamental stdout");
+	test_expect_capture(&g.out, 2, "Installed gitlib",
 						"mixed install gitlib stdout");
-	test_expect_capture(&g.out, 2, "Installed filedep",
+	test_expect_capture(&g.out, 3, "Installed filedep",
 						"mixed install filedep stdout");
-	test_expect_capture_count(&g.out, 3, "mixed install stdout count");
+	test_expect_capture_count(&g.out, 4, "mixed install stdout count");
 	test_expect_capture_count(&g.err, 0, "mixed install stderr empty");
 
 	test_file_snapshot_capture("fun.ini", &g_file_after,
@@ -1109,6 +1136,13 @@ static void test_mixed_install_and_build(void)
 						  "mixed ghlib include tree");
 	test_expect_file_text("vendor/ghlib/src/s.c", "src\n",
 						  "mixed ghlib src tree");
+	test_expect_file_text("vendor/ghlib/VERSION", "v1.0.0\n",
+						  "mixed ghlib VERSION");
+	test_expect_file_text("vendor/fundamental/VERSION", "v0.3.1\n",
+						  "mixed fundamental VERSION");
+	test_expect_file_text("vendor/gitlib/VERSION", git_version,
+						  "mixed gitlib VERSION");
+	test_expect_absent("vendor/filedep/VERSION", "mixed filedep omits VERSION");
 	test_expect_file_text("vendor/gitlib/arch/x.c", "arch\n",
 						  "mixed gitlib arch tree");
 	test_expect_file_text("vendor/gitlib/include/h.h", "head\n",
@@ -1125,6 +1159,9 @@ static void test_mixed_install_and_build(void)
 	test_canonical_spec("github://owner/ghlib@v1.0.0", canonical,
 						sizeof(canonical), "mixed ghlib canonical");
 	test_expect_marker("ghlib", canonical, "mixed ghlib marker");
+	test_canonical_spec("github://owner/fundamental@v0.3.1", canonical,
+						sizeof(canonical), "mixed fundamental canonical");
+	test_expect_marker("fundamental", canonical, "mixed fundamental marker");
 	test_canonical_spec(git_spec, canonical, sizeof(canonical),
 						"mixed gitlib canonical");
 	test_expect_marker("gitlib", canonical, "mixed gitlib marker");
@@ -1185,6 +1222,14 @@ static void test_mixed_install_and_build(void)
 			   script);
 	test_check(test_contains(g_script_buffer, "-I vendor/ghlib/include"),
 			   "mixed script includes ghlib path", g_script_buffer);
+	test_check(test_contains(g_script_buffer, "-I vendor/fundamental/include"),
+			   "mixed script includes fundamental path", g_script_buffer);
+	test_check(test_contains(g_script_buffer, "vendor/fundamental/src/s.c"),
+			   "mixed script compiles fundamental source", g_script_buffer);
+	test_check(test_contains(g_script_buffer, "vendor/fundamental/VERSION") ||
+				   test_contains(g_script_buffer,
+								 "vendor\\fundamental\\VERSION"),
+			   "mixed script reads fundamental VERSION", g_script_buffer);
 	test_check(test_contains(g_script_buffer, "-I vendor/gitlib/include"),
 			   "mixed script includes gitlib path", g_script_buffer);
 	test_check(test_contains(g_script_buffer, "-I vendor/filedep/include"),
@@ -1269,6 +1314,8 @@ static void test_github_only_no_git(void)
 						  "no-git ghlib include tree");
 	test_expect_file_text("vendor/ghlib/src/s.c", "src\n",
 						  "no-git ghlib src tree");
+	test_expect_file_text("vendor/ghlib/VERSION", "v1.0.0\n",
+						  "no-git ghlib VERSION");
 	char canonical[2048];
 	test_canonical_spec("github://owner/ghlib@v1.0.0", canonical,
 						sizeof(canonical), "no-git ghlib canonical");

@@ -260,6 +260,20 @@ static void test_expect_file_equals(const char *path, const char *expected,
 			   "file content differs");
 }
 
+static void test_expect_version_file(const char *path, const char *version,
+									 size_t version_length, const char *label)
+{
+	char expected[256];
+	for (size_t i = 0; i < version_length; i++)
+		expected[i] = version[i];
+	expected[version_length] = '\n';
+	int equal = 0;
+	TestStatus status = test_platform_file_equals_bytes(
+		path, expected, version_length + 1, &equal);
+	test_check(status == TEST_STATUS_OK && equal, label,
+			   "VERSION content differs");
+}
+
 static void test_expect_kind(const char *path, TestPathKind expected,
 							 const char *label)
 {
@@ -1046,6 +1060,8 @@ static void test_github_transport_and_references(void)
 		"explicit tag archive endpoint", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, "v0.2.0"),
 			   "explicit tag reported", result.resolved_tag);
+	test_expect_version_file("vendor/fundamental/VERSION", "v0.2.0", 6,
+							 "explicit tag writes VERSION");
 	test_expect_archive_digest(
 		&result, digest_hex, "success without supplied digest reports digest");
 
@@ -1068,6 +1084,8 @@ static void test_github_transport_and_references(void)
 			   "latest archive uses resolved tag", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, "v0.2.0"),
 			   "latest resolved tag reported", result.resolved_tag);
+	test_expect_version_file("vendor/dep/VERSION", "v0.2.0", 6,
+							 "absent ref writes resolved tag VERSION");
 	test_expect_archive_digest(&result, digest_hex,
 							   "latest resolution reports archive digest");
 
@@ -1086,6 +1104,8 @@ static void test_github_transport_and_references(void)
 			   "@latest metadata endpoint", g_fake.metadata_path);
 	test_check(test_streq(result.resolved_tag, "v0.2.0"),
 			   "@latest resolved tag reported", result.resolved_tag);
+	test_expect_version_file("vendor/dep/VERSION", "v0.2.0", 6,
+							 "latest ref writes resolved tag VERSION");
 
 	/* Tag with slash preserved. */
 	test_parse_github_spec("github://owner/repo@release/1.2", &spec,
@@ -1099,6 +1119,8 @@ static void test_github_transport_and_references(void)
 			   "slash tag path preserved", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, "release/1.2"),
 			   "slash tag reported", result.resolved_tag);
+	test_expect_version_file("vendor/dep/VERSION", "release/1.2", 11,
+							 "slash tag writes VERSION");
 
 	/* Commit hash: uppercase normalized in path, no metadata, empty tag. */
 	const char *upper_commit = "CF640C350E5692DDD0B244B204B7D1D5FF850ED1";
@@ -1119,6 +1141,8 @@ static void test_github_transport_and_references(void)
 			   "commit path normalized lowercase", g_fake.archive_path);
 	test_check(result.resolved_tag[0] == '\0', "commit resolved tag empty",
 			   result.resolved_tag);
+	test_expect_version_file("vendor/dep/VERSION", lower_commit, 40,
+							 "commit writes lowercase commit VERSION");
 	test_expect_archive_digest(&result, digest_hex,
 							   "commit archive reports empty tag and digest");
 	test_copy(commit_spec_text, "github://owner/repo@");
@@ -1168,6 +1192,8 @@ static void test_github_transport_and_references(void)
 			   "255-byte ref archive path", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, ref255), "255-byte ref reported",
 			   result.resolved_tag);
+	test_expect_version_file("vendor/refbound/VERSION", ref255, 255,
+							 "255-byte tag writes exact 256-byte VERSION");
 
 	/* 255-byte owner and repo boundary accepted. */
 	char owner255[256];
@@ -1207,6 +1233,9 @@ static void test_github_transport_and_references(void)
 			   "reserved tag bytes encoded", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, reserved_tag),
 			   "reserved tag reported unencoded", result.resolved_tag);
+	test_expect_version_file("vendor/dep/VERSION", reserved_tag,
+							 test_strlen(reserved_tag),
+							 "reserved tag bytes written verbatim to VERSION");
 	const char *utf8_tag = "caf\xC3\xA9/v1";
 	test_direct_github_spec(&spec, "github://owner/repo", 1, utf8_tag,
 							test_strlen(utf8_tag), 0, NULL);
@@ -1219,6 +1248,9 @@ static void test_github_transport_and_references(void)
 			   "UTF-8 tag bytes percent-encoded", g_fake.archive_path);
 	test_check(test_streq(result.resolved_tag, utf8_tag),
 			   "UTF-8 tag reported unencoded", result.resolved_tag);
+	test_expect_version_file("vendor/dep/VERSION", utf8_tag,
+							 test_strlen(utf8_tag),
+							 "UTF-8 tag bytes written verbatim to VERSION");
 
 	/* Metadata failures: status, query, missing, wrong type, empty, long,
 	 * raw escape, invalid reference. */
@@ -1609,6 +1641,18 @@ static FunPackageCopyError test_rename_path(const char *from,
 												  to_length);
 }
 
+static FunPackageCopyError test_fail_write_marker(const char *path,
+												  size_t path_length,
+												  const char *bytes,
+												  size_t bytes_length)
+{
+	(void)path;
+	(void)path_length;
+	(void)bytes;
+	(void)bytes_length;
+	return FUN_PACKAGE_COPY_ERR_IO;
+}
+
 static void test_github_extraction_and_staging(void)
 {
 	test_group_begin();
@@ -1628,6 +1672,8 @@ static void test_github_extraction_and_staging(void)
 	test_check(test_streq(result.resolved_tag, "v1.0.0"),
 			   "success reports resolved tag", result.resolved_tag);
 	test_expect_file_equals("vendor/dep/src/s.c", "src", "source extracted");
+	test_expect_version_file("vendor/dep/VERSION", "v1.0.0", 6,
+							 "new destination writes tag VERSION");
 	test_expect_kind("vendor/dep/src/link", TEST_PATH_MISSING,
 					 "symlink skipped in new install");
 	test_expect_kind("vendor/dep/docs", TEST_PATH_MISSING,
@@ -1636,6 +1682,7 @@ static void test_github_extraction_and_staging(void)
 
 	/* Replace existing destination. */
 	test_write_text("vendor/dep/old.txt", "old");
+	test_write_text("vendor/dep/VERSION", "v0.0.9\n");
 	test_set_basic_fake();
 	test_expect_github(test_install_at(&spec, "dep", &result,
 									   fun_package_default_ops(), NULL),
@@ -1644,12 +1691,15 @@ static void test_github_extraction_and_staging(void)
 					 "old unique file removed");
 	test_expect_file_equals("vendor/dep/src/s.c", "src",
 							"replacement source present");
+	test_expect_version_file("vendor/dep/VERSION", "v1.0.0", 6,
+							 "replacement updates VERSION with tree");
 	test_expect_no_dot_fun_entries("replace leaves no staging/backup");
 
 	/* Failure preserves existing destination and manifest. */
 	const char *manifest = "[dependencies]\ndep = local\n";
 	test_write_text("fun.ini", manifest);
 	test_write_text("vendor/dep/old.txt", "keep");
+	test_write_text("vendor/dep/VERSION", "oldver\n");
 	test_set_basic_fake();
 	g_fake.archive_status = 500;
 	test_expect_github(test_install_at(&spec, "dep", &result,
@@ -1658,6 +1708,8 @@ static void test_github_extraction_and_staging(void)
 					   "download failure preserves destination");
 	test_expect_file_equals("vendor/dep/old.txt", "keep",
 							"old file intact after download failure");
+	test_expect_file_equals("vendor/dep/VERSION", "oldver\n",
+							"old VERSION intact after download failure");
 	test_expect_file_equals("fun.ini", manifest,
 							"manifest preserved on failure");
 	test_expect_no_dot_fun_entries("download failure leaves no staging");
@@ -1791,6 +1843,33 @@ static void test_github_extraction_and_staging(void)
 					   FUN_PACKAGE_GITHUB_OK, "success without manifest");
 	test_expect_kind("fun.ini", TEST_PATH_MISSING,
 					 "success does not create manifest");
+	test_expect_version_file("vendor/newdep/VERSION", "v1.0.0", 6,
+							 "new install writes VERSION");
+
+	/* VERSION write failure preserves old tree and cleans staging. */
+	test_enter_case("work/gh_version_write_fail");
+	test_check(test_platform_make_dirs("vendor/dep") == TEST_STATUS_OK,
+			   "make existing destination for VERSION failure", "mkdir failed");
+	test_write_text("vendor/dep/old.txt", "oldtree");
+	test_write_text("vendor/dep/VERSION", "oldver\n");
+	FunPackageOps version_fail_ops = *fun_package_default_ops();
+	version_fail_ops.write_marker_file = test_fail_write_marker;
+	test_set_basic_fake();
+	TEST_STALE_FAILURE(
+		test_install_at(&spec, "dep", &result, &version_fail_ops, NULL),
+		FUN_PACKAGE_GITHUB_ERR_IO, "VERSION write failure returns IO");
+	test_expect_file_equals("vendor/dep/old.txt", "oldtree",
+							"VERSION failure preserves old tree");
+	test_expect_file_equals("vendor/dep/VERSION", "oldver\n",
+							"VERSION failure preserves old VERSION");
+	test_expect_no_dot_fun_entries("VERSION failure cleans staging");
+	test_enter_case("work/gh_version_write_fail_new");
+	test_set_basic_fake();
+	test_expect_github(
+		test_install_at(&spec, "newdep", &result, &version_fail_ops, NULL),
+		FUN_PACKAGE_GITHUB_ERR_IO, "VERSION write failure for new destination");
+	test_expect_kind("vendor", TEST_PATH_MISSING,
+					 "VERSION failure creates no new vendor tree");
 
 	/* Result tag cleared on failures at different stages. */
 	test_enter_case("work/gh_clear_result");
@@ -2006,6 +2085,42 @@ static void test_generator_multi_vendor(void)
 		size_t occurrences = test_count_occurrences(script, objects[i]);
 		test_check(occurrences == 2, "ISA object appears in compile and link",
 				   objects[i]);
+	}
+	Platform platform = build_platform_get();
+	if (platform.os == PLATFORM_OS_WINDOWS) {
+		test_check(
+			test_contains(script, "setlocal DisableDelayedExpansion") &&
+				test_contains(script, "set \"FUN_VERSION=%%B\"") &&
+				test_contains(script, "set /p \"FUN_FUNDAMENTAL_VERSION=\" < "
+									  "\"vendor\\fundamental\\VERSION\"") &&
+				!test_contains(script, "for /f \"tokens=1\" %%V") &&
+				test_contains(script, "call :sanitize_version FUN_VERSION") &&
+				test_contains(script, "call :sanitize_version "
+									  "FUN_FUNDAMENTAL_VERSION") &&
+				test_contains(script, ":sanitize_version") &&
+				test_contains(script, ":sv_trim_leading") &&
+				test_contains(script,
+							  "FUN_VERSION_ALLOWED=ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+							  "abcdefghijklmnopqrstuvwxyz0123456789._+/-"),
+			"generated windows script validates version allowlist",
+			"missing windows version raw reader or sanitizer");
+	} else {
+		test_check(
+			test_contains(script,
+						  "case \"$FUN_VERSION\" in "
+						  "''|*[!A-Za-z0-9._+/-]*) FUN_VERSION=\"unknown\" ;; "
+						  "esac") &&
+				test_contains(script,
+							  "case \"$FUN_FUNDAMENTAL_VERSION\" in "
+							  "''|*[!A-Za-z0-9._+/-]*) "
+							  "FUN_FUNDAMENTAL_VERSION=\"unknown\" ;; esac") &&
+				test_contains(script,
+							  "if [ \"${#FUN_VERSION}\" -gt 255 ]; then") &&
+				test_contains(script,
+							  "if [ \"${#FUN_FUNDAMENTAL_VERSION}\" -gt 255 ]; "
+							  "then"),
+			"generated posix script validates version allowlist",
+			"missing posix version sanitizer");
 	}
 	test_generator_remove_config();
 	test_group_end("Generator multi-vendor includes and sources");

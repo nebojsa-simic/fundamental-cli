@@ -597,6 +597,7 @@ cp fun.ini fun.ini.snapshot
 cp vendor/alpha/.fun-installed alpha.marker.snapshot
 assert_absent vendor/beta/.fun-installed "beta marker should be absent before build"
 run_case 0 build
+assert_empty out.txt "build success prints no failure message"
 assert_exists build-linux-amd64.sh "build script not generated"
 assert_contains build-linux-amd64.sh "-I vendor/alpha/include" "build script includes alpha include path"
 assert_contains build-linux-amd64.sh "-I vendor/beta/include" "build script includes beta include path"
@@ -607,6 +608,112 @@ if [ "$(find vendor -name .fun-installed | wc -l)" -ne 1 ]; then
     fail "build created or removed markers"
 fi
 pass "build preserves manifest and markers and includes vendor paths"
+
+# --- Build failure reporting via failing gcc wrapper ---------------------
+mkdir -p "$WORK/fakebin"
+printf '#!/bin/bash\nexit 7\n' > "$WORK/fakebin/gcc"
+chmod +x "$WORK/fakebin/gcc"
+PATH="$WORK/fakebin:$PATH" ./fun build >out.txt 2>err.txt
+RC=$?
+if [ "$RC" -ne 7 ]; then
+    cat out.txt
+    cat err.txt
+    fail "build failure 7 exit status"
+fi
+assert_line out.txt "Build failed with exit code: 7" "build failure 7 message"
+assert_no_pattern out.txt "{code}" "build failure 7 no placeholder"
+printf '#!/bin/bash\nexit 42\n' > "$WORK/fakebin/gcc"
+chmod +x "$WORK/fakebin/gcc"
+PATH="$WORK/fakebin:$PATH" ./fun build >out.txt 2>err.txt
+RC=$?
+if [ "$RC" -ne 42 ]; then
+    cat out.txt
+    cat err.txt
+    fail "build failure 42 exit status"
+fi
+assert_line out.txt "Build failed with exit code: 42" "build failure 42 message"
+pass "build failure prints exact code and returns it"
+
+# --- Version sanitizer tests (generated and committed root scripts) -------
+mkdir -p "$WORK/logbin"
+cat > "$WORK/logbin/gcc" <<'EOF'
+#!/bin/bash
+for arg in "$@"; do
+    printf '%s\n' "$arg" >> "$GCC_ARGS_LOG"
+done
+exit 0
+EOF
+cat > "$WORK/logbin/strip" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x "$WORK/logbin/gcc" "$WORK/logbin/strip"
+
+SECRET_TOKEN_VALUE="ghs_SuperSecretToken123"
+run_sanitize_case() {
+    local name="$1" script="$2" version="$3" fundamental="$4"
+    local exp_version="$5" exp_fundamental="$6"
+    local d="$WORK/sanitize-$name"
+    rm -rf "$d"
+    mkdir -p "$d/vendor/fundamental" "$d/build"
+    cp "$script" "$d/build-script.sh"
+    printf 'version = %s\n' "$version" > "$d/fun.ini"
+    printf '%s\n' "$fundamental" > "$d/vendor/fundamental/VERSION"
+    cp "$d/vendor/fundamental/VERSION" "$d/expected-version.bin"
+    local log="$d/gcc-args.log"
+    : > "$log"
+    (cd "$d" && SECRET="$SECRET_TOKEN_VALUE" GCC_ARGS_LOG="$log" \
+        PATH="$WORK/logbin:$PATH" bash ./build-script.sh) \
+        >"$d/out.log" 2>&1 || {
+            cat "$d/out.log"
+            fail "sanitizer $name failed to run"
+        }
+    if [ -e "$d/pwn.txt" ]; then
+        fail "sanitizer $name executed injected command"
+    fi
+    if grep -F -- "$SECRET_TOKEN_VALUE" "$log" >/dev/null; then
+        cat "$log"
+        fail "sanitizer $name leaked environment value into gcc args"
+    fi
+    grep -Fx -- "-DFUN_VERSION_STRING=\"$exp_version\"" "$log" >/dev/null || {
+        cat "$log"
+        fail "sanitizer $name version define"
+    }
+    grep -Fx -- "-DFUN_FUNDAMENTAL_VERSION_STRING=\"$exp_fundamental\"" "$log" >/dev/null || {
+        cat "$log"
+        fail "sanitizer $name fundamental define"
+    }
+    cmp -s "$d/vendor/fundamental/VERSION" "$d/expected-version.bin" \
+        || fail "sanitizer $name modified VERSION file bytes"
+}
+
+run_sanitize_case gen-malicious "$BUILD_DIR/build-linux-amd64.sh" \
+    'x"&whoami>pwn.txt&' 'x"&whoami>pwn.txt&' unknown unknown
+run_sanitize_case gen-env-placeholder "$BUILD_DIR/build-linux-amd64.sh" \
+    '!SECRET!' '!SECRET!' unknown unknown
+run_sanitize_case gen-space "$BUILD_DIR/build-linux-amd64.sh" \
+    'a b' 'a b' unknown unknown
+run_sanitize_case gen-bang "$BUILD_DIR/build-linux-amd64.sh" \
+    'a!b' 'a!b' unknown unknown
+run_sanitize_case gen-safe-rc "$BUILD_DIR/build-linux-amd64.sh" \
+    '1.2.3-rc.1+build' 'v0.3.1' '1.2.3-rc.1+build' 'v0.3.1'
+run_sanitize_case gen-safe-commit "$BUILD_DIR/build-linux-amd64.sh" \
+    'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1' \
+    'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1'
+run_sanitize_case root-malicious "$ORIG_DIR/../../build-linux-amd64.sh" \
+    'x"&whoami>pwn.txt&' 'x"&whoami>pwn.txt&' unknown unknown
+run_sanitize_case root-env-placeholder "$ORIG_DIR/../../build-linux-amd64.sh" \
+    '!SECRET!' '!SECRET!' unknown unknown
+run_sanitize_case root-space "$ORIG_DIR/../../build-linux-amd64.sh" \
+    'a b' 'a b' unknown unknown
+run_sanitize_case root-bang "$ORIG_DIR/../../build-linux-amd64.sh" \
+    'a!b' 'a!b' unknown unknown
+run_sanitize_case root-safe-rc "$ORIG_DIR/../../build-linux-amd64.sh" \
+    '1.2.3-rc.1+build' 'v0.3.1' '1.2.3-rc.1+build' 'v0.3.1'
+run_sanitize_case root-safe-commit "$ORIG_DIR/../../build-linux-amd64.sh" \
+    'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1' \
+    'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1'
+pass "generated and root scripts sanitize version values without execution"
 
 cd "$ORIG_DIR" || fail "leave scratch project"
 rm -rf "$WORK"

@@ -200,6 +200,17 @@ TestStatus test_platform_path_kind(const char *path, TestPathKind *kind)
 	return TEST_STATUS_OK;
 }
 
+TestStatus test_platform_is_executable(const char *path, int *is_executable)
+{
+	*is_executable = 0;
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return TEST_STATUS_OK;
+	if (access(path, X_OK) == 0)
+		*is_executable = 1;
+	return TEST_STATUS_OK;
+}
+
 TestStatus test_platform_write_file(const char *path, const void *data,
 									size_t size)
 {

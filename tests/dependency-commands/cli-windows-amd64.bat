@@ -559,6 +559,7 @@ copy /Y fun.ini fun.ini.snapshot >nul
 copy /Y vendor\alpha\.fun-installed alpha.marker.snapshot >nul
 call :assert_absent vendor\beta\.fun-installed "beta marker should be absent before build"
 call :run_expect 0 build
+call :assert_empty out.txt "build success prints no failure message"
 call :assert_exists build-windows-amd64.bat "build script not generated"
 call :assert_contains build-windows-amd64.bat "-I vendor/alpha/include" "build script includes alpha include path"
 call :assert_contains build-windows-amd64.bat "-I vendor/beta/include" "build script includes beta include path"
@@ -572,11 +573,123 @@ powershell -NoProfile -Command "$n=(Get-ChildItem -Recurse -Force -File 'vendor'
 echo [PASS] build preserves manifest and markers and includes vendor paths
 set /a PASS+=1
 
+REM --- Build failure reporting via failing gcc wrapper --------------------
+mkdir "%WORK%\fakebin" >nul 2>nul
+(
+echo @echo off
+echo exit /b 7
+) > "%WORK%\fakebin\gcc.bat"
+set "OLD_PATH=%PATH%"
+set "PATH=%WORK%\fakebin;%PATH%"
+call :run_expect 7 build
+set "EXPECTED=Build failed with exit code: 7"
+call :assert_out out.txt "build failure 7 message"
+call :assert_no_pattern out.txt "{code}" "build failure 7 no placeholder"
+(
+echo @echo off
+echo exit /b 42
+) > "%WORK%\fakebin\gcc.bat"
+call :run_expect 42 build
+set "EXPECTED=Build failed with exit code: 42"
+call :assert_out out.txt "build failure 42 message"
+set "PATH=%OLD_PATH%"
+echo [PASS] build failure prints exact code and returns it
+set /a PASS+=1
+
+REM --- Version sanitizer tests (generated and committed root scripts) -------
+if not exist "%WORK%\logbin" mkdir "%WORK%\logbin" >nul 2>nul
+powershell -NoProfile -Command "$q=[char]34; $lines=@('#include <stdio.h>','#include <stdlib.h>','int main(int argc, char **argv) {',('    const char *p = getenv(' + $q + 'GCC_ARGS_LOG' + $q + ');'),'    if (p != 0) {',('        FILE *f = fopen(p, ' + $q + 'a' + $q + ');'),'        if (f != 0) {','            for (int i = 1; i < argc; i++) {','                fputs(argv[i], f);','                fputc(10, f);','            }','            fclose(f);','        }','    }','    return 0;','}'); [IO.File]::WriteAllText('%WORK%\logbin\fake_gcc.c', ($lines -join [char]10))"
+if errorlevel 1 (
+    set FAIL_MSG=sanitizer fake gcc source setup
+    goto :fail
+)
+gcc -o "%WORK%\logbin\gcc.exe" "%WORK%\logbin\fake_gcc.c"
+if errorlevel 1 (
+    set FAIL_MSG=sanitizer fake gcc compile
+    goto :fail
+)
+copy /Y "%WORK%\logbin\gcc.exe" "%WORK%\logbin\strip.exe" >nul
+if errorlevel 1 (
+    set FAIL_MSG=sanitizer fake strip setup
+    goto :fail
+)
+set "OLD_PATH=%PATH%"
+set "PATH=%WORK%\logbin;%PATH%"
+set "SECRET=ghs_SuperSecretToken123"
+call :run_sanitizer gen-malicious "%BUILD_DIR%\build-windows-amd64.bat" "__MALICIOUS__" "__MALICIOUS__" "unknown" "unknown"
+call :run_sanitizer gen-env-placeholder "%BUILD_DIR%\build-windows-amd64.bat" "!SECRET!" "!SECRET!" "unknown" "unknown"
+call :run_sanitizer gen-space "%BUILD_DIR%\build-windows-amd64.bat" "a b" "a b" "unknown" "unknown"
+call :run_sanitizer gen-bang "%BUILD_DIR%\build-windows-amd64.bat" "a!b" "a!b" "unknown" "unknown"
+call :run_sanitizer gen-safe-rc "%BUILD_DIR%\build-windows-amd64.bat" "1.2.3-rc.1+build" "v0.3.1" "1.2.3-rc.1+build" "v0.3.1"
+call :run_sanitizer gen-safe-commit "%BUILD_DIR%\build-windows-amd64.bat" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1"
+call :run_sanitizer root-malicious "%ORIG_DIR%..\..\build-windows-amd64.bat" "__MALICIOUS__" "__MALICIOUS__" "unknown" "unknown"
+call :run_sanitizer root-env-placeholder "%ORIG_DIR%..\..\build-windows-amd64.bat" "!SECRET!" "!SECRET!" "unknown" "unknown"
+call :run_sanitizer root-space "%ORIG_DIR%..\..\build-windows-amd64.bat" "a b" "a b" "unknown" "unknown"
+call :run_sanitizer root-bang "%ORIG_DIR%..\..\build-windows-amd64.bat" "a!b" "a!b" "unknown" "unknown"
+call :run_sanitizer root-safe-rc "%ORIG_DIR%..\..\build-windows-amd64.bat" "1.2.3-rc.1+build" "v0.3.1" "1.2.3-rc.1+build" "v0.3.1"
+call :run_sanitizer root-safe-commit "%ORIG_DIR%..\..\build-windows-amd64.bat" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1"
+set "SECRET="
+set "PATH=%OLD_PATH%"
+echo [PASS] generated and root scripts sanitize version values without execution
+set /a PASS+=1
+
 cd /d "%ORIG_DIR%"
 if exist "%WORK%" rmdir /s /q "%WORK%"
 echo ========================================
 echo CLI checks complete: %PASS% passed, %FAIL% failed
 echo ========================================
+exit /b 0
+
+:run_sanitizer
+set "SAN_NAME=%~1"
+set "SAN_SCRIPT=%~2"
+set "SAN_VERSION=%~3"
+set "SAN_FUNDAMENTAL=%~4"
+set "SAN_EXP_V=%~5"
+set "SAN_EXP_F=%~6"
+set "SAN_DIR=%WORK%\sanitize-%SAN_NAME%"
+if exist "%SAN_DIR%" rmdir /s /q "%SAN_DIR%"
+mkdir "%SAN_DIR%\vendor\fundamental" >nul 2>nul
+copy /Y "%SAN_SCRIPT%" "%SAN_DIR%\build-script.bat" >nul
+if "%SAN_VERSION%"=="__MALICIOUS__" goto :run_sanitizer_malicious
+powershell -NoProfile -Command "[IO.File]::WriteAllText('%SAN_DIR%\fun.ini', ('version = ' + '%SAN_VERSION%' + [char]10)); [IO.File]::WriteAllText('%SAN_DIR%\vendor\fundamental\VERSION', ('%SAN_FUNDAMENTAL%' + [char]10)); [IO.File]::WriteAllText('%SAN_DIR%\expected-version.bin', ('%SAN_FUNDAMENTAL%' + [char]10))"
+goto :run_sanitizer_after_write
+:run_sanitizer_malicious
+powershell -NoProfile -Command "$v='x'+[char]34+'&whoami>pwn.txt&'; [IO.File]::WriteAllText('%SAN_DIR%\fun.ini', ('version = '+$v+[char]10)); [IO.File]::WriteAllText('%SAN_DIR%\vendor\fundamental\VERSION', ($v+[char]10)); [IO.File]::WriteAllText('%SAN_DIR%\expected-version.bin', ($v+[char]10))"
+:run_sanitizer_after_write
+if errorlevel 1 (
+    set FAIL_MSG=sanitizer %SAN_NAME% setup
+    goto :fail
+)
+set "GCC_ARGS_LOG=%SAN_DIR%\gcc-args.log"
+cd /d "%SAN_DIR%"
+call build-script.bat >out.log 2>&1
+if errorlevel 1 (
+    type out.log
+    set FAIL_MSG=sanitizer %SAN_NAME% failed
+    goto :fail
+)
+if exist "%SAN_DIR%\pwn.txt" (
+    set FAIL_MSG=sanitizer %SAN_NAME% ran injected command
+    goto :fail
+)
+fc /b "%SAN_DIR%\vendor\fundamental\VERSION" "%SAN_DIR%\expected-version.bin" >nul
+if errorlevel 1 (
+    set FAIL_MSG=sanitizer %SAN_NAME% modified VERSION file bytes
+    goto :fail
+)
+powershell -NoProfile -Command "$t=[IO.File]::ReadAllText('%SAN_DIR%\gcc-args.log'); if ($t.Contains('ghs_SuperSecretToken123')) { exit 2 }; $ev=[regex]::Escape('%SAN_EXP_V%'); $ef=[regex]::Escape('%SAN_EXP_F%'); if ($t -notmatch ('-DFUN_VERSION_STRING=[^ ]*' + $ev)) { exit 1 }; if ($t -notmatch ('-DFUN_FUNDAMENTAL_VERSION_STRING=[^ ]*' + $ef)) { exit 1 }" >nul 2>nul
+set "SAN_CHECK=%ERRORLEVEL%"
+if "%SAN_CHECK%"=="2" (
+    type "%SAN_DIR%\gcc-args.log"
+    set FAIL_MSG=sanitizer %SAN_NAME% leaked environment value into gcc args
+    goto :fail
+)
+if not "%SAN_CHECK%"=="0" (
+    type "%SAN_DIR%\gcc-args.log"
+    set FAIL_MSG=sanitizer %SAN_NAME% defines
+    goto :fail
+)
 exit /b 0
 
 :run_expect
@@ -613,6 +726,15 @@ exit /b 0
 :assert_contains
 findstr /C:"%~2" "%~1" >nul
 if errorlevel 1 (
+    type "%~1"
+    set FAIL_MSG=%~3
+    goto :fail
+)
+exit /b 0
+
+:assert_no_pattern
+findstr /C:"%~2" "%~1" >nul 2>nul
+if not errorlevel 1 (
     type "%~1"
     set FAIL_MSG=%~3
     goto :fail

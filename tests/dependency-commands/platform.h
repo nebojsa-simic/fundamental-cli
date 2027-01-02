@@ -35,6 +35,7 @@ TestStatus test_platform_make_dirs(const char *path);
 TestStatus test_platform_is_directory(const char *path, int *is_directory);
 TestStatus test_platform_file_exists(const char *path, int *exists);
 TestStatus test_platform_path_kind(const char *path, TestPathKind *kind);
+TestStatus test_platform_is_executable(const char *path, int *is_executable);
 
 TestStatus test_platform_get_cwd(char *out, size_t cap);
 TestStatus test_platform_set_cwd(const char *path);

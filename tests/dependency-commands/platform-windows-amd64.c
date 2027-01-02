@@ -332,6 +332,18 @@ TestStatus test_platform_set_cwd(const char *path)
 	return ok ? TEST_STATUS_OK : TEST_STATUS_FAIL;
 }
 
+TestStatus test_platform_is_executable(const char *path, int *is_executable)
+{
+	*is_executable = 0;
+	int exists = 0;
+	TestStatus status = test_platform_file_exists(path, &exists);
+	if (status != TEST_STATUS_OK)
+		return status;
+	if (exists)
+		*is_executable = 1;
+	return TEST_STATUS_OK;
+}
+
 TestStatus test_platform_write_file(const char *path, const void *data,
 									size_t size)
 {

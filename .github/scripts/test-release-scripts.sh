@@ -3178,6 +3178,106 @@ for mutant in "${ssh_key_mutants[@]}"; do
 done
 pass "validator rejects missing, wrong, misplaced, duplicate and extra deploy-key ssh-key inputs"
 
+# ---------------------------------------------------------------------------
+# check-release-workflow.sh: bootstrap ordering, sibling provisioning and
+# Windows save/restore coverage (binary + tracked build script)
+# ---------------------------------------------------------------------------
+remove_workflow_step() {
+    local out="$1" name="$2"
+    awk -v name="$name" '
+        BEGIN { target = "      - name: " name; skip = 0 }
+        $0 == target { skip = 1; next }
+        skip && /^      - / { skip = 0 }
+        skip { next }
+        { print }
+    ' "$TMP_ROOT/wf-baseline.yml" > "$out"
+}
+remove_workflow_step "$TMP_ROOT/wf-missing-bootstrap-win.yml" "Bootstrap dependencies (Windows)"
+remove_workflow_step "$TMP_ROOT/wf-missing-bootstrap-linux.yml" "Bootstrap dependencies (Linux)"
+awk '
+    BEGIN { saved = ""; want = 0; moved = 0 }
+    $0 == "      - name: Bootstrap dependencies (Linux)" { saved = $0 "\n"; want = 2; next }
+    want > 0 { saved = saved $0 "\n"; want--; next }
+    $0 == "        run: bash .github/scripts/set-fun-ini-version.sh fun.ini \"${{ matrix.version }}\"" {
+        print
+        printf "%s", saved
+        moved = 1
+        next
+    }
+    { print }
+    END { if (!moved) exit 1 }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-bootstrap-misordered.yml"
+awk '
+    {
+        if ($0 == "      - name: Smoke test (Windows)") {
+            print "      - name: Provision Windows smoke-test prerequisites"
+            print "        if: runner.os == '\''Windows'\''"
+            print "        shell: pwsh"
+            print "        run: Copy-Item -Path vendor/fundamental -Destination ../fundamental -Recurse"
+        }
+        print
+    }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-reprovision.yml"
+awk '
+    {
+        if ($0 == "      - name: Save Windows build output") {
+            print
+            getline
+            print
+            print "        run: Copy-Item -Path vendor/fundamental -Destination ../fundamental -Recurse"
+            next
+        }
+        print
+    }
+' "$TMP_ROOT/wf-baseline.yml" > "$TMP_ROOT/wf-sibling-copy.yml"
+
+save_run='        run: Copy-Item -Path build/fun-windows-amd64.exe -Destination "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Force; Copy-Item -Path build-windows-amd64.bat -Destination "$env:RUNNER_TEMP/build-windows-amd64.bat" -Force'
+restore_run='        run: Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination build/fun-windows-amd64.exe -Force; Copy-Item -Path "$env:RUNNER_TEMP/build-windows-amd64.bat" -Destination build-windows-amd64.bat -Force'
+save_no_script='        run: Copy-Item -Path build/fun-windows-amd64.exe -Destination "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Force'
+save_no_binary='        run: Copy-Item -Path build-windows-amd64.bat -Destination "$env:RUNNER_TEMP/build-windows-amd64.bat" -Force'
+restore_no_script='        run: Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination build/fun-windows-amd64.exe -Force'
+restore_no_binary='        run: Copy-Item -Path "$env:RUNNER_TEMP/build-windows-amd64.bat" -Destination build-windows-amd64.bat -Force'
+replace_workflow_line() {
+    local out="$1" old="$2" new="$3"
+    awk -v old="$old" -v new="$new" '
+        BEGIN { replaced = 0 }
+        $0 == old { print new; replaced = 1; next }
+        { print }
+        END { if (!replaced) exit 1 }
+    ' "$TMP_ROOT/wf-baseline.yml" > "$out"
+}
+replace_workflow_line "$TMP_ROOT/wf-save-no-script.yml" "$save_run" "$save_no_script"
+replace_workflow_line "$TMP_ROOT/wf-save-no-binary.yml" "$save_run" "$save_no_binary"
+replace_workflow_line "$TMP_ROOT/wf-restore-no-script.yml" "$restore_run" "$restore_no_script"
+replace_workflow_line "$TMP_ROOT/wf-restore-no-binary.yml" "$restore_run" "$restore_no_binary"
+
+bootstrap_mutants=(
+    wf-missing-bootstrap-win.yml
+    wf-missing-bootstrap-linux.yml
+    wf-bootstrap-misordered.yml
+    wf-reprovision.yml
+    wf-sibling-copy.yml
+    wf-save-no-script.yml
+    wf-save-no-binary.yml
+    wf-restore-no-script.yml
+    wf-restore-no-binary.yml
+)
+for mutant in "${bootstrap_mutants[@]}"; do
+    if bash "$SCRIPTS_DIR/check-release-workflow.sh" "$TMP_ROOT/$mutant" >/dev/null 2>&1; then
+        fail "validator must reject bootstrap/save-restore mutant $mutant"
+    fi
+done
+pass "validator rejects missing/misordered bootstrap, re-added sibling provisioning and incomplete save/restore"
+
+# ---------------------------------------------------------------------------
+# Bootstrap fixture tests (local loopback HTTP server)
+# ---------------------------------------------------------------------------
+if ! bash "$SCRIPTS_DIR/test-bootstrap-fun.sh" > "$TMP_ROOT/bootstrap-fixtures.log" 2>&1; then
+    cat "$TMP_ROOT/bootstrap-fixtures.log" >&2
+    fail "bootstrap fixture tests failed"
+fi
+pass "bootstrap fixture tests passed"
+
 echo "========================================"
 echo "Release script tests passed: $PASS_COUNT"
 echo "========================================"

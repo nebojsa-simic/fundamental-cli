@@ -262,6 +262,45 @@ void fun_package_name_hash_hex(const char *name, size_t name_length,
 	copy_hash_hex(copy_fnv1a64(name, name_length), out);
 }
 
+FunPackageCopyError fun_package_write_version_file(const FunPackageOps *ops,
+												   const char *directory,
+												   size_t directory_length,
+												   const char *version,
+												   size_t version_length)
+{
+	if (ops == NULL || directory == NULL || version == NULL)
+		return FUN_PACKAGE_COPY_ERR_NULL_ARGUMENT;
+	if (version_length == 0 || version_length > 255)
+		return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	for (size_t i = 0; i < version_length; i++) {
+		char c = version[i];
+		if (c == '\0' || c == '\r' || c == '\n')
+			return FUN_PACKAGE_COPY_ERR_INVALID_PATH;
+	}
+	char version_path[FUN_PACKAGE_PATH_MAX_BYTES];
+	size_t version_path_length = 0;
+	FunPackageCopyError error =
+		fun_package_compose_child(version_path, &version_path_length, directory,
+								  directory_length, "VERSION", 7);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	error = fun_package_validate_path(ops, version_path, version_path_length);
+	if (error != FUN_PACKAGE_COPY_OK)
+		return error;
+	if (ops->write_marker_file == NULL)
+		return FUN_PACKAGE_COPY_ERR_IO;
+	/* Path limit check above guarantees version_path fits; bytes buffer is
+	 * fixed at version max (255) + one LF byte. */
+	char contents[256];
+	for (size_t i = 0; i < version_length; i++)
+		contents[i] = version[i];
+	contents[version_length] = '\n';
+	FunPackageCopyError written = ops->write_marker_file(
+		version_path, version_path_length, contents, version_length + 1);
+	return written == FUN_PACKAGE_COPY_OK ? FUN_PACKAGE_COPY_OK :
+											FUN_PACKAGE_COPY_ERR_IO;
+}
+
 FunPackageCopyError
 fun_package_compose_candidate(char *out, size_t *out_length, const char *vendor,
 							  size_t vendor_length, const char *prefix,

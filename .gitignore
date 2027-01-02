@@ -3,6 +3,9 @@
 /fun
 !src/fun/
 
+# Installed dependencies
+/vendor/
+
 # Object files
 *.o
 *.ko

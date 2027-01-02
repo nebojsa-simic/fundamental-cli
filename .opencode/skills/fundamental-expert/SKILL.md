@@ -451,7 +451,7 @@ myapp/
 
 ```batch
 @echo off
-set FUNDAMENTAL_ROOT=..\fundamental
+set FUNDAMENTAL_ROOT=vendor\fundamental
 
 gcc -o myapp.exe src/main.c ^
     -I%FUNDAMENTAL_ROOT%/include ^
@@ -468,7 +468,7 @@ echo Build complete: myapp.exe
 
 ```bash
 #!/bin/bash
-FUNDAMENTAL_ROOT="../fundamental"
+FUNDAMENTAL_ROOT="vendor/fundamental"
 
 gcc -o myapp src/main.c \
     -I$FUNDAMENTAL_ROOT/include \

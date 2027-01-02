@@ -69,6 +69,15 @@ jobs:
       - name: Verify strip
         run: strip --version
 
+      - name: Bootstrap dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File bootstrap-fun.ps1
+
+      - name: Bootstrap dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: bash bootstrap-fun.sh
+
       - name: Set fun.ini version
         if: matrix.release
         shell: bash
@@ -82,22 +91,14 @@ jobs:
         if: runner.os == 'Linux'
         run: ./build-linux-amd64.sh
 
-      # The Windows smoke test expects repo-root fun.exe and sibling ../fundamental, and
-      # its `fun.exe build` regenerates build-windows-amd64.bat and overwrites
-      # build/fun-windows-amd64.exe. Save the committed-script binary before the smoke test
-      # and restore it before artifact upload.
+      # The Windows smoke test bootstraps repo-root fun.exe and runs `fun.exe build`,
+      # which regenerates tracked build-windows-amd64.bat and overwrites
+      # build/fun-windows-amd64.exe. Save the committed-script binary and the tracked
+      # script before the smoke test and restore both before artifact upload.
       - name: Save Windows build output
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Copy-Item -Path build/fun-windows-amd64.exe -Destination "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Force
-
-      - name: Provision Windows smoke-test prerequisites
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination fun.exe -Force
-          if (Test-Path ../fundamental) { Remove-Item -Recurse -Force ../fundamental }
-          Copy-Item -Path vendor/fundamental -Destination ../fundamental -Recurse
+        run: Copy-Item -Path build/fun-windows-amd64.exe -Destination "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Force; Copy-Item -Path build-windows-amd64.bat -Destination "$env:RUNNER_TEMP/build-windows-amd64.bat" -Force
 
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
@@ -106,7 +107,7 @@ jobs:
       - name: Restore Windows build output
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination build/fun-windows-amd64.exe -Force
+        run: Copy-Item -Path "$env:RUNNER_TEMP/fun-windows-amd64.exe" -Destination build/fun-windows-amd64.exe -Force; Copy-Item -Path "$env:RUNNER_TEMP/build-windows-amd64.bat" -Destination build-windows-amd64.bat -Force
 
       # The Linux smoke test uses vendor/fundamental directly and re-runs the committed
       # build-linux-amd64.sh unchanged, so build/fun-linux-amd64 stays a committed-script binary.

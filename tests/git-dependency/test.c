@@ -114,6 +114,20 @@ static void test_expect_kind(const char *path, TestPathKind expected,
 			   "unexpected path kind");
 }
 
+static void test_expect_version_file(const char *path, const char *version,
+									 size_t version_length, const char *label)
+{
+	char expected[64];
+	for (size_t i = 0; i < version_length; i++)
+		expected[i] = version[i];
+	expected[version_length] = '\n';
+	int equal = 0;
+	TestStatus status = test_platform_file_equals_bytes(
+		path, expected, version_length + 1, &equal);
+	test_check(status == TEST_STATUS_OK && equal, label,
+			   "VERSION content differs");
+}
+
 static void test_expect_git(FunPackageGitError actual,
 							FunPackageGitError expected, const char *label)
 {
@@ -610,6 +624,7 @@ static int g_fs_fail_swap_rename;
 static int g_fs_fail_backup_restore;
 static int g_fs_check_work_missing_at_swap;
 static int g_fs_swap_saw_work_missing;
+static int g_fs_fail_write_marker;
 
 static void test_fs_reset(void)
 {
@@ -631,6 +646,7 @@ static void test_fs_reset(void)
 	g_fs_fail_backup_restore = 0;
 	g_fs_check_work_missing_at_swap = 0;
 	g_fs_swap_saw_work_missing = 0;
+	g_fs_fail_write_marker = 0;
 }
 
 static FunPackageCopyError fake_entry_kind(const char *path, size_t length,
@@ -706,12 +722,23 @@ static FunPackageCopyError fake_rename_path(const char *from,
 	return g_fs_base->rename_path(from, from_length, to, to_length);
 }
 
+static FunPackageCopyError fake_write_marker(const char *path,
+											 size_t path_length,
+											 const char *bytes,
+											 size_t bytes_length)
+{
+	if (g_fs_fail_write_marker)
+		return FUN_PACKAGE_COPY_ERR_IO;
+	return g_fs_base->write_marker_file(path, path_length, bytes, bytes_length);
+}
+
 static void test_fs_install_overrides(void)
 {
 	g_fs_ops.entry_kind = fake_entry_kind;
 	g_fs_ops.create_directory = fake_create_directory;
 	g_fs_ops.remove_tree = fake_remove_tree;
 	g_fs_ops.rename_path = fake_rename_path;
+	g_fs_ops.write_marker_file = fake_write_marker;
 }
 
 static FunPackageGitError test_install_fake(const FunDepSpec *spec,
@@ -1024,6 +1051,8 @@ static void test_git_schemes_and_raw_paths(void)
 	test_expect_git(test_install_fake(&spec, "lib", &result),
 					FUN_PACKAGE_GIT_OK, "https scheme installs");
 	test_expect_result_commit(&result, g_commit_a, "https result commit");
+	test_expect_version_file("vendor/lib/VERSION", g_commit_a, 40,
+							 "https install writes resolved commit VERSION");
 	test_check_common_command_model("https://host/lib.git", g_commit_a,
 									"https argv");
 	test_check(g_git.kind_counts[FAKE_KIND_LS_REMOTE] == 0,
@@ -1038,6 +1067,8 @@ static void test_git_schemes_and_raw_paths(void)
 	test_expect_git(test_install_fake(&spec, "lib", &result),
 					FUN_PACKAGE_GIT_OK, "http scheme installs");
 	test_expect_result_commit(&result, g_commit_a, "http result commit");
+	test_expect_version_file("vendor/lib/VERSION", g_commit_a, 40,
+							 "http install writes resolved commit VERSION");
 	test_check_common_command_model("http://host/lib", "HEAD", "http argv");
 	int ls_inv = test_find_invocation(FAKE_KIND_LS_REMOTE, 0);
 	if (ls_inv >= 0) {
@@ -1062,6 +1093,8 @@ static void test_git_schemes_and_raw_paths(void)
 	test_expect_git(test_install_fake(&spec, "lib", &result),
 					FUN_PACKAGE_GIT_OK, "ssh scheme installs");
 	test_expect_result_commit(&result, g_commit_b, "ssh result commit");
+	test_expect_version_file("vendor/lib/VERSION", g_commit_b, 40,
+							 "ssh install writes resolved commit VERSION");
 	test_check_common_command_model("ssh://git@host/lib.git", "refs/heads/main",
 									"ssh argv");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
@@ -1088,6 +1121,8 @@ static void test_git_schemes_and_raw_paths(void)
 	test_expect_git(test_install_fake(&spec, "lib", &result),
 					FUN_PACKAGE_GIT_OK, "git+file scheme installs");
 	test_expect_result_commit(&result, g_commit_b, "git+file result commit");
+	test_expect_version_file("vendor/lib/VERSION", g_commit_b, 40,
+							 "git+file install writes resolved commit VERSION");
 	test_check_common_command_model("../lib", "refs/heads/main",
 									"git+file argv");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
@@ -2387,13 +2422,16 @@ static void test_build_git_file_spec(const char *raw_path, const char *ref,
 	test_parse_spec(text, spec, label);
 }
 
-static void test_expect_real_tree(const char *name, int has_second,
-								  const char *label)
+static void test_expect_real_tree(const char *name, const char *expected_commit,
+								  int has_second, const char *label)
 {
 	char base[256];
 	char file_path[512];
 	test_check(test_join(base, sizeof(base), "vendor/", name), label,
 			   "compose destination base");
+	test_check(test_join(file_path, sizeof(file_path), base, "/VERSION"), label,
+			   "compose version path");
+	test_expect_version_file(file_path, expected_commit, 40, label);
 	test_check(test_join(file_path, sizeof(file_path), base, "/arch/x.c"),
 			   label, "compose arch path");
 	test_expect_file_equals(file_path, "arch\n", label);
@@ -2491,7 +2529,7 @@ static void test_git_real_fixtures(void)
 	test_expect_git(fun_package_install_git(&spec, "dep-head", &result),
 					FUN_PACKAGE_GIT_OK, "real git relative HEAD install");
 	test_expect_result_commit(&result, head_commit, "real HEAD commit");
-	test_expect_real_tree("dep-head", 1, "real HEAD tree");
+	test_expect_real_tree("dep-head", head_commit, 1, "real HEAD tree");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 			   "cleanup real HEAD vendor", "");
 
@@ -2505,7 +2543,7 @@ static void test_git_real_fixtures(void)
 	test_expect_git(fun_package_install_git(&spec, "dep-tag", &result),
 					FUN_PACKAGE_GIT_OK, "real git absolute tag install");
 	test_expect_result_commit(&result, first_commit, "real tag commit");
-	test_expect_real_tree("dep-tag", 0, "real tag tree");
+	test_expect_real_tree("dep-tag", first_commit, 0, "real tag tree");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 			   "cleanup real tag vendor", "");
 
@@ -2516,7 +2554,8 @@ static void test_git_real_fixtures(void)
 					FUN_PACKAGE_GIT_OK, "real git annotated tag install");
 	test_expect_result_commit(&result, first_commit,
 							  "real annotated tag commit");
-	test_expect_real_tree("dep-ann", 0, "real annotated tag tree");
+	test_expect_real_tree("dep-ann", first_commit, 0,
+						  "real annotated tag tree");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 			   "cleanup real annotated tag vendor", "");
 
@@ -2526,7 +2565,7 @@ static void test_git_real_fixtures(void)
 	test_expect_git(fun_package_install_git(&spec, "dep-branch", &result),
 					FUN_PACKAGE_GIT_OK, "real git branch install");
 	test_expect_result_commit(&result, first_commit, "real branch commit");
-	test_expect_real_tree("dep-branch", 0, "real branch tree");
+	test_expect_real_tree("dep-branch", first_commit, 0, "real branch tree");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 			   "cleanup real branch vendor", "");
 
@@ -2536,7 +2575,7 @@ static void test_git_real_fixtures(void)
 	test_expect_git(fun_package_install_git(&spec, "dep-pin", &result),
 					FUN_PACKAGE_GIT_OK, "real git lowercase pin install");
 	test_expect_result_commit(&result, first_commit, "real lower pin commit");
-	test_expect_real_tree("dep-pin", 0, "real lower pin tree");
+	test_expect_real_tree("dep-pin", first_commit, 0, "real lower pin tree");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 			   "cleanup real lower pin vendor", "");
 
@@ -2554,7 +2593,7 @@ static void test_git_real_fixtures(void)
 					FUN_PACKAGE_GIT_OK, "real git uppercase pin install");
 	test_expect_result_commit(&result, first_commit,
 							  "real upper pin reports lowercase commit");
-	test_expect_real_tree("dep-upper", 0, "real upper pin tree");
+	test_expect_real_tree("dep-upper", first_commit, 0, "real upper pin tree");
 	test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 			   "cleanup real upper pin vendor", "");
 
@@ -2573,7 +2612,8 @@ static void test_git_real_fixtures(void)
 						"real git drive-rooted raw path install");
 		test_expect_result_commit(&result, head_commit,
 								  "real drive raw path commit");
-		test_expect_real_tree("dep-drive", 1, "real drive raw path tree");
+		test_expect_real_tree("dep-drive", head_commit, 1,
+							  "real drive raw path tree");
 		test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 				   "cleanup real drive vendor", "");
 	}
@@ -2594,7 +2634,8 @@ static void test_git_real_fixtures(void)
 							"real git UNC raw path install");
 			test_expect_result_commit(&result, first_commit,
 									  "real UNC raw path commit");
-			test_expect_real_tree("dep-unc", 0, "real UNC raw path tree");
+			test_expect_real_tree("dep-unc", first_commit, 0,
+								  "real UNC raw path tree");
 			test_check(test_platform_remove_tree("vendor") == TEST_STATUS_OK,
 					   "cleanup real UNC vendor", "");
 		} else {
@@ -2663,6 +2704,8 @@ static void test_git_archive_cleanup_and_manifest(void)
 	test_expect_git(test_install_fake(&spec, "lib", &result),
 					FUN_PACKAGE_GIT_OK, "basic archive installs");
 	test_expect_result_commit(&result, g_commit_a, "basic archive result");
+	test_expect_version_file("vendor/lib/VERSION", g_commit_a, 40,
+							 "basic archive writes resolved commit VERSION");
 	test_expect_file_equals("vendor/lib/arch/x.c", "arch", "arch extracted");
 	test_expect_file_equals("vendor/lib/include/h.h", "head",
 							"include extracted");
@@ -2722,12 +2765,15 @@ static void test_git_archive_cleanup_and_manifest(void)
 	test_check(test_platform_make_dirs("vendor/mylib") == TEST_STATUS_OK,
 			   "make existing dest for traversal", "");
 	test_write_text("vendor/mylib/keep.txt", "keep");
+	test_write_text("vendor/mylib/VERSION", "oldver\n");
 	test_expect_git(test_install_fake(&spec, "mylib", &result),
 					FUN_PACKAGE_GIT_ERR_ARCHIVE_INVALID,
 					"selected traversal rejected as archive-invalid");
 	test_expect_result_cleared(&result, "traversal error clears result");
 	test_expect_file_equals("vendor/mylib/keep.txt", "keep",
 							"traversal rejection preserves destination");
+	test_expect_file_equals("vendor/mylib/VERSION", "oldver\n",
+							"traversal rejection preserves old VERSION");
 	test_expect_no_dot_fun_entries("traversal rejection cleans staging");
 
 	/* Missing export after archive success -> IO, destination preserved. */
@@ -2828,10 +2874,13 @@ static void test_git_archive_cleanup_and_manifest(void)
 			   "make old destination tree", "");
 	test_write_text("vendor/lib/old.txt", "old");
 	test_write_text("vendor/lib/olddir/old2.txt", "old2");
+	test_write_text("vendor/lib/VERSION", "oldver\n");
 	test_expect_git(test_install_fake(&spec, "lib", &result),
 					FUN_PACKAGE_GIT_OK, "existing destination replaced");
 	test_expect_result_commit(&result, g_commit_a,
 							  "replace install reports commit");
+	test_expect_version_file("vendor/lib/VERSION", g_commit_a, 40,
+							 "replacement updates VERSION with tree");
 	test_expect_file_equals("vendor/lib/arch/x.c", "arch",
 							"new tree installed over old");
 	test_expect_kind("vendor/lib/old.txt", TEST_PATH_MISSING,
@@ -2964,6 +3013,36 @@ static void test_git_archive_cleanup_and_manifest(void)
 	test_expect_file_equals("vendor/mylib/keep.txt", "keep",
 							"work removal failure preserves dest bytes");
 	test_expect_no_dot_fun_entries("work removal failure cleans staging");
+
+	/* VERSION write failure for new and existing destinations. */
+	test_enter_case("work/fail_version_new");
+	test_parse_spec(pin_text, &spec, "parse fail version new spec");
+	test_prepare_basic_install();
+	g_fs_fail_write_marker = 1;
+	test_expect_git(test_install_fake(&spec, "lib", &result),
+					FUN_PACKAGE_GIT_ERR_IO, "VERSION write failure maps to IO");
+	test_expect_result_cleared(&result, "VERSION write failure clears result");
+	test_expect_kind("vendor", TEST_PATH_MISSING,
+					 "VERSION write failure removes created vendor");
+
+	test_enter_case("work/fail_version_existing");
+	test_parse_spec(pin_text, &spec, "parse fail version existing spec");
+	test_prepare_basic_install();
+	test_check(test_platform_make_dirs("vendor/mylib") == TEST_STATUS_OK,
+			   "make dest for VERSION write failure", "");
+	test_write_text("vendor/mylib/keep.txt", "keep");
+	test_write_text("vendor/mylib/VERSION", "oldver\n");
+	g_fs_fail_write_marker = 1;
+	test_expect_git(test_install_fake(&spec, "mylib", &result),
+					FUN_PACKAGE_GIT_ERR_IO,
+					"VERSION write failure preserves destination");
+	test_expect_result_cleared(&result,
+							   "VERSION write failure preserves result clear");
+	test_expect_file_equals("vendor/mylib/keep.txt", "keep",
+							"VERSION failure preserves old tree");
+	test_expect_file_equals("vendor/mylib/VERSION", "oldver\n",
+							"VERSION failure preserves old VERSION");
+	test_expect_no_dot_fun_entries("VERSION failure cleans staging");
 
 	/* Controlled swap failure restores backup as destination. */
 	test_enter_case("work/swap_restore");

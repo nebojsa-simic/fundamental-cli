@@ -8,6 +8,11 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -d "$SCRIPT_DIR/vendor/fundamental" ]; then
+    bash "$SCRIPT_DIR/bootstrap-fun.sh" || exit 1
+fi
+
 mkdir -p build
 
 # Read version from fun.ini (default: unknown)
@@ -17,6 +22,10 @@ if [ -f fun.ini ]; then
     if [ -z "$FUN_VERSION" ]; then
         FUN_VERSION="unknown"
     fi
+fi
+case "$FUN_VERSION" in ''|*[!A-Za-z0-9._+/-]*) FUN_VERSION="unknown" ;; esac
+if [ "${#FUN_VERSION}" -gt 255 ]; then
+    FUN_VERSION="unknown"
 fi
 
 # Read fundamental version (first line, default: unknown)
@@ -28,6 +37,10 @@ if [ -f vendor/fundamental/VERSION ]; then
     if [ -z "$FUN_FUNDAMENTAL_VERSION" ]; then
         FUN_FUNDAMENTAL_VERSION="unknown"
     fi
+fi
+case "$FUN_FUNDAMENTAL_VERSION" in ''|*[!A-Za-z0-9._+/-]*) FUN_FUNDAMENTAL_VERSION="unknown" ;; esac
+if [ "${#FUN_FUNDAMENTAL_VERSION}" -gt 255 ]; then
+    FUN_FUNDAMENTAL_VERSION="unknown"
 fi
 
 # Compile math ISA objects
@@ -70,7 +83,6 @@ gcc \
     src/commands/cmd_test_add.c \
     src/commands/cmd_update.c \
     src/commands/cmd_version.c \
-    src/fun/vendor.c \
     src/main.c \
     src/package/copy.c \
     src/package/dependency.c \

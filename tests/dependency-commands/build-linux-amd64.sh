@@ -21,7 +21,10 @@ gcc --std=c17 -Os \
     test.c \
     platform-linux-amd64.c \
     ../../src/build/config.c \
+    ../../src/build/executor.c \
     ../../src/build/generator.c \
+    ../../src/commands/cmd_build.c \
+    ../../src/commands/cmd_clean.c \
     ../../src/commands/cmd_init.c \
     ../../src/package/copy.c \
     ../../src/package/dependency.c \
@@ -31,6 +34,7 @@ gcc --std=c17 -Os \
     ../../src/package/marker.c \
     ../../src/package/spec.c \
     ../../arch/package/linux-amd64/copy.c \
+    ../../arch/build/linux-amd64/executor.c \
     ../../arch/build/linux-amd64/generator.c \
     ../../arch/build/linux-amd64/platform.c \
     ../../vendor/fundamental/arch/async/linux-amd64/async.c \
