@@ -53,10 +53,10 @@ Tracked in GitHub epic #17 (https://github.com/nebojsa-simic/fundamental-cli/iss
 
 ## 7. Release runbook
 
-- [ ] 7.1 Extend the existing `docs/release.md` (branch-naming section already created by task 5.4) with how a release is triggered and what the bot commits; do not duplicate the branch-naming section
-- [ ] 7.2 Verification checklist after a release (assets, checksums, `fun version`, smoke on a clean machine)
-- [ ] 7.3 Rollback: delete / yank the release and tag; numbering of the next release
-- [ ] 7.4 How to skip a release (`[skip release]`) and how to recover a failed run
+- [x] 7.1 Extend the existing `docs/release.md` (branch-naming section already created by task 5.4) with how a release is triggered and what the bot commits; do not duplicate the branch-naming section
+- [x] 7.2 Verification checklist after a release (assets, checksums, `fun version`, smoke on a clean machine)
+- [x] 7.3 Rollback: delete / yank the release and tag; numbering of the next release
+- [x] 7.4 How to skip a release (`[skip release]`) and how to recover a failed run
 
 ## 8. Validation
 
