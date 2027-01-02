@@ -622,12 +622,16 @@ call :run_sanitizer gen-space "%BUILD_DIR%\build-windows-amd64.bat" "a b" "a b" 
 call :run_sanitizer gen-bang "%BUILD_DIR%\build-windows-amd64.bat" "a!b" "a!b" "unknown" "unknown"
 call :run_sanitizer gen-safe-rc "%BUILD_DIR%\build-windows-amd64.bat" "1.2.3-rc.1+build" "v0.3.1" "1.2.3-rc.1+build" "v0.3.1"
 call :run_sanitizer gen-safe-commit "%BUILD_DIR%\build-windows-amd64.bat" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1"
+call :run_sanitizer gen-quoted-version "%BUILD_DIR%\build-windows-amd64.bat" "0.3.4" "__Q__v0.3.1__Q__" "0.3.4" "unknown"
+call :run_sanitizer gen-quoted-ini "%BUILD_DIR%\build-windows-amd64.bat" "__Q__0.3.4__Q__" "v0.3.1" "0.3.4" "v0.3.1"
 call :run_sanitizer root-malicious "%ORIG_DIR%..\..\build-windows-amd64.bat" "__MALICIOUS__" "__MALICIOUS__" "unknown" "unknown"
 call :run_sanitizer root-env-placeholder "%ORIG_DIR%..\..\build-windows-amd64.bat" "!SECRET!" "!SECRET!" "unknown" "unknown"
 call :run_sanitizer root-space "%ORIG_DIR%..\..\build-windows-amd64.bat" "a b" "a b" "unknown" "unknown"
 call :run_sanitizer root-bang "%ORIG_DIR%..\..\build-windows-amd64.bat" "a!b" "a!b" "unknown" "unknown"
 call :run_sanitizer root-safe-rc "%ORIG_DIR%..\..\build-windows-amd64.bat" "1.2.3-rc.1+build" "v0.3.1" "1.2.3-rc.1+build" "v0.3.1"
 call :run_sanitizer root-safe-commit "%ORIG_DIR%..\..\build-windows-amd64.bat" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1" "v0.3.1" "CF640C350E5692DDD0B244B204B7D1D5FF850ED1"
+call :run_sanitizer root-quoted-version "%ORIG_DIR%..\..\build-windows-amd64.bat" "0.3.4" "__Q__v0.3.1__Q__" "0.3.4" "unknown"
+call :run_sanitizer root-quoted-ini "%ORIG_DIR%..\..\build-windows-amd64.bat" "__Q__0.3.4__Q__" "v0.3.1" "0.3.4" "v0.3.1"
 set "SECRET="
 set "PATH=%OLD_PATH%"
 echo [PASS] generated and root scripts sanitize version values without execution
@@ -652,7 +656,7 @@ if exist "%SAN_DIR%" rmdir /s /q "%SAN_DIR%"
 mkdir "%SAN_DIR%\vendor\fundamental" >nul 2>nul
 copy /Y "%SAN_SCRIPT%" "%SAN_DIR%\build-script.bat" >nul
 if "%SAN_VERSION%"=="__MALICIOUS__" goto :run_sanitizer_malicious
-powershell -NoProfile -Command "[IO.File]::WriteAllText('%SAN_DIR%\fun.ini', ('version = ' + '%SAN_VERSION%' + [char]10)); [IO.File]::WriteAllText('%SAN_DIR%\vendor\fundamental\VERSION', ('%SAN_FUNDAMENTAL%' + [char]10)); [IO.File]::WriteAllText('%SAN_DIR%\expected-version.bin', ('%SAN_FUNDAMENTAL%' + [char]10))"
+powershell -NoProfile -Command "$q=[string][char]34; $v='%SAN_VERSION%'.Replace('__Q__', $q); $f='%SAN_FUNDAMENTAL%'.Replace('__Q__', $q); [IO.File]::WriteAllText('%SAN_DIR%\fun.ini', ('version = ' + $v + [char]10)); [IO.File]::WriteAllText('%SAN_DIR%\vendor\fundamental\VERSION', ($f + [char]10)); [IO.File]::WriteAllText('%SAN_DIR%\expected-version.bin', ($f + [char]10))"
 goto :run_sanitizer_after_write
 :run_sanitizer_malicious
 powershell -NoProfile -Command "$v='x'+[char]34+'&whoami>pwn.txt&'; [IO.File]::WriteAllText('%SAN_DIR%\fun.ini', ('version = '+$v+[char]10)); [IO.File]::WriteAllText('%SAN_DIR%\vendor\fundamental\VERSION', ($v+[char]10)); [IO.File]::WriteAllText('%SAN_DIR%\expected-version.bin', ($v+[char]10))"

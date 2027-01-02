@@ -3517,11 +3517,12 @@ static void test_cmd_init_direct(void)
 		"\"vendor\\fundamental\\VERSION\"",
 		"scaffold windows captures raw fundamental version line");
 	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
-							  "call :sanitize_version FUN_VERSION",
+							  "call :sanitize_version FUN_VERSION 1",
 							  "scaffold windows sanitizes fun version");
-	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
-							  "call :sanitize_version FUN_FUNDAMENTAL_VERSION",
-							  "scaffold windows sanitizes fundamental version");
+	test_expect_file_contains(
+		"work/cwd/build-windows-amd64.bat",
+		"call :sanitize_version FUN_FUNDAMENTAL_VERSION 0",
+		"scaffold windows sanitizes fundamental version");
 	test_expect_file_contains(
 		"work/cwd/build-windows-amd64.bat",
 		":sanitize_version\r\nsetlocal EnableDelayedExpansion",
@@ -3537,6 +3538,9 @@ static void test_cmd_init_direct(void)
 	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
 							  ":sv_trim_leading",
 							  "scaffold windows trims surrounding whitespace");
+	test_expect_file_contains("work/cwd/build-windows-amd64.bat",
+							  "if \"%~2\"==\"1\"",
+							  "scaffold windows quote stripping is opt-in");
 	test_expect_file_contains("work/cwd/build-windows-amd64.bat", ":sv_invalid",
 							  "scaffold windows invalid version fallback");
 	test_expect_file_contains(

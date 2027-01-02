@@ -700,6 +700,10 @@ run_sanitize_case gen-safe-rc "$BUILD_DIR/build-linux-amd64.sh" \
 run_sanitize_case gen-safe-commit "$BUILD_DIR/build-linux-amd64.sh" \
     'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1' \
     'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1'
+run_sanitize_case gen-quoted-version "$BUILD_DIR/build-linux-amd64.sh" \
+    '0.3.4' '"v0.3.1"' '0.3.4' unknown
+run_sanitize_case gen-quoted-ini "$BUILD_DIR/build-linux-amd64.sh" \
+    '"0.3.4"' 'v0.3.1' '0.3.4' 'v0.3.1'
 run_sanitize_case root-malicious "$ORIG_DIR/../../build-linux-amd64.sh" \
     'x"&whoami>pwn.txt&' 'x"&whoami>pwn.txt&' unknown unknown
 run_sanitize_case root-env-placeholder "$ORIG_DIR/../../build-linux-amd64.sh" \
@@ -713,6 +717,10 @@ run_sanitize_case root-safe-rc "$ORIG_DIR/../../build-linux-amd64.sh" \
 run_sanitize_case root-safe-commit "$ORIG_DIR/../../build-linux-amd64.sh" \
     'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1' \
     'v0.3.1' 'CF640C350E5692DDD0B244B204B7D1D5FF850ED1'
+run_sanitize_case root-quoted-version "$ORIG_DIR/../../build-linux-amd64.sh" \
+    '0.3.4' '"v0.3.1"' '0.3.4' unknown
+run_sanitize_case root-quoted-ini "$ORIG_DIR/../../build-linux-amd64.sh" \
+    '"0.3.4"' 'v0.3.1' '0.3.4' 'v0.3.1'
 pass "generated and root scripts sanitize version values without execution"
 
 cd "$ORIG_DIR" || fail "leave scratch project"

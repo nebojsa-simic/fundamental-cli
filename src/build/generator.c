@@ -859,8 +859,8 @@ int build_append_version_setup_windows(char **ptr, char *buf_end)
 		"\r\n"
 		"REM Sanitize version values to allowlist [A-Za-z0-9._+/-] "
 		"(default: unknown)\r\n"
-		"call :sanitize_version FUN_VERSION\r\n"
-		"call :sanitize_version FUN_FUNDAMENTAL_VERSION\r\n"
+		"call :sanitize_version FUN_VERSION 1\r\n"
+		"call :sanitize_version FUN_FUNDAMENTAL_VERSION 0\r\n"
 		"\r\n",
 		buf_end);
 }
