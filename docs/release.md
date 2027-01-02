@@ -18,7 +18,7 @@ The `Release` workflow (`.github/workflows/release.yml`) runs on every push to `
   - `build` runs one Windows and one Linux leg per planned release. Each leg checks out the released commit, rewrites the `version` line in `fun.ini` to `version = X.Y.Z` using `.github/scripts/set-fun-ini-version.sh` (only that line changes), builds with the committed `build-windows-amd64.bat` / `build-linux-amd64.sh` and runs the platform smoke test. A failed build or smoke test uploads no artifact, so that commit is not released.
   - `finalize` verifies both platform artifacts exist in the workflow run, creates the version commit and tag, publishes the GitHub Release and updates `main` (see below). It is the only job with write permission and checks out with the `RELEASE_DEPLOY_KEY` deploy key so its tag and fast-forward `main` pushes authenticate over SSH.
 
-Commits whose full commit message contains `[skip release]` and commits already covered by an existing `vX.Y.Z` tag are skipped and consume no version. Workflow runs are serialized in the `release-${{ github.ref }}` concurrency group with `cancel-in-progress: false`: an in-progress release is never canceled, a pending run may be superseded, and the next run plans every commit left since the highest SemVer tag. On a pull request, `plan` emits only two build entries for the pull request merge commit and no releases (`count` is 0).
+Commits whose subject line contains the literal substring `[skip release]` or that have a commit-message line whose whitespace-trimmed content is exactly `[skip release]` (a standalone marker line), and commits already covered by an existing `vX.Y.Z` tag, are skipped and consume no version. A mention of `[skip release]` only in body prose (for example in backticks while documenting how to skip) does not skip a commit. Workflow runs are serialized in the `release-${{ github.ref }}` concurrency group with `cancel-in-progress: false`: an in-progress release is never canceled, a pending run may be superseded, and the next run plans every commit left since the highest SemVer tag. On a pull request, `plan` emits only two build entries for the pull request merge commit and no releases (`count` is 0).
 
 ## What the release bot commits and publishes
 
@@ -42,7 +42,7 @@ The four release assets are always:
 
 Each `.sha256` file is one line, `<lowercase-hex-sha256>  <asset>` (two spaces, trailing newline), compatible with `sha256sum -c`. Binaries are built from the tagged tree (same `fun.ini` version), so `fun version` reports `fun vX.Y.Z` and `fun --version` prints the same output. `main`'s `fun.ini` matches the newest tag once its version commit is pushed.
 
-Because the version commit is pushed with the deploy key, that push triggers one additional `Release` run on `main`. It plans zero releases because the commit message contains `[skip release]`, so `plan` succeeds and `build` and `finalize` are skipped. This is expected.
+Because the version commit is pushed with the deploy key, that push triggers one additional `Release` run on `main`. It plans zero releases because the subject line of the version commit (`Release vX.Y.Z [skip release]`) contains `[skip release]`, so `plan` succeeds and `build` and `finalize` are skipped. This is expected.
 
 ## Verify a release
 
@@ -163,18 +163,26 @@ The next push plans from the highest remaining SemVer `vX.Y.Z` tag, which is bot
 
 - If the deleted tag was the highest tag, the base falls back to the previous highest SemVer tag, or to `0.0.0` when none remains. The next `major/*`, `feature/*` or other PR is bumped from that remaining base (for example deleting `v0.2.0` while `v0.1.0` remains makes the next `feature/*` release `v0.2.0` again).
 - Deleting a tag that is not the highest does not change the base or boundary; the highest tag still covers all earlier history.
-- Because the deleted tag no longer covers its commit, the next plan treats that commit as unreleased again and assigns it a version in the same sequence: the bot's own `Release vX.Y.Z [skip release]` version commit is skipped by the marker, but its parent (the merged PR commit) is not. Once a newer tag exists, that older commit is behind the highest tag and is never released separately again.
+- Because the deleted tag no longer covers its commit, the next plan treats that commit as unreleased again and assigns it a version in the same sequence: the bot's own `Release vX.Y.Z [skip release]` version commit is skipped because its subject line contains the marker, but its parent (the merged PR commit) is not. Once a newer tag exists, that older commit is behind the highest tag and is never released separately again.
 - History is not rewritten. If the deleted release's version commit had already been fast-forwarded to `main`, it stays in `main` history and `fun.ini` on `main` still shows the deleted version until the next release's version commit replaces the version line. To ship a fix, merge a revert or fix PR normally; do not force-push, reset or hand-edit `main` (the ruleset rejects direct and non-fast-forward pushes; its single `DeployKey` bypass actor applies to every repository deploy key, so `release-finalize` must remain the only deploy key and is the one used by the finalize checkout for the fast-forward release push).
 
 ## Skip a release
 
-Add `[skip release]` to the squash-merge commit message before merging, for example in the pull request title (the default squash commit subject) or by editing the commit message when squash-merging. Matching is a literal substring check on the full commit message (`git log -1 --format=%B`).
+Add `[skip release]` to the commit subject line or on a line by itself in the commit message before merging. For a squash merge, the commit subject line is the pull request title (the default squash commit subject), so you can add the marker to the PR title; alternatively edit the commit message when squash-merging to put the marker on a standalone line.
 
-- A commit containing `[skip release]` is skipped: it gets no version, tag, version commit or GitHub Release and does not advance the version sequence for other commits.
+The marker is recognized in only two places:
+
+- **Subject line:** the first line of the commit message (the PR title for a squash merge) contains the literal substring `[skip release]`.
+- **Standalone line:** any commit-message line whose content trimmed of leading and trailing whitespace equals `[skip release]` exactly.
+
+Mentioning `[skip release]` in body prose or backticks (for example while documenting how to skip a release) does not skip the commit, unless a body line's whitespace-trimmed content equals `[skip release]` exactly or the subject line contains the marker.
+
+- A commit matching either rule is skipped: it gets no version, tag, version commit or GitHub Release and does not advance the version sequence for other commits.
 - A push that plans zero releases (for example only skipped commits) succeeds in `plan`; `build` and `finalize` are skipped.
-- The bot's own `Release vX.Y.Z [skip release]` version commits carry the marker too, so they are never released themselves and the extra run they trigger plans zero releases.
+- The bot's own `Release vX.Y.Z [skip release]` version commits contain the marker in their subject line, so they are never released themselves and the extra run they trigger plans zero releases.
 - Once a later commit has been tagged, an earlier skipped commit lies behind the highest tag and is never released on its own.
 - `[skip release]` cannot be added to an already-merged commit without rewriting `main`, which the ruleset blocks; decide before merging.
+- **Contributors documenting the marker:** do not put a literal `[skip release]` in a PR title or on a standalone line (whitespace-trimmed content equal to `[skip release]`) in a PR description/squash-merge commit body unless you intend to skip the release. Both still skip the release (the PR title becomes the squash-merge subject line and the PR description becomes the squash-merge commit body), the same failure class as issue #25.
 
 ## Recover a failed run
 
