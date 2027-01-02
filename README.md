@@ -168,6 +168,10 @@ fundamental = git+file://../fundamental@<ref>
 
 `vendor/fundamental/VERSION` records the resolved lowercase commit. The chosen `<ref>` must resolve in the sibling `../fundamental` repository and be compatible with the CLI sources. The smoke tests support the same flow with `FUN_SMOKE_LOCAL_FUNDAMENTAL=<ref>` using a sibling `../fundamental` checkout. Wiring a job in the fundamental repository's workflow to invoke this local smoke mode is a documented follow-up outside this repository.
 
+## Contributing
+
+Every pull request is squash-merged as a single commit and triggers an automatic release from `main`. For how releases are triggered, what the release bot commits, post-release verification, rollback, skipping a release (`[skip release]`) and recovering a failed run, see the [release runbook](docs/release.md).
+
 ## Adding Commands
 
 1. Create command files in the `src/commands/` directory:
